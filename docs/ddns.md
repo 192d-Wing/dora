@@ -47,6 +47,10 @@ A refused client FQDN is answered with the "no update" flag, and a warning is lo
 
 Updates are sent in the background after the lease is committed, so a slow DNS server does not delay DHCP. Updates for one address are sent in order. If the DNS server falls too far behind, further updates are dropped with an error in the log until it catches up; the next lease or renewal sends them again.
 
+dora remembers what it registered for each lease and removes those records when the client releases or declines the address, when the address goes to another client or the client's name changes, and after the lease expired (checked at most once a minute, while the server handles DHCP requests). Records registered by a version of dora that did not remember them yet are left alone until the lease is renewed.
+
+The reverse record is only registered once the DNS server has accepted the forward one. If it refuses, because the name belongs to another client (see [4703](https://www.rfc-editor.org/rfc/rfc4703#section-5.3)), neither is registered.
+
 There are a few config values that can change the behavior of the update. These options are similar to what is available in kea:
 
 `enable_updates`: should we process the client FQDN option? true/false

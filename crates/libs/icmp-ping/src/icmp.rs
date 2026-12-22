@@ -140,16 +140,45 @@ impl Decode<Icmpv6> for EchoReply {
         if !matches!(packet.get_icmpv6_type(), icmpv6::Icmpv6Types::EchoReply) {
             return Err(Error::InvalidPacket);
         }
+        // not one of ours
+        if buffer.len() != ICMP_HEADER_SIZE + DEFAULT_TOKEN_SIZE {
+            return Err(Error::InvalidSize);
+        }
         let icmp_payload = packet.payload();
         let ident = u16::from_be_bytes([icmp_payload[0], icmp_payload[1]]);
         let seq_cnt = u16::from_be_bytes([icmp_payload[2], icmp_payload[3]]);
         let mut payload = [0; DEFAULT_TOKEN_SIZE];
-        payload.copy_from_slice(&buffer[ICMP_HEADER_SIZE..][..DEFAULT_TOKEN_SIZE]);
+        payload.copy_from_slice(&buffer[ICMP_HEADER_SIZE..]);
 
         Ok(Self {
             ident,
             seq_cnt,
             payload,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any host can send us echo replies, of any size.
+    #[test]
+    fn echo_replies_of_any_size_are_decoded_or_refused() {
+        for (reply, v6) in [(129u8, true), (0, false)] {
+            for len in 0..=80 {
+                let mut buf = vec![7; len];
+                if let Some(kind) = buf.first_mut() {
+                    *kind = reply;
+                }
+                let decoded = if v6 {
+                    <EchoReply as Decode<Icmpv6>>::decode(&buf, false)
+                } else {
+                    <EchoReply as Decode<Icmpv4>>::decode(&buf, false)
+                };
+                let ours = len == ICMP_HEADER_SIZE + DEFAULT_TOKEN_SIZE;
+                assert_eq!(decoded.is_ok(), ours, "v6 {v6} length {len}");
+            }
+        }
     }
 }

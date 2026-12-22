@@ -60,6 +60,15 @@ pub enum EvalErr {
     UnsupportedV6(&'static str),
 }
 
+impl EvalErr {
+    /// Whether the content of the packet made the evaluation fail (text that is
+    /// not UTF-8, malformed sub-options), as opposed to a mistake in the
+    /// expression, which fails for every packet.
+    pub fn is_malformed_input(&self) -> bool {
+        matches!(self, Self::Utf8Error(_) | Self::SubOptionParseFail(_))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Val {
     Empty,
@@ -130,12 +139,23 @@ pub fn get_class_dependencies(expr: &Expr) -> Vec<String> {
         Member(s) => vec![s.to_owned()],
         Substring(lhs, _, _) => get_class_dependencies(lhs),
         Not(rhs) => get_class_dependencies(rhs),
-        ToHex(rhs) => get_class_dependencies(rhs),
+        ToHex(rhs) | ToText(rhs) | Hexstring(rhs, _) => get_class_dependencies(rhs),
         Exists(rhs) => get_class_dependencies(rhs),
         SubOpt(lhs, _) => get_class_dependencies(lhs),
         And(lhs, rhs) => {
             let mut r = get_class_dependencies(lhs);
             r.append(&mut get_class_dependencies(rhs));
+            r
+        }
+        Concat(lhs, rhs) | Split(lhs, rhs, _) => {
+            let mut r = get_class_dependencies(lhs);
+            r.append(&mut get_class_dependencies(rhs));
+            r
+        }
+        IfElse(cond, a, b) => {
+            let mut r = get_class_dependencies(cond);
+            r.append(&mut get_class_dependencies(a));
+            r.append(&mut get_class_dependencies(b));
             r
         }
         Or(lhs, rhs) => {
@@ -190,6 +210,41 @@ impl Default for PacketDetails<'_> {
 }
 
 /// evaluate the AST, using values from this DHCP message
+/// Evaluate a chain `a and b and c`, which nests to the left, term by term
+/// instead of recursing: a class may list hundreds of alternatives.
+fn all_of(expr: &Expr, eval: impl Fn(&Expr) -> EvalResult<bool>) -> EvalResult<bool> {
+    let mut terms = Vec::new();
+    let mut rest = expr;
+    while let Expr::And(lhs, rhs) = rest {
+        terms.push(rhs.as_ref());
+        rest = lhs;
+    }
+    terms.push(rest);
+    for term in terms.into_iter().rev() {
+        if !eval(term)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`all_of`] for a chain of `or`.
+fn any_of(expr: &Expr, eval: impl Fn(&Expr) -> EvalResult<bool>) -> EvalResult<bool> {
+    let mut terms = Vec::new();
+    let mut rest = expr;
+    while let Expr::Or(lhs, rhs) = rest {
+        terms.push(rhs.as_ref());
+        rest = lhs;
+    }
+    terms.push(rest);
+    for term in terms.into_iter().rev() {
+        if eval(term)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn eval(expr: &Expr, args: &Args) -> Result<Val, EvalErr> {
     // TODO: should this fn impl Expr and take &self?
     use Expr as E;
@@ -251,6 +306,7 @@ pub fn eval(expr: &Expr, args: &Args) -> Result<Val, EvalErr> {
             let bytes = match eval(lhs, args)? {
                 Val::String(s) => s.as_bytes().to_vec(),
                 Val::Bytes(b) => b,
+                Val::Empty => return Ok(Val::Empty),
                 err => return Err(EvalErr::ExpectedBytes(err)),
             };
             match parse_sub_opts(&bytes, *o)? {
@@ -259,13 +315,14 @@ pub fn eval(expr: &Expr, args: &Args) -> Result<Val, EvalErr> {
             }
         }
         // infix
-        E::And(lhs, rhs) => Val::Bool(is_bool(eval(lhs, args)?)? && is_bool(eval(rhs, args)?)?),
-        E::Or(lhs, rhs) => Val::Bool(is_bool(eval(lhs, args)?)? || is_bool(eval(rhs, args)?)?),
+        E::And(..) => Val::Bool(all_of(expr, |term| is_bool(eval(term, args)?))?),
+        E::Or(..) => Val::Bool(any_of(expr, |term| is_bool(eval(term, args)?))?),
         E::Equal(lhs, rhs) => Val::Bool(eval_bool(lhs, rhs, args)?),
         E::NEqual(lhs, rhs) => Val::Bool(!eval_bool(lhs, rhs, args)?),
         E::Substring(lhs, start, len) => match eval(lhs, args)? {
             Val::Bytes(b) => Val::Bytes(slice(b, *start, *len)),
             Val::String(s) => Val::String(substring(&s, *start, *len)),
+            Val::Empty => Val::Empty,
             err => return Err(EvalErr::ExpectedString(err)),
         },
         E::Concat(lhs, rhs) => match (eval(lhs, args)?, eval(rhs, args)?) {
@@ -285,10 +342,12 @@ pub fn eval(expr: &Expr, args: &Args) -> Result<Val, EvalErr> {
                 a.extend_from_slice(b.as_bytes());
                 Val::Bytes(a)
             }
+            (Val::Empty, other) | (other, Val::Empty) => other,
             (a, _b) => return Err(EvalErr::ExpectedString(a)),
         },
         E::Split(lhs, del, n) => match (eval(lhs, args)?, eval(del, args)?) {
             (Val::String(a), Val::String(del)) => split(a, &del, *n),
+            (Val::Empty, _) => Val::Empty,
             (Val::String(a), Val::Bytes(b)) => split(a, str::from_utf8(&b)?, *n),
             // TODO: split() handling bytes?
             (a, _b) => return Err(EvalErr::ExpectedString(a)),
@@ -300,14 +359,17 @@ pub fn eval(expr: &Expr, args: &Args) -> Result<Val, EvalErr> {
                 eval(b, args)?
             }
         }
-        E::Hexstring(expr, sep) => Val::String(
-            hex::encode(is_bytes(eval(expr, args)?)?)
-                .as_bytes()
-                .chunks_exact(2)
-                .map(std::str::from_utf8)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(sep),
-        ),
+        E::Hexstring(expr, sep) => match eval(expr, args)? {
+            Val::Empty => Val::Empty,
+            val => Val::String(
+                hex::encode(is_bytes(val)?)
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(std::str::from_utf8)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(sep),
+            ),
+        },
         E::Member(s) => Val::Bool(args.member.contains(s)),
     })
 }
@@ -399,20 +461,21 @@ fn get_pos(s_len: usize, mut start: isize, j: Option<isize>) -> Option<SliceSubs
 }
 
 fn eval_bool(lhs: &Expr, rhs: &Expr, args: &Args) -> Result<bool, EvalErr> {
-    Ok(match eval(lhs, args)? {
-        Val::String(a) => match eval(rhs, args)? {
-            Val::String(b) => a == b,
-            Val::Bytes(b) => a.as_bytes() == b,
-            err => return Err(EvalErr::ExpectedString(err)),
-        },
-        Val::Bool(a) => a == is_bool(eval(rhs, args)?)?,
-        Val::Int(a) => a == is_int(eval(rhs, args)?)?,
-        Val::Empty => is_empty(eval(rhs, args)?).is_ok(),
-        Val::Bytes(a) => match eval(rhs, args)? {
-            Val::String(b) => a == b.as_bytes(),
-            Val::Bytes(b) => a == b,
-            err => return Err(EvalErr::ExpectedBytes(err)),
-        },
+    is_equal(eval(lhs, args)?, eval(rhs, args)?)
+}
+
+/// `==`. An absent option is only equal to another absent one.
+fn is_equal(lhs: Val, rhs: Val) -> Result<bool, EvalErr> {
+    Ok(match (lhs, rhs) {
+        (Val::Empty, Val::Empty) => true,
+        (Val::Empty, _) | (_, Val::Empty) => false,
+        (Val::String(a), Val::String(b)) => a == b,
+        (Val::String(a), Val::Bytes(b)) | (Val::Bytes(b), Val::String(a)) => a.as_bytes() == b,
+        (Val::Bytes(a), Val::Bytes(b)) => a == b,
+        (Val::Bool(a), b) => a == is_bool(b)?,
+        (Val::Int(a), b) => a == is_int(b)?,
+        (Val::String(_), b) => return Err(EvalErr::ExpectedString(b)),
+        (Val::Bytes(_), b) => return Err(EvalErr::ExpectedBytes(b)),
     })
 }
 
@@ -471,6 +534,7 @@ pub fn eval_v6(expr: &Expr, args: &ArgsV6) -> Result<Val, EvalErr> {
             let bytes = match eval_v6(lhs, args)? {
                 Val::String(s) => s.as_bytes().to_vec(),
                 Val::Bytes(b) => b,
+                Val::Empty => return Ok(Val::Empty),
                 err => return Err(EvalErr::ExpectedBytes(err)),
             };
             match parse_sub_opts(&bytes, *o)? {
@@ -479,17 +543,14 @@ pub fn eval_v6(expr: &Expr, args: &ArgsV6) -> Result<Val, EvalErr> {
             }
         }
         // infix
-        E::And(lhs, rhs) => {
-            Val::Bool(is_bool(eval_v6(lhs, args)?)? && is_bool(eval_v6(rhs, args)?)?)
-        }
-        E::Or(lhs, rhs) => {
-            Val::Bool(is_bool(eval_v6(lhs, args)?)? || is_bool(eval_v6(rhs, args)?)?)
-        }
+        E::And(..) => Val::Bool(all_of(expr, |term| is_bool(eval_v6(term, args)?))?),
+        E::Or(..) => Val::Bool(any_of(expr, |term| is_bool(eval_v6(term, args)?))?),
         E::Equal(lhs, rhs) => Val::Bool(eval_bool_v6(lhs, rhs, args)?),
         E::NEqual(lhs, rhs) => Val::Bool(!eval_bool_v6(lhs, rhs, args)?),
         E::Substring(lhs, start, len) => match eval_v6(lhs, args)? {
             Val::Bytes(b) => Val::Bytes(slice(b, *start, *len)),
             Val::String(s) => Val::String(substring(&s, *start, *len)),
+            Val::Empty => Val::Empty,
             err => return Err(EvalErr::ExpectedString(err)),
         },
         E::Concat(lhs, rhs) => match (eval_v6(lhs, args)?, eval_v6(rhs, args)?) {
@@ -509,10 +570,12 @@ pub fn eval_v6(expr: &Expr, args: &ArgsV6) -> Result<Val, EvalErr> {
                 a.extend_from_slice(b.as_bytes());
                 Val::Bytes(a)
             }
+            (Val::Empty, other) | (other, Val::Empty) => other,
             (a, _b) => return Err(EvalErr::ExpectedString(a)),
         },
         E::Split(lhs, del, n) => match (eval_v6(lhs, args)?, eval_v6(del, args)?) {
             (Val::String(a), Val::String(del)) => split(a, &del, *n),
+            (Val::Empty, _) => Val::Empty,
             (Val::String(a), Val::Bytes(b)) => split(a, str::from_utf8(&b)?, *n),
             (a, _b) => return Err(EvalErr::ExpectedString(a)),
         },
@@ -523,14 +586,17 @@ pub fn eval_v6(expr: &Expr, args: &ArgsV6) -> Result<Val, EvalErr> {
                 eval_v6(b, args)?
             }
         }
-        E::Hexstring(expr, sep) => Val::String(
-            hex::encode(is_bytes(eval_v6(expr, args)?)?)
-                .as_bytes()
-                .chunks_exact(2)
-                .map(std::str::from_utf8)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(sep),
-        ),
+        E::Hexstring(expr, sep) => match eval_v6(expr, args)? {
+            Val::Empty => Val::Empty,
+            val => Val::String(
+                hex::encode(is_bytes(val)?)
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(std::str::from_utf8)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(sep),
+            ),
+        },
         // v4-only packet header / relay atoms are not available in v6
         E::Iface => return Err(EvalErr::UnsupportedV6("pkt4.iface")),
         E::Src => return Err(EvalErr::UnsupportedV6("pkt4.src")),
@@ -550,25 +616,91 @@ pub fn eval_v6(expr: &Expr, args: &ArgsV6) -> Result<Val, EvalErr> {
 }
 
 fn eval_bool_v6(lhs: &Expr, rhs: &Expr, args: &ArgsV6) -> Result<bool, EvalErr> {
-    Ok(match eval_v6(lhs, args)? {
-        Val::String(a) => match eval_v6(rhs, args)? {
-            Val::String(b) => a == b,
-            Val::Bytes(b) => a.as_bytes() == b,
-            err => return Err(EvalErr::ExpectedString(err)),
-        },
-        Val::Bool(a) => a == is_bool(eval_v6(rhs, args)?)?,
-        Val::Int(a) => a == is_int(eval_v6(rhs, args)?)?,
-        Val::Empty => is_empty(eval_v6(rhs, args)?).is_ok(),
-        Val::Bytes(a) => match eval_v6(rhs, args)? {
-            Val::String(b) => a == b.as_bytes(),
-            Val::Bytes(b) => a == b,
-            err => return Err(EvalErr::ExpectedBytes(err)),
-        },
-    })
+    is_equal(eval_v6(lhs, args)?, eval_v6(rhs, args)?)
 }
 
 #[cfg(test)]
 mod tests {
+    /// The deepest expressions the parser lets through must fit the 2 MiB stack
+    /// of a runtime worker, where they are parsed, evaluated, printed and freed.
+    #[test]
+    fn expression_size_is_limited() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let nested = |n: usize| format!("{}true{}", "(".repeat(n), ")".repeat(n));
+                let concat =
+                    |n: usize| format!("{}'a'{} == 'a'", "concat(".repeat(n), ",'a')".repeat(n));
+                let not = |n: usize| format!("{}true", "not ".repeat(n));
+                let equal = |n: usize| format!("true{}", " == true".repeat(n));
+                let or = |n: usize| format!("false{}", " or false".repeat(n));
+                let hex = |n: usize| format!("'a'{} == 'a'", ".hex".repeat(n));
+
+                let msg = v4::Message::default();
+                let args = Args {
+                    chaddr: &[],
+                    opts: HashMap::new(),
+                    msg: &msg,
+                    member: HashSet::new(),
+                    pkt: PacketDetails {
+                        iface: "eth0",
+                        src: Ipv4Addr::UNSPECIFIED,
+                        dst: Ipv4Addr::UNSPECIFIED,
+                        len: 0,
+                    },
+                };
+                // 8 levels of 7 `not` and a parenthesis
+                let mixed = |n: usize| {
+                    format!(
+                        "{}true{}",
+                        "not not not not not not not (".repeat(n),
+                        ")".repeat(n)
+                    )
+                };
+                for expr in [
+                    mixed(ast::MAX_DEPTH / 8),
+                    nested(ast::MAX_DEPTH),
+                    concat(ast::MAX_DEPTH - 1),
+                    not(ast::MAX_DEPTH),
+                    equal(ast::MAX_DEPTH),
+                    or(ast::MAX_OPERATORS),
+                    // the deepest term at the bottom of the longest chain
+                    format!(
+                        "{}{}",
+                        concat(ast::MAX_DEPTH - 1),
+                        " or false".repeat(ast::MAX_OPERATORS - ast::MAX_DEPTH)
+                    ),
+                    hex(ast::MAX_DEPTH - 1),
+                ] {
+                    let expr = ast::parse(&expr).unwrap();
+                    assert!(matches!(eval(&expr, &args), Ok(Val::Bool(_))));
+                    assert!(get_class_dependencies(&expr).is_empty());
+                    assert!(!format!("{:?}", expr.clone()).is_empty());
+                }
+                for expr in [
+                    nested(ast::MAX_DEPTH + 1),
+                    nested(100_000),
+                    "(".repeat(100_000),
+                    mixed(ast::MAX_DEPTH / 8 + 1),
+                    concat(100_000),
+                    not(ast::MAX_DEPTH + 1),
+                    not(100_000),
+                    equal(100_000),
+                    hex(100_000),
+                    or(ast::MAX_OPERATORS + 1),
+                    or(100_000),
+                ] {
+                    assert!(matches!(ast::parse(&expr), Err(ParseErr::TooComplex(_))));
+                }
+                // text in quotes doesn't count
+                let quoted = format!("'{}' == 'a'", "(not ==".repeat(5000));
+                assert!(ast::parse(&quoted).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     use dhcproto::v4::UnknownOption;
     use pest::Parser;
 
@@ -873,17 +1005,22 @@ mod tests {
         let val = eval(&expr, &args).unwrap();
         assert_eq!(val, Val::Bool(false));
 
-        // the parent opt 81 does not exist, no sub-opts to address
-        let expr = ast::parse("option[81].option[25].exists").unwrap();
-        let val = eval(&expr, &args);
-        // should error
-        assert!(val.is_err());
-        if let Err(err) = val {
-            match err {
-                EvalErr::ExpectedBytes(b) => assert_eq!(b, Val::Empty),
-                _ => panic!("must be expectedbytes"),
-            }
-        };
+        // the parent opt 81 does not exist: neither do its sub-opts, nor
+        // anything made from them
+        for (expr, expected) in [
+            ("option[81].option[25].exists", false),
+            ("substring(option[81], 0, 2) == 'ab'", false),
+            ("not (substring(option[81], 0, 2) == 'ab')", true),
+            ("hexstring(option[81], ':') == '61'", false),
+            ("split(option[81].text, '.', 1) == 'a'", false),
+            ("concat(option[81], 'a') == 'a'", true),
+            ("option[81] == 'a'", false),
+            ("'a' == option[81]", false),
+            ("option[81] != 'a'", true),
+        ] {
+            let val = eval(&ast::parse(expr).unwrap(), &args).unwrap();
+            assert_eq!(val, Val::Bool(expected), "{expr}");
+        }
     }
 
     #[test]

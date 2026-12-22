@@ -43,6 +43,17 @@ impl DhcId {
             id: id.into(),
         }
     }
+    /// The identifier type code (RFC 4701 §3.3) and the raw identifier.
+    pub fn as_parts(&self) -> (u8, &[u8]) {
+        (self.ty as u8, &self.id)
+    }
+    /// The reverse of [`DhcId::as_parts`]; `None` for an unknown type code.
+    pub fn from_parts(ty: u8, id: Vec<u8>) -> Option<Self> {
+        let ty = [IdType::Chaddr, IdType::ClientId, IdType::Duid]
+            .into_iter()
+            .find(|known| *known as u8 == ty)?;
+        Some(Self { ty, id })
+    }
     pub fn id(&self) -> Vec<u8> {
         if self.ty == IdType::Chaddr {
             // https://www.rfc-editor.org/rfc/rfc4701#section-3.5.3

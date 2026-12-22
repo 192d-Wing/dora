@@ -15,6 +15,7 @@ use std::{
     hash::Hash,
     net::IpAddr,
     num::NonZeroU32,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -114,7 +115,14 @@ impl<K: Eq + Hash + Clone> RenewThreshold<K> {
 
 pub struct FloodCache<K: Hash + Eq + Clone> {
     rl: RateLimiter<K, DefaultKeyedStateStore<K>, DefaultClock>,
+    /// packets until the clients that are no longer limited are forgotten
+    until_cleanup: AtomicUsize,
 }
+
+/// How many packets, each possibly from a client not seen before, pass between
+/// clean-ups. The cache holds at most this many clients besides the ones seen
+/// within the period of the threshold.
+const CLEANUP_EVERY: usize = 10_000;
 
 impl<K> FloodCache<K>
 where
@@ -138,9 +146,17 @@ where
                 )
                 .expect("don't pass Duration of 0"),
             ),
+            until_cleanup: AtomicUsize::new(CLEANUP_EVERY),
         }
     }
     pub fn is_allowed(&self, id: &K) -> bool {
+        // the client picks its id, so entries must not pile up; wraps around
+        // harmlessly if other threads count on while this one cleans up
+        if self.until_cleanup.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.rl.retain_recent();
+            self.rl.shrink_to_fit();
+            self.until_cleanup.store(CLEANUP_EVERY, Ordering::Relaxed);
+        }
         let res = self.rl.check_key(id);
         if let Err(not_until) = &res {
             trace!(?not_until, ?id, "reached threshold for client")
@@ -167,6 +183,19 @@ mod tests {
         // should be true now
         assert!(cache.is_allowed(&[1, 2, 3, 4]));
         assert!(cache.is_allowed(&[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn flood_cache_forgets_old_clients() {
+        let cache = FloodCache::new(FloodThreshold::new(1, Duration::from_millis(50)));
+        for id in 0..CLEANUP_EVERY - 1 {
+            cache.is_allowed(&id);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        cache.is_allowed(&usize::MAX);
+        assert!(cache.rl.len() <= 1, "{}", cache.rl.len());
+        // a client seen recently is still limited
+        assert!(!cache.is_allowed(&usize::MAX));
     }
 
     #[test]

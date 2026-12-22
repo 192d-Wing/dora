@@ -24,6 +24,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either link is unprotected on a non-loopback address.
 - The management API authenticates requests before reading their body, and limits
   connections and request-header time without TLS as it does with it.
+- **Breaking: with a client CA, every change through the management API needs a
+  client certificate**, not only config changes. The bearer token still reads.
+- **Breaking: incomplete TLS options are a startup error** (a certificate without
+  key, or a client CA without either) instead of a warning.
+- The management API refuses changes sent by web pages of other sites, accepts at
+  most 128 connections per client address, and closes idle connections.
+- **Breaking: the Helm chart requires `db.password`** and no longer has a default
+  for it. Only dora pods can connect to the database, the DHCP config is stored
+  in a Secret, and all pods run with reduced privileges.
+- The container entrypoint runs the DHCP servers as the owner of the data
+  directory instead of root when started without flags. See `docs/docker.md`.
+- A client holds one DHCPv4 address per network; taking another releases the
+  previous one. At most 3 addresses are probed per request.
+- **Breaking: a 6-byte DHCPv4 client identifier (option 61) no longer counts as
+  the hardware address of that value.** The few clients that send one get a new
+  lease, unless it is their own hardware address.
+- The `DROP` client class also drops packets it can't be evaluated for because
+  they are malformed.
+- Client class expressions are limited to 32 nested levels and 1024 `and`/`or`
+  operators.
+- DHCPv4 client identifiers over 255 bytes and DHCPv6 DUIDs over 130 bytes are
+  rejected.
+- The state of the DHCPv4 flood protection no longer grows without bound.
+- TSIG keys are kept out of the debug log. The database file of `dora-embedded`
+  and config files written by the management API are readable only by their owner
+  from the start.
+- GitHub Actions are pinned to commits.
 - An option requested repeatedly by a DHCPv6 client is returned once.
 - At most 8 IA_NA and 8 IA_PD options are processed per DHCPv6 message (was 64),
   and at most 8 addresses or prefixes in each.
@@ -42,6 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **DNS records are removed when a lease ends**: on release, decline and expiry,
+  and when the address or name changes. The reverse record is only registered if
+  the forward one was accepted. See `docs/ddns.md`.
+- **Breaking: client classes treat an absent option as empty.** `substring`,
+  `concat` and the like of an absent option no longer make the class fail to
+  evaluate, and comparing with one is false.
+- The database schema changes: a migration for PostgreSQL, and version 2 of the
+  `dora-embedded` file. Earlier versions can't open an upgraded file, so back it
+  up first.
+- Validating a DHCPv6 config no longer writes the server identifier file; the
+  server does when it starts.
 - **`aws-lc-rs` replaces `ring`** as the crypto library for the management API's
   TLS, PostgreSQL TLS, DDNS TSIG and DHCID. The management API now prefers
   ML-KEM-1024 key exchange (SecP384r1MLKEM1024, then MLKEM1024); clients without
@@ -52,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On PostgreSQL, an expired address can no longer be given to two clients that
   ask for it at the same moment.
+- A repeated DHCPDISCOVER no longer turns a client's lease into a short offer.
+- A lease assigned by DHCPv4 rapid commit is stored for the full lease time, and
+  updates DNS.
+- Releasing an address can no longer remove the lease of a client that got the
+  address at the same moment.
 - A slow or unreachable DNS server no longer delays DHCPv4 replies: DDNS updates
   are sent in the background.
 - Delegating from a mostly used prefix pool no longer costs a database statement

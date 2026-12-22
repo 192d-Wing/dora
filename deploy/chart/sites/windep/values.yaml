@@ -9,7 +9,7 @@ bgp:
     advertiseLabel: k3s-pod-cidrs
 
 db:
-    password: "CHANGE_ME"
+    # password: required, pass it with --set-file db.password=<file>
     storageClass: local-path
     # TODO: create a certificate Secret and set tls.secretName instead
     allowPlaintext: true

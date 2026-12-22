@@ -107,6 +107,14 @@ newer than the running build is refused with
 `database schema version N is newer than this build supports`, so a downgrade
 needs the backup taken before the upgrade.
 
+| Schema version | Since |
+| --- | --- |
+| 1 | 0.8.0 |
+| 2 | the release after 0.8.2 |
+
+The file is readable only by its owner, and an existing one is restricted to that
+on open. A data directory that `dora-embedded` has to create is private too.
+
 ## Resources
 
 - **Threads.** The default tokio worker count is the number of logical CPUs. On

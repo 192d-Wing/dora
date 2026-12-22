@@ -9,16 +9,27 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 
+/// How long an offered address is held for the client's REQUEST.
+// TODO: configurable?
 const OFFER_TIME: Duration = Duration::from_secs(60);
+/// BOOTP addresses are forever.
+// TODO: we should probably set the expiry time to NULL but for now, 40 years in the future
+const BOOTP_TIME: Duration = Duration::from_secs(60 * 60 * 24 * 7 * 12 * 40);
+/// How often DNS records of expired leases are looked for, and how many are
+/// removed at a time.
+const DNS_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const DNS_SWEEP_LIMIT: usize = 32;
 
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr},
-    time::{Duration, SystemTime},
+    ops::RangeInclusive,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
 
 use client_protection::RenewThreshold;
-use ddns::{DdnsUpdate, dhcid::DhcId};
+use ddns::{Cleanup, DdnsUpdate, Update, dhcid::DhcId};
 use dora_core::{
     anyhow::anyhow,
     chrono::{DateTime, SecondsFormat, Utc},
@@ -36,7 +47,37 @@ use config::{
     reservations::RuntimeReservations,
     v4::{NetRange, Network},
 };
-use ip_manager::{IpError, IpManager, IpState, Storage};
+use ip_manager::{DnsRecord, IpError, IpManager, IpState, State, Storage};
+
+/// How an address is given to a client that has no lease yet.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Grant {
+    /// OFFER: held until the client requests it
+    Offer,
+    /// ACK to a DISCOVER with Rapid Commit (RFC 4039): a lease at once
+    RapidCommit,
+    /// BOOTREPLY: a lease without an end
+    Bootp,
+}
+
+impl Grant {
+    fn state(self) -> Option<IpState> {
+        match self {
+            Grant::Offer => None,
+            Grant::RapidCommit | Grant::Bootp => Some(IpState::Lease),
+        }
+    }
+
+    /// When the entry in storage expires, for a client told `lease`.
+    fn expires_at(self, lease: Duration) -> SystemTime {
+        SystemTime::now()
+            + match self {
+                Grant::Offer => OFFER_TIME,
+                Grant::RapidCommit => lease,
+                Grant::Bootp => BOOTP_TIME,
+            }
+    }
+}
 
 #[derive(Register)]
 #[register(msg(Message))]
@@ -52,6 +93,8 @@ where
     /// runtime (API-managed) reservations, whose addresses are kept out of the
     /// dynamic pool. Empty unless wired in via [`Leases::with_reservations`].
     reservations: RuntimeReservations,
+    /// when DNS records of expired leases were last looked for
+    dns_sweep: Mutex<Option<Instant>>,
 }
 
 impl<S> fmt::Debug for Leases<S>
@@ -74,6 +117,7 @@ where
             cfg,
             ddns: DdnsUpdate::new(),
             reservations: RuntimeReservations::new(),
+            dns_sweep: Mutex::new(None),
         }
     }
 
@@ -199,13 +243,27 @@ where
         network: &Network,
         classes: Option<Vec<String>>,
     ) -> Result<Action> {
-        // BOOTP addresses are forever
-        // TODO: we should probably set the expiry time to NULL but for now, 40 years in the future
-        let expires_at = SystemTime::now() + Duration::from_secs(60 * 60 * 24 * 7 * 12 * 40);
-        let state = Some(IpState::Lease);
-        let resp = self
-            .first_available(ctx, client_id, network, classes, expires_at, state)
-            .await;
+        let classes = classes.as_deref();
+        let resp = match self.current_lease(client_id, network, classes).await {
+            Some((ip, range, _))
+                if self
+                    .ip_mgr
+                    .renew(
+                        ip.into(),
+                        client_id,
+                        Grant::Bootp.expires_at(Duration::ZERO),
+                    )
+                    .await?
+                    .is_some() =>
+            {
+                self.granted(ctx, client_id, network, classes, ip, range, Grant::Bootp)
+                    .await
+            }
+            _ => {
+                self.first_available(ctx, client_id, network, classes, Grant::Bootp)
+                    .await
+            }
+        };
         ctx.filter_dhcp_opts();
 
         resp
@@ -217,17 +275,17 @@ where
         ctx: &mut MsgContext<Message>,
         client_id: &[u8],
         network: &Network,
-        classes: Option<Vec<String>>,
-        expires_at: SystemTime,
-        state: Option<IpState>,
+        classes: Option<&[String]>,
+        grant: Grant,
     ) -> Result<Action> {
-        let classes = classes.as_deref();
         // requested ip included in message, try to reserve
         if let Some(ip) = ctx.requested_ip() {
             // within our range. `range` makes sure IP is not in exclude list
             if let Some(range) = network.range(ip, classes)
                 && !self.is_reserved(network, ip)
             {
+                let lease = range.lease().determine_lease(ctx.requested_lease_time()).0;
+                let expires_at = grant.expires_at(lease);
                 match self
                     .ip_mgr
                     .try_ip(
@@ -236,7 +294,7 @@ where
                         client_id,
                         expires_at,
                         network,
-                        state,
+                        grant.state(),
                     )
                     .await
                 {
@@ -249,9 +307,9 @@ where
                             subnet = ?network.subnet(),
                            "reserved IP for client-- sending offer"
                         );
-                        let lease = range.lease().determine_lease(ctx.requested_lease_time());
-                        self.set_lease(ctx, lease, ip, expires_at, classes, range)?;
-                        return Ok(Action::Continue);
+                        return self
+                            .granted(ctx, client_id, network, classes, ip, range, grant)
+                            .await;
                     }
                     // address in use from ping or cannot reserve this ip
                     // try to assign an IP
@@ -266,6 +324,8 @@ where
         }
         // no requested IP, so find the next available
         for range in network.ranges_with_class(classes) {
+            let lease = range.lease().determine_lease(ctx.requested_lease_time()).0;
+            let expires_at = grant.expires_at(lease);
             match self
                 .ip_mgr
                 .reserve_first_except(
@@ -273,7 +333,7 @@ where
                     network,
                     client_id,
                     expires_at,
-                    state,
+                    grant.state(),
                     self.reservations
                         .reserved_in(range.start().into()..=range.end().into()),
                 )
@@ -288,9 +348,9 @@ where
                         subnet = ?network.subnet(),
                         "reserved IP for client-- sending offer"
                     );
-                    let lease = range.lease().determine_lease(ctx.requested_lease_time());
-                    self.set_lease(ctx, lease, ip, expires_at, classes, range)?;
-                    return Ok(Action::Continue);
+                    return self
+                        .granted(ctx, client_id, network, classes, ip, range, grant)
+                        .await;
                 }
                 Err(IpError::DbError(err)) => {
                     // log database error and try next IP
@@ -315,15 +375,202 @@ where
         classes: Option<Vec<String>>,
         rapid_commit: bool,
     ) -> Result<Action> {
-        // give 60 seconds between discover & request, TODO: configurable?
-        let expires_at = SystemTime::now() + OFFER_TIME;
-        let state = if rapid_commit {
-            Some(IpState::Lease)
+        let classes = classes.as_deref();
+        // A client that has a lease is offered that address (RFC 2131 §4.3.1).
+        // Its entry is left alone: anyone can send a DISCOVER in its name, and
+        // turning the lease into an offer would let it expire within a minute.
+        if let Some((ip, range, expires_at)) = self.current_lease(client_id, network, classes).await
+        {
+            if rapid_commit {
+                if self
+                    .commit_lease(ctx, client_id, network, classes, ip, range, false)
+                    .await?
+                {
+                    return Ok(Action::Continue);
+                }
+            } else {
+                // but it must last until the REQUEST
+                let offered_until = Grant::Offer.expires_at(Duration::ZERO);
+                let held = expires_at >= offered_until
+                    || self
+                        .ip_mgr
+                        .renew(ip.into(), client_id, offered_until)
+                        .await?
+                        .is_some();
+                if held {
+                    debug!(?ip, ?client_id, "client has a lease-- offering it again");
+                    return self
+                        .granted(ctx, client_id, network, classes, ip, range, Grant::Offer)
+                        .await;
+                }
+            }
+        }
+        let grant = if rapid_commit {
+            Grant::RapidCommit
         } else {
-            None
+            Grant::Offer
         };
-        self.first_available(ctx, client_id, network, classes, expires_at, state)
+        self.first_available(ctx, client_id, network, classes, grant)
             .await
+    }
+
+    /// The address leased to `client_id` in `network`, if the client may still
+    /// have it, with its range and expiry.
+    async fn current_lease<'a>(
+        &self,
+        client_id: &[u8],
+        network: &'a Network,
+        classes: Option<&[String]>,
+    ) -> Option<(Ipv4Addr, &'a NetRange, SystemTime)> {
+        let held = match self
+            .ip_mgr
+            .held_in_range(subnet_range(network), client_id)
+            .await
+        {
+            Ok(held) => held,
+            Err(err) => {
+                error!(?err, "failed to look up the client's lease");
+                return None;
+            }
+        };
+        held.into_iter().find_map(|state| match state {
+            State::Leased(info) => match info.ip() {
+                IpAddr::V4(ip) if !self.is_reserved(network, ip) => {
+                    Some((ip, network.range(ip, classes)?, info.expires_at()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// `client_id` now has `ip` in storage: fill in the response, and give up
+    /// whatever else it holds.
+    async fn granted(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client_id: &[u8],
+        network: &Network,
+        classes: Option<&[String]>,
+        ip: Ipv4Addr,
+        range: &NetRange,
+        grant: Grant,
+    ) -> Result<Action> {
+        let lease = range.lease().determine_lease(ctx.requested_lease_time());
+        let expires_at = grant.expires_at(lease.0);
+        self.set_lease(ctx, lease, ip, expires_at, classes, range)?;
+        self.release_others(client_id, network, ip, grant != Grant::Offer)
+            .await;
+        if grant == Grant::RapidCommit {
+            self.cache_insert(client_id, ip, lease.0);
+            self.update_dns(ctx, range, ip, lease.0).await;
+        }
+        Ok(Action::Continue)
+    }
+
+    /// One client id gets one address per network. Otherwise a client could
+    /// collect the whole pool by asking for one address after another.
+    async fn release_others(
+        &self,
+        client_id: &[u8],
+        network: &Network,
+        keep: Ipv4Addr,
+        leases: bool,
+    ) {
+        match self
+            .ip_mgr
+            .release_others(subnet_range(network), client_id, keep, leases)
+            .await
+        {
+            Ok(released) => {
+                for ip in released {
+                    debug!(?ip, ?client_id, "released the client's previous address");
+                    self.forget_dns(ip).await;
+                }
+            }
+            // the entries expire anyway
+            Err(err) => error!(?err, "failed to release the client's other addresses"),
+        }
+    }
+
+    /// Register the client's name in DNS, replacing the records of the previous
+    /// lease of `ip` if they were different.
+    async fn update_dns(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        range: &NetRange,
+        ip: Ipv4Addr,
+        lease: Duration,
+    ) {
+        let cfg = self.cfg.v4().ddns();
+        let dhcid = dhcid(self.cfg.v4(), ctx.msg());
+        let update = match self.ddns.prepare(ctx, dhcid, cfg, range, lease) {
+            Ok(update) => update,
+            // the reason for not updating has been logged already
+            Err(ddns::DdnsError::NoUpdate) => None,
+            Err(err) => {
+                error!(?err, "error during ddns update");
+                None
+            }
+        };
+        if cfg.is_some() {
+            self.replace_dns(ip, update).await;
+            self.sweep_dns().await;
+        }
+    }
+
+    /// The lease of `ip` has ended: remove its DNS records.
+    async fn forget_dns(&self, ip: Ipv4Addr) {
+        if self.cfg.v4().ddns().is_some() {
+            self.replace_dns(ip, None).await;
+        }
+    }
+
+    async fn replace_dns(&self, ip: Ipv4Addr, update: Option<Update>) {
+        // remembered before anything is sent, so that a record that made it to
+        // the DNS server is never unknown to us
+        let previous = match self
+            .ip_mgr
+            .swap_dns_record(ip, update.as_ref().map(dns_record))
+            .await
+        {
+            Ok(previous) => previous,
+            Err(err) => {
+                error!(?err, "failed to store the DNS record of a lease");
+                None
+            }
+        };
+        self.submit_dns(ip, previous.and_then(cleanup), update);
+    }
+
+    fn submit_dns(&self, ip: Ipv4Addr, cleanup: Option<Cleanup>, update: Option<Update>) {
+        if let Some(cfg) = self.cfg.v4().ddns()
+            && let Err(err) = self.ddns.submit(cfg, ip, cleanup, update)
+        {
+            error!(?err, "error during ddns update");
+        }
+    }
+
+    /// Now and then, remove the DNS records of leases that expired.
+    async fn sweep_dns(&self) {
+        {
+            let mut last = self
+                .dns_sweep
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|last| last.elapsed() < DNS_SWEEP_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        match self.ip_mgr.take_stale_dns_records(DNS_SWEEP_LIMIT).await {
+            Ok(stale) => {
+                for (ip, record) in stale {
+                    self.submit_dns(ip, cleanup(record), None);
+                }
+            }
+            Err(err) => error!(?err, "failed to look up DNS records of expired leases"),
+        }
     }
 
     /// Handle a DHCPREQUEST, dispatching on the RFC 2131 §4.3.2 client state.
@@ -526,16 +773,8 @@ where
         // insert lease into cache, bound to the address we just granted
         self.cache_insert(client_id, ip, lease.0);
 
-        // do ddns update. Consider this as a plugin?
-        let dhcid = dhcid(self.cfg.v4(), ctx.msg());
-        if let Err(err) = self
-            .ddns
-            .update(ctx, dhcid, self.cfg.v4().ddns(), range, ip, lease.0)
-            // the reason for not updating has been logged already
-            && !matches!(err, ddns::DdnsError::NoUpdate)
-        {
-            error!(?err, "error during ddns update");
-        }
+        self.release_others(client_id, network, ip, true).await;
+        self.update_dns(ctx, range, ip, lease.0).await;
         Ok(true)
     }
 
@@ -559,9 +798,10 @@ where
     }
 
     async fn release(&self, ctx: &mut MsgContext<Message>, client_id: &[u8]) -> Result<Action> {
-        let ip = ctx.msg().ciaddr().into();
-        if let Some(info) = self.ip_mgr.release_ip(ip, client_id).await? {
+        let ip = ctx.msg().ciaddr();
+        if let Some(info) = self.ip_mgr.release_ip(ip.into(), client_id).await? {
             self.cache_remove(client_id);
+            self.forget_dns(ip).await;
             debug!(?info, "released ip");
         } else {
             debug!(?ip, ?client_id, "ip not found in storage");
@@ -583,10 +823,12 @@ where
         } else {
             Err(anyhow!("decline has no option 50 (requested IP)"))
         }?;
+        let declined_ip = *declined_ip;
         let expires_at = SystemTime::now() + network.probation_period();
         self.ip_mgr
-            .probate_ip((*declined_ip).into(), client_id, expires_at)
+            .probate_ip(declined_ip.into(), client_id, expires_at)
             .await?;
+        self.forget_dns(declined_ip).await;
         // IP is declined, remove from cache. The renew cache is keyed by
         // client_id (opt 61 when present), NOT chaddr -- using chaddr here left
         // the entry in place whenever the two differ, so a just-probated address
@@ -599,6 +841,35 @@ where
         );
         Ok(Action::Continue)
     }
+}
+
+/// The addresses of `network`, which its ranges are part of.
+fn subnet_range(network: &Network) -> RangeInclusive<Ipv4Addr> {
+    let subnet = network.full_subnet();
+    subnet.network()..=subnet.broadcast()
+}
+
+fn dns_record(update: &Update) -> DnsRecord {
+    let (dhcid_type, dhcid) = update.duid.as_parts();
+    DnsRecord {
+        name: update.domain.to_ascii(),
+        dhcid_type,
+        dhcid: dhcid.to_vec(),
+        forward: update.forward,
+    }
+}
+
+fn cleanup(record: DnsRecord) -> Option<Cleanup> {
+    let cleanup = Cleanup::from_parts(
+        &record.name,
+        record.dhcid_type,
+        record.dhcid,
+        record.forward,
+    );
+    if cleanup.is_none() {
+        error!(name = ?record.name, "unusable DNS record in storage");
+    }
+    cleanup
 }
 
 /// When the lease will expire at
@@ -1053,6 +1324,207 @@ mod tests {
                 .has_msg_type(v4::MessageType::Nak),
             "an out-of-pool request must not be NAKed"
         );
+        Ok(())
+    }
+
+    /// Send a message from the client `id` and return the response.
+    async fn send<S: Storage>(
+        leases: &Leases<S>,
+        id: u8,
+        msg_type: v4::MessageType,
+        requested: Option<&str>,
+        opts: Vec<v4::DhcpOption>,
+    ) -> Result<Message> {
+        let mut ctx = message_type::util::blank_ctx(
+            "192.168.0.1:67".parse()?,
+            "192.168.0.1".parse()?,
+            "192.168.0.1".parse()?,
+            msg_type,
+        )?;
+        let msg = ctx.msg_mut();
+        msg.set_chaddr(&[2, 0, 0, 0, 0, id]);
+        if let Some(ip) = requested {
+            msg.opts_mut()
+                .insert(v4::DhcpOption::RequestedIpAddress(ip.parse()?));
+        }
+        if msg_type == v4::MessageType::Request {
+            msg.opts_mut()
+                .insert(v4::DhcpOption::ServerIdentifier("192.168.0.1".parse()?));
+        }
+        for opt in opts {
+            msg.opts_mut().insert(opt);
+        }
+        ctx.resp_msg_mut()
+            .unwrap()
+            .opts_mut()
+            .insert(v4::DhcpOption::MessageType(v4::MessageType::Ack));
+        leases.handle(&mut ctx).await?;
+        Ok(ctx.resp_msg().unwrap().clone())
+    }
+
+    fn remaining(state: &State) -> Duration {
+        state
+            .as_ref()
+            .expires_at()
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
+
+    /// A DISCOVER in the name of a client with a lease offers that address and
+    /// leaves the lease as it is.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_discover_keeps_the_lease() -> Result<()> {
+        const DISCOVER: v4::MessageType = v4::MessageType::Discover;
+        const REQUEST: v4::MessageType = v4::MessageType::Request;
+        let leases = new_leases().await?;
+        send(&leases, 1, REQUEST, Some("192.168.0.120"), vec![]).await?;
+        let ip = "192.168.0.120".parse()?;
+        let before = leases.ip_mgr.get(ip).await?.unwrap();
+        assert!(matches!(before, State::Leased(_)));
+        assert!(remaining(&before) > OFFER_TIME);
+
+        for requested in [None, Some("192.168.0.130")] {
+            let offer = send(&leases, 1, DISCOVER, requested, vec![]).await?;
+            assert_eq!(IpAddr::V4(offer.yiaddr()), ip);
+        }
+        let after = leases.ip_mgr.get(ip).await?.unwrap();
+        assert!(matches!(after, State::Leased(_)));
+        assert_eq!(after.as_ref().expires_at(), before.as_ref().expires_at());
+        // another client gets another address
+        let offer = send(&leases, 2, DISCOVER, Some("192.168.0.120"), vec![]).await?;
+        assert_ne!(IpAddr::V4(offer.yiaddr()), ip);
+        Ok(())
+    }
+
+    /// One client id can't collect addresses by asking for one after another.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_one_address_per_client() -> Result<()> {
+        const DISCOVER: v4::MessageType = v4::MessageType::Discover;
+        const REQUEST: v4::MessageType = v4::MessageType::Request;
+        let leases = new_leases().await?;
+        let held = async |leased: bool| -> Result<Vec<IpAddr>> {
+            let range = Ipv4Addr::new(192, 168, 0, 0)..=Ipv4Addr::new(192, 168, 0, 255);
+            Ok(leases
+                .ip_mgr
+                .held_in_range(range, &[2, 0, 0, 0, 0, 1])
+                .await?
+                .iter()
+                .filter(|state| matches!(state, State::Leased(_)) == leased)
+                .map(|state| state.as_ref().ip())
+                .collect())
+        };
+        for ip in ["192.168.0.110", "192.168.0.111", "192.168.0.112"] {
+            send(&leases, 1, DISCOVER, Some(ip), vec![]).await?;
+            assert_eq!(held(false).await?, [ip.parse::<IpAddr>()?]);
+        }
+        for ip in ["192.168.0.120", "192.168.0.121", "192.168.0.122"] {
+            send(&leases, 1, REQUEST, Some(ip), vec![]).await?;
+            assert_eq!(held(true).await?, [ip.parse::<IpAddr>()?]);
+            assert!(held(false).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Rapid Commit answers with a lease, so the entry lasts as long as the
+    /// client is told, also when it already has the lease.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_rapid_commit_stores_the_lease_time() -> Result<()> {
+        const DISCOVER: v4::MessageType = v4::MessageType::Discover;
+        let yaml = SAMPLE_YAML.replacen("v4:\n", "v4:\n    rapid_commit: true\n", 1);
+        let cfg = DhcpConfig::parse_str(yaml).unwrap();
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let leases = Leases::new(Arc::new(cfg), mgr);
+        for _ in 0..2 {
+            let ack = send(
+                &leases,
+                1,
+                DISCOVER,
+                Some("192.168.0.120"),
+                vec![v4::DhcpOption::RapidCommit],
+            )
+            .await?;
+            let Some(v4::DhcpOption::AddressLeaseTime(told)) =
+                ack.opts().get(OptionCode::AddressLeaseTime)
+            else {
+                panic!("no lease time in {ack:?}");
+            };
+            let state = leases.ip_mgr.get(ack.yiaddr().into()).await?.unwrap();
+            assert!(matches!(state, State::Leased(_)));
+            let stored = remaining(&state).as_secs();
+            assert!(stored + 5 >= u64::from(*told), "{stored} < {told}");
+        }
+        Ok(())
+    }
+
+    /// Option 61 set to another client's hardware address is not that client.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_client_id_is_not_a_hardware_address() -> Result<()> {
+        const DISCOVER: v4::MessageType = v4::MessageType::Discover;
+        const REQUEST: v4::MessageType = v4::MessageType::Request;
+        let leases = new_leases().await?;
+        send(&leases, 1, REQUEST, Some("192.168.0.120"), vec![]).await?;
+        let as_first = || vec![v4::DhcpOption::ClientIdentifier(vec![2, 0, 0, 0, 0, 1])];
+        let offer = send(&leases, 9, DISCOVER, None, as_first()).await?;
+        assert_ne!(offer.yiaddr(), Ipv4Addr::new(192, 168, 0, 120));
+        let nak = send(&leases, 9, REQUEST, Some("192.168.0.120"), as_first()).await?;
+        assert!(nak.opts().has_msg_type(v4::MessageType::Nak));
+        // its own address is fine, with or without the option
+        let ack = send(&leases, 1, REQUEST, Some("192.168.0.120"), as_first()).await?;
+        assert!(ack.opts().has_msg_type(v4::MessageType::Ack));
+        Ok(())
+    }
+
+    /// The name of a lease is remembered and forgotten with it.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_dns_record_follows_the_lease() -> Result<()> {
+        const REQUEST: v4::MessageType = v4::MessageType::Request;
+        let yaml = SAMPLE_YAML.replacen(
+            "v4:\n",
+            "v4:\n    ddns: { forward: [], reverse: [], tsig_keys: {} }\n",
+            1,
+        );
+        let cfg = DhcpConfig::parse_str(yaml).unwrap();
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let leases = Leases::new(Arc::new(cfg), mgr);
+        let name = |name: &str| {
+            let fqdn = v4::fqdn::ClientFQDN::new(
+                v4::fqdn::FqdnFlags::default().set_s(true),
+                name.parse().unwrap(),
+            );
+            vec![v4::DhcpOption::ClientFQDN(fqdn)]
+        };
+        let ip = "192.168.0.120";
+        let record = async |ip: &str| -> Result<Option<String>> {
+            let ip = ip.parse()?;
+            let record = leases.ip_mgr.swap_dns_record(ip, None).await?;
+            leases.ip_mgr.swap_dns_record(ip, record.clone()).await?;
+            Ok(record.map(|record| record.name))
+        };
+        let first = send(&leases, 1, REQUEST, Some(ip), name("pc1.example.com.")).await?;
+        assert!(first.opts().has_msg_type(v4::MessageType::Ack));
+        let stored = record(ip).await?.expect("the name is remembered");
+        assert!(stored.starts_with("pc1."), "{stored}");
+        // it moves with the client
+        let next = "192.168.0.121";
+        send(&leases, 1, REQUEST, Some(next), name("pc1.example.com.")).await?;
+        assert_eq!(record(ip).await?, None);
+        assert!(record(next).await?.is_some());
+
+        let mut ctx = message_type::util::blank_ctx(
+            "192.168.0.1:67".parse()?,
+            "192.168.0.1".parse()?,
+            "192.168.0.1".parse()?,
+            v4::MessageType::Release,
+        )?;
+        ctx.msg_mut().set_chaddr(&[2, 0, 0, 0, 0, 1]);
+        ctx.msg_mut().set_ciaddr(next.parse::<Ipv4Addr>()?);
+        leases.handle(&mut ctx).await?;
+        assert_eq!(record(next).await?, None);
         Ok(())
     }
 

@@ -25,6 +25,9 @@ use std::{fmt::Debug, net::Ipv4Addr};
 
 use config::{DhcpConfig, client_classes};
 
+/// The longest DHCPv4 client identifier (option 61) we take, in bytes.
+const MAX_CLIENT_ID_LEN: usize = 255;
+
 #[derive(Register)]
 #[register(msg(Message))]
 #[register(msg(v6::Message))]
@@ -144,6 +147,12 @@ impl Plugin<Message> for MsgType {
         }
 
         let client_id = self.cfg.v4().client_id(req).to_vec(); // to_vec required b/c of borrowck error
+        // an option can't be longer than this, except when a client splits it up
+        // (RFC 3396); the id is stored with the lease and in several caches
+        if client_id.len() > MAX_CLIENT_ID_LEN {
+            debug!(len = client_id.len(), "client id is too long; dropping");
+            return Ok(Action::NoResponse);
+        }
         if !self.flood_check(&client_id) {
             metrics::FLOOD_THRESHOLD_COUNT.inc();
             debug!(
@@ -398,7 +407,8 @@ pub mod util {
     }
 
     pub fn client_classes(cfg: &Config, ctx: &MsgContext<Message>) -> Result<Option<Vec<String>>> {
-        // TODO: what should we do if there is an error processing client classes?
+        // on an error no class matches. The `DROP` class is taken care of in
+        // the evaluation: a packet that can't be evaluated is dropped.
         Ok(cfg
             .eval_client_classes(ctx.msg(), util::packet_details(cfg, ctx.meta())?)
             .and_then(|classes| match classes {

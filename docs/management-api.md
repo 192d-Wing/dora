@@ -15,6 +15,15 @@ Two mechanisms, and a request is authorized if **either** succeeds:
   request presenting a certificate that verifies against the trust anchors is
   authorized without a bearer token.
 
+With a client-CA configured, the bearer token only **reads**: every request that
+changes something (all of `/v1/actions/*` and config uploads) needs a client
+certificate, and gets `403` without one.
+
+Changes sent by a web page of another origin are refused with `403`, going by the
+`Sec-Fetch-Site` and `Origin` headers that browsers add. This does not protect an
+API without authentication from a page that reaches it under a host name of its
+own (DNS rebinding): don't run one where browsers can connect to it.
+
 Public routes (no auth): `GET /health`, `GET /ready`, `GET /openapi.json`, and
 `GET /docs` (interactive Swagger UI + its assets).
 
@@ -41,25 +50,25 @@ provides the client-CA bundle.
 | `--external-api-tls-client-ca` / `EXTERNAL_API_TLS_CLIENT_CA` | client-cert trust anchors (PEM); enables mTLS |
 | `--external-api-tls-reload-secs` / `EXTERNAL_API_TLS_RELOAD_SECS` | how often to re-read the files (default 30) |
 
-- TLS is enabled when **both** cert and key are set; otherwise the API serves
+- TLS is enabled when cert and key are set. Setting one without the other, or a
+  client-CA without them, is a startup error. With none of them the API serves
   plaintext (the default for local/dev, intended behind a terminating proxy) and
   logs a warning if the address is not a loopback one.
-- The listener accepts up to 1024 connections at once, with or without TLS, and
-  requests are authenticated before their body is read.
+- The listener accepts up to 1024 connections at once, 128 from one address, with
+  or without TLS, and requests are authenticated before their body is read. A
+  connection without a request in progress is closed after 60 seconds.
 - **Key exchange.** ML-KEM-1024 is preferred (SecP384r1MLKEM1024, then
   MLKEM1024). Clients without it negotiate P-384, X25519 or P-256;
   X25519MLKEM768 is not accepted.
 - **Optional vs mandatory mTLS.** With a client-CA **and** a bearer token
-  configured, mTLS is *optional* — a client may present a cert or use the bearer.
+  configured, mTLS is *optional* — a client may present a cert, or use the bearer
+  to read.
   With a client-CA and **no** bearer token, mTLS is *mandatory* at the TLS layer
   (a certless client can't connect), so a `client-ca`-only deployment can never
   be left open to unauthenticated clients.
 
 Protected routes fail closed when neither method is configured. For trusted local
 development only, set `DORA_API_ALLOW_UNAUTHENTICATED=true` to explicitly opt out.
-- The config-lifecycle write endpoints (below) additionally **require** a
-  verified client certificate whenever a client-CA is configured — this is how a
-  GitOps orchestrator's certificate gates configuration pushes in production.
 
 Example (production, GitOps orchestrator pushes config over mTLS):
 
@@ -95,8 +104,7 @@ operations, and prefer running the API over mTLS in production.
   process exits and relies on a supervisor (systemd/Kubernetes) to bring it back.
   Candidate validation is parse-level (matches the on-disk loader) and does not
   perform a full dry-run boot, so a config that fails at interface/socket bind
-  would surface on the restart. These endpoints require mTLS when a client-CA is
-  configured.
+  would surface on the restart.
 - **`drain` / `maintenance-mode`**: suppress new leases (and, for maintenance,
   renewals) in the DHCP datapath — clients won't get addresses while active.
 - **`shutdown`**: begins a graceful shutdown; the process exits after the grace
@@ -104,7 +112,8 @@ operations, and prefer running the API over mTLS in production.
 - **`{create,update,delete}-reservation`**: change which addresses clients
   receive (runtime reservations override config reservations and the pool).
 - **`release-lease`**: frees a lease immediately; the address may be handed to
-  another client. `ddns_cleanup` also removes the reverse DNS record.
+  another client. `ddns_cleanup` also removes the DNS records dora
+  registered for the lease.
 - **`trigger-ddns-update`**: performs DNS updates/deletes against the configured
   DDNS servers (v4).
 

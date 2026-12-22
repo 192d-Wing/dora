@@ -106,9 +106,13 @@ impl Updater {
         }
     }
 
-    /// Remove the forward A + DHCID records for `name` (RFC 4703 §5.5), but only
-    /// if the DHCID matches this client's, so we never delete another client's
-    /// records. NXDOMAIN/NXRRSET (already gone) is treated as success.
+    /// Remove the forward records of a lease that ended (RFC 4703 §5.5), but
+    /// only if the DHCID matches this client's, so we never delete another
+    /// client's records. Records that are already gone count as removed.
+    ///
+    /// Two updates: the A record of `leased` goes first, and the DHCID only when
+    /// no address is left at the name, since the client may meanwhile have
+    /// registered it for another address.
     pub async fn forward_cleanup(
         &mut self,
         zone: Name,
@@ -116,24 +120,27 @@ impl Updater {
         duid: DhcId,
         leased: Ipv4Addr,
     ) -> Result<(), UpdateError> {
-        let message = cleanup_forward(zone, domain, duid, leased, false)?;
-        self.send_delete(message).await
+        let address = cleanup_forward(zone.clone(), domain.clone(), duid.clone(), leased, false)?;
+        let address = self.send_delete(address).await;
+        // does nothing if the address is still there
+        let dhcid = self
+            .send_delete(cleanup_dhcid(zone, domain, duid, false)?)
+            .await;
+        address.and(dhcid)
     }
 
     /// Remove the reverse PTR + DHCID records for `leased`'s in-addr.arpa name.
-    /// Keyed only by the address, so no hostname/DHCID is needed.
     ///
-    /// CAVEAT: unlike [`Self::forward_cleanup`] this is NOT DHCID-gated (the
-    /// reverse record has no per-client name to hash), so if the address has
-    /// been re-leased to another client this would remove that client's PTR.
-    /// Callers should only reverse-cleanup an address they just released. This
-    /// matches ISC dhcpd's reverse-cleanup behavior.
+    /// With `domain`, only while the PTR still names it. Without, whatever is
+    /// there is removed, so if the address has been leased again this would
+    /// remove the new client's PTR: only do that for an address just released.
     pub async fn reverse_cleanup(
         &mut self,
         zone: Name,
         leased: Ipv4Addr,
+        domain: Option<Name>,
     ) -> Result<(), UpdateError> {
-        let message = cleanup_reverse(zone, leased, false)?;
+        let message = cleanup_reverse(zone, leased, domain, false)?;
         self.send_delete(message).await
     }
 
@@ -145,10 +152,14 @@ impl Updater {
         let resp = self.client.send_message(request).first_answer().await?;
         match resp.response_code {
             // NoError = deleted. NXDomain (name absent) and NXRRSet (the DHCID
-            // prerequisite didn't match, or the RRset was already gone) both mean
-            // there is nothing of ours left to remove — the desired end state for
-            // an idempotent, DHCID-gated cleanup.
-            ResponseCode::NoError | ResponseCode::NXDomain | ResponseCode::NXRRSet => Ok(()),
+            // or PTR prerequisite didn't match, or the RRset was already gone)
+            // both mean there is nothing of ours left to remove, and YXRRSet that
+            // the name still has an address and keeps its DHCID: the desired end
+            // states of an idempotent, gated cleanup.
+            ResponseCode::NoError
+            | ResponseCode::NXDomain
+            | ResponseCode::NXRRSet
+            | ResponseCode::YXRRSet => Ok(()),
             rc => Err(UpdateError::ResponseCode(rc)),
         }
     }
@@ -191,7 +202,7 @@ pub fn update(
     message.add_update(a_record);
     message.add_update(dhcid_record);
 
-    trace!(?message, "created ddns update message");
+    trace!(update = ?message, "created ddns update message");
 
     Ok(message)
 }
@@ -226,10 +237,14 @@ pub fn update_present(
     );
     message.add_pre_requisite(dhcid_record);
 
+    // replace the address: the client has moved here from its previous one
+    let mut previous = Record::update0(name.clone(), 0, RecordType::A);
+    previous.dns_class = DNSClass::ANY;
+    message.add_update(previous);
     let a_record: Record = Record::from_rdata(name, ttl, A(leased).into_rdata());
     message.add_update(a_record);
 
-    trace!(?message, "created update message with dhcid");
+    trace!(update = ?message, "created update message with dhcid");
     Ok(message)
 }
 
@@ -249,11 +264,10 @@ pub fn delete(
     let rev_ip = Name::from_str(&reverse_ip(leased)).unwrap();
     let mut message = update_msg(zone_origin, use_edns);
 
-    // delete
-    let owner = Record::update0(rev_ip.clone(), 0, RecordType::ANY);
-    let dhcid = Record::update0(rev_ip.clone(), 0, RecordType::ANY);
-    message.add_update(owner);
-    message.add_update(dhcid);
+    // delete all RRsets of the name (class ANY, RFC 2136 §2.5.3)
+    let mut previous = Record::update0(rev_ip.clone(), 0, RecordType::ANY);
+    previous.dns_class = DNSClass::ANY;
+    message.add_update(previous);
     // add
     let ptr_record = Record::from_rdata(rev_ip.clone(), ttl, PTR(name.clone()).into_rdata());
     let dhcid_record = Record::from_rdata(
@@ -267,13 +281,26 @@ pub fn delete(
     message.add_update(ptr_record);
     message.add_update(dhcid_record);
 
-    trace!(?message, "created delete message");
+    trace!(update = ?message, "created delete message");
     Ok(message)
 }
 
-/// Build a forward-zone cleanup: delete the A RR + DHCID RRset at `name`, gated
-/// on a prerequisite that our DHCID is present (so another client's identically
-/// named records are never removed). RFC 4703 §5.5 / RFC 2136 §2.5.
+/// The prerequisite that the DHCID at `name` is `duid`'s (value-dependent, RFC
+/// 2136 §2.4.2), so another client's records are never touched.
+fn dhcid_is(name: &Name, duid: &DhcId) -> Result<hickory_proto::rr::Record, NameError> {
+    use hickory_proto::rr::{RData, Record, rdata::NULL};
+    Ok(Record::from_rdata(
+        name.clone(),
+        0,
+        RData::Unknown {
+            code: Unknown(49),
+            rdata: NULL::with(duid.rdata(name)?),
+        },
+    ))
+}
+
+/// Build the first half of a forward-zone cleanup: delete the A RR of `leased`
+/// at `name` if our DHCID is there. RFC 4703 §5.5 / RFC 2136 §2.5.4.
 pub fn cleanup_forward(
     zone_origin: Name,
     name: Name,
@@ -281,48 +308,66 @@ pub fn cleanup_forward(
     leased: Ipv4Addr,
     use_edns: bool,
 ) -> Result<hickory_proto::op::Message, NameError> {
-    use hickory_proto::{
-        op::UpdateMessage,
-        rr::{RData, Record, rdata::NULL},
-    };
+    use hickory_proto::{op::UpdateMessage, rr::Record};
 
     let mut message = update_msg(zone_origin, use_edns);
+    message.add_pre_requisite(dhcid_is(&name, &duid)?);
 
-    // prerequisite: the DHCID RR at `name` equals ours (value-dependent, class IN)
-    let dhcid = NULL::with(duid.rdata(&name)?);
-    let dhcid_prereq = Record::from_rdata(
-        name.clone(),
-        0,
-        RData::Unknown {
-            code: Unknown(49),
-            rdata: dhcid.clone(),
-        },
-    );
-    message.add_pre_requisite(dhcid_prereq);
-
-    // delete this specific A RR (class NONE), and the DHCID RRset (class ANY)
-    let mut a_del = Record::from_rdata(name.clone(), 0, A(leased).into_rdata());
+    // this specific RR (class NONE)
+    let mut a_del = Record::from_rdata(name, 0, A(leased).into_rdata());
     a_del.dns_class = DNSClass::NONE;
-    let mut dhcid_del = Record::update0(name, 0, RecordType::Unknown(49));
-    dhcid_del.dns_class = DNSClass::ANY;
     message.add_update(a_del);
+
+    trace!(update = ?message, "created forward cleanup message");
+    Ok(message)
+}
+
+/// Build the second half: delete the DHCID at `name` if it is ours and no
+/// address is left there.
+pub fn cleanup_dhcid(
+    zone_origin: Name,
+    name: Name,
+    duid: DhcId,
+    use_edns: bool,
+) -> Result<hickory_proto::op::Message, NameError> {
+    use hickory_proto::{op::UpdateMessage, rr::Record};
+
+    let mut message = update_msg(zone_origin, use_edns);
+    message.add_pre_requisite(dhcid_is(&name, &duid)?);
+    for address in [RecordType::A, RecordType::AAAA] {
+        // "RRset does not exist" (RFC 2136 §2.4.3)
+        let mut absent = Record::update0(name.clone(), 0, address);
+        absent.dns_class = DNSClass::NONE;
+        message.add_pre_requisite(absent);
+    }
+    let mut dhcid_del = Record::update0(name, 0, Unknown(49));
+    dhcid_del.dns_class = DNSClass::ANY;
     message.add_update(dhcid_del);
 
-    trace!(?message, "created forward cleanup message");
+    trace!(update = ?message, "created forward dhcid cleanup message");
     Ok(message)
 }
 
 /// Build a reverse-zone cleanup: delete the PTR + DHCID RRsets at the leased
-/// address's in-addr.arpa name.
+/// address's in-addr.arpa name, if `domain` is given only while the PTR names it.
 pub fn cleanup_reverse(
     zone_origin: Name,
     leased: Ipv4Addr,
+    domain: Option<Name>,
     use_edns: bool,
 ) -> Result<hickory_proto::op::Message, NameError> {
     use hickory_proto::{op::UpdateMessage, rr::Record};
 
     let rev_ip = Name::from_str(&reverse_ip(leased))?;
     let mut message = update_msg(zone_origin, use_edns);
+
+    if let Some(domain) = domain {
+        message.add_pre_requisite(Record::from_rdata(
+            rev_ip.clone(),
+            0,
+            PTR(domain).into_rdata(),
+        ));
+    }
 
     // delete the PTR and DHCID RRsets at the reverse name (class ANY, ttl 0)
     let mut ptr_del = Record::update0(rev_ip.clone(), 0, RecordType::PTR);
@@ -332,7 +377,7 @@ pub fn cleanup_reverse(
     message.add_update(ptr_del);
     message.add_update(dhcid_del);
 
-    trace!(?message, "created reverse cleanup message");
+    trace!(update = ?message, "created reverse cleanup message");
     Ok(message)
 }
 

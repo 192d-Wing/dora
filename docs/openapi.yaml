@@ -7,7 +7,10 @@ info:
     Dora's v1 management API exposes health, readiness, server metadata,
     leases, reservations, metrics, configuration management, and operational
     automation. All responses use application/json. Sensitive endpoints accept
-    either a Bearer token or a valid mTLS client certificate.
+    either a Bearer token or a valid mTLS client certificate. When the server has
+    a client CA configured, requests that change state require the certificate and
+    are otherwise answered with 403. So are state changes that a browser sends on
+    behalf of another site.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
   - url: http://127.0.0.1:3333

@@ -42,7 +42,7 @@ pub use pool::{NetworkParams, Pool};
 use core::fmt;
 use std::{
     collections::{HashSet, VecDeque},
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
     sync::{
         Arc,
@@ -183,6 +183,38 @@ pub trait Storage: Send + Sync + 'static {
     async fn release_ip(&self, ip: IpAddr, id: &[u8]) -> Result<Option<ClientInfo>, Self::Error>;
     async fn delete(&self, ip: IpAddr) -> Result<(), Self::Error>;
 
+    /// The unexpired v4 entries in `range` held by `id`, in ascending order.
+    async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>, Self::Error>;
+    /// Release the unexpired v4 entries in `range` held by `id`, except `keep`:
+    /// only its unconfirmed offers, or its leases too if `leases` is set.
+    /// Returns the released addresses.
+    async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>, Self::Error>;
+
+    // ---- DNS records --------------------------------------------------------
+    /// Atomically replace the DNS record remembered for `ip` with `new` (`None`
+    /// forgets it) and return the previous one if it was different.
+    async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, Self::Error>;
+    /// Forget and return up to `limit` DNS records whose address no longer has
+    /// an unexpired lease.
+    async fn take_stale_dns_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, Self::Error>;
+
     /// Atomically take over the lowest address in `range` that is expired or
     /// already owned by `id`, skipping `exclusions`: an address excluded (or
     /// reserved) after it was leased must not be handed out again.
@@ -284,6 +316,21 @@ pub trait Storage: Send + Sync + 'static {
     async fn get_server_mode(&self) -> Result<Option<String>, Self::Error>;
     /// persist the cluster server mode (its snake_case string form)
     async fn set_server_mode(&self, mode: &str) -> Result<(), Self::Error>;
+}
+
+/// The DNS records registered for a leased IPv4 address: what is needed to
+/// remove them again, which the DHCID proves we may do (RFC 4703 §5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "redb", derive(serde::Serialize, serde::Deserialize))]
+pub struct DnsRecord {
+    /// fully qualified name
+    pub name: String,
+    /// DHCID identifier type code (RFC 4701 §3.3)
+    pub dhcid_type: u8,
+    /// the client identity the DHCID digest is computed from
+    pub dhcid: Vec<u8>,
+    /// whether the forward (A) record is ours, or only the PTR
+    pub forward: bool,
 }
 
 /// A persisted staged config candidate (one row of `config_candidates`).
@@ -631,6 +678,9 @@ where
         reserved: HashSet<IpAddr>,
     ) -> Result<IpAddr, IpError<T::Error>> {
         const MAX_ATTEMPTS: usize = 2;
+        // Every address that answers the probe is put on probation, so without a
+        // limit one request could take a whole range out of service.
+        const MAX_IN_USE: usize = 3;
         let subnet = network.subnet();
         // family-neutral exclusion set for the storage layer
         let mut exclusions: HashSet<IpAddr> = range.exclusions();
@@ -638,12 +688,13 @@ where
         // allocation can lose a race under high contention (two clients picking
         // the same candidate address), so we make a few attempts to get an address.
         let mut attempts = 0;
+        let mut in_use = 0;
         loop {
             let ip_range = range.start()..=range.end();
-            if attempts > MAX_ATTEMPTS {
+            if attempts > MAX_ATTEMPTS || in_use >= MAX_IN_USE {
                 return Err(IpError::MaxAttempts {
                     range: ip_range,
-                    attempts,
+                    attempts: attempts + in_use,
                 });
             }
             // find the min expired IP or where id matches
@@ -690,6 +741,7 @@ where
                         // already probated inside ping_check; move to the next
                         // candidate address.
                         info!(?err, ?ip, "address in use, probated; trying next");
+                        in_use += 1;
                         continue;
                     }
                 }
@@ -1139,6 +1191,46 @@ where
     ) -> Result<Option<ClientInfo>, IpError<T::Error>> {
         // TODO: this deletes the entry, but we don't really need to
         Ok(self.store.release_ip(ip, id).await?)
+    }
+
+    /// The unexpired v4 entries `id` holds in `range`.
+    pub async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>, IpError<T::Error>> {
+        Ok(self.store.held_in_range(range, id).await?)
+    }
+
+    /// Release what `id` holds in `range` besides `keep`, so that one client
+    /// identifier occupies one address: its other offers, and with `leases` its
+    /// other leases too.
+    pub async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>, IpError<T::Error>> {
+        Ok(self.store.release_others(range, id, keep, leases).await?)
+    }
+
+    /// Replace the DNS record remembered for `ip`, returning the previous one if
+    /// it was different.
+    pub async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, IpError<T::Error>> {
+        Ok(self.store.swap_dns_record(ip, new).await?)
+    }
+
+    /// Forget and return DNS records whose lease has ended.
+    pub async fn take_stale_dns_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, IpError<T::Error>> {
+        Ok(self.store.take_stale_dns_records(limit).await?)
     }
 
     /// Will mark IP for probation if it is un-expired and ip/id match

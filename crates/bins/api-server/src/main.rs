@@ -33,7 +33,8 @@ fn main() -> Result<()> {
     let dotenv = dotenv::dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
-    debug!(?config, ?trace_config);
+    // not `config`: the database URL in it may hold a password
+    debug!(?trace_config);
     match dotenv {
         Ok(path) => debug!(?path, ".env loaded"),
         Err(err) => debug!(?err, ".env file not loaded"),
@@ -67,34 +68,14 @@ async fn start(config: cli::Config) -> Result<()> {
     )
     .with_mode(mode.clone())
     .with_reservations(reservations.clone());
-    // enable in-process TLS (+ optional mTLS) when a cert/key pair is configured
-    match (
+    // in-process TLS (+ optional mTLS)
+    if let Some(tls) = external_api::tls::TlsConfig::from_options(
         config.external_api_tls_cert.clone(),
         config.external_api_tls_key.clone(),
-    ) {
-        (Some(cert), Some(key)) => {
-            api = api.with_tls(external_api::tls::TlsConfig {
-                cert,
-                key,
-                client_ca: config.external_api_tls_client_ca.clone(),
-                // recomputed inside with_tls based on whether a bearer token is set
-                require_client_auth: false,
-                reload_interval: std::time::Duration::from_secs(
-                    config.external_api_tls_reload_secs,
-                ),
-            });
-        }
-        (None, None) => {
-            if config.external_api_tls_client_ca.is_some() {
-                warn!(
-                    "--external-api-tls-client-ca set without --external-api-tls-cert/-key; \
-                     mTLS is ignored and the API serves plaintext"
-                );
-            }
-        }
-        _ => warn!(
-            "only one of --external-api-tls-cert / --external-api-tls-key set; serving plaintext"
-        ),
+        config.external_api_tls_client_ca.clone(),
+        std::time::Duration::from_secs(config.external_api_tls_reload_secs),
+    )? {
+        api = api.with_tls(tls);
     }
     debug!("changing health to good");
     api.sender()

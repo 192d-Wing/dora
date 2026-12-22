@@ -20,6 +20,7 @@ spec:
         app.kubernetes.io/name: usg-dora-db
         app.kubernetes.io/component: database
     spec:
+      automountServiceAccountToken: false
       {{- if .Values.db.tls.secretName }}
       initContainers:
         # PostgreSQL refuses a key it doesn't own or that others can read, and a
@@ -47,6 +48,10 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.db.image }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
           {{- if .Values.db.tls.secretName }}
           args:
             - "-c"
@@ -121,3 +126,31 @@ spec:
     - name: postgres
       port: 5432
       targetPort: postgres
+---
+# Only dora talks to its database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: usg-dora-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dora.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: usg-dora-db
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - usg-dora-v4-server
+                  - usg-dora-v6-server
+                  - usg-dora-api
+                  - usg-dora-migrate
+      ports:
+        - port: postgres
+          protocol: TCP

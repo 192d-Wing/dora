@@ -10,13 +10,16 @@ binary or image instead — see [docs/embedded.md](../docs/embedded.md).)
 
 ```sh
 # Deploy the windep site
-helm install dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml
+helm install dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml \
+  --set-file db.password=db-password.txt
 
 # Deploy with an external config file instead of a bundled site
-helm install dora deploy/chart/ --set-file doraConfig=path/to/config.yaml
+helm install dora deploy/chart/ --set-file doraConfig=path/to/config.yaml \
+  --set-file db.password=db-password.txt
 
 # Upgrade
-helm upgrade dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml
+helm upgrade dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml \
+  --set-file db.password=db-password.txt
 ```
 
 ## Site configs
@@ -24,9 +27,9 @@ helm upgrade dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml
 Each site is a directory under `deploy/chart/sites/<site>/` containing:
 
 - **`config.yaml`** — the DHCP config (networks, ranges, options)
-- **`values.yaml`** — site-specific Helm values (VIPs, BGP label, storage class, DB password)
+- **`values.yaml`** — site-specific Helm values (VIPs, BGP label, storage class)
 
-The site's `config.yaml` is loaded into the `dora-config` ConfigMap via the
+The site's `config.yaml` is loaded into the `dora-config` Secret via the
 `site:` value. The site's `values.yaml` is passed with `-f` to override the
 chart defaults.
 
@@ -37,7 +40,8 @@ files. To use a config file outside the chart, pass it with
 ## What you MUST edit
 
 1. **VIPs** — `values.yaml` → `vips.ipv4`, `vips.ipv6`, `vips.api`
-2. **DB password** — `values.yaml` → `db.password` (or use an external secret)
+2. **DB password** — `db.password`, e.g. `--set-file db.password=<file>`; the chart
+   does not render without it
 3. **DHCP config** — the site config file in `deploy/chart/sites/`
 4. **BGP label** — `values.yaml` → `bgp.advertiseLabel` (must match your
    `CiliumBGPPeerConfig`'s `advertisements.matchLabels`)
@@ -73,7 +77,7 @@ The API **fails closed** by default — it will not serve requests without
 authentication configured.
 
 Configure a **bearer token** by creating the `dora-api` secret (step 6 above).
-For production prefer **mTLS**: mount a server cert/key and a client-CA bundle
+For production prefer **mTLS**, which then also is required for every change: mount a server cert/key and a client-CA bundle
 and set `--external-api-tls-cert` / `--external-api-tls-key` /
 `--external-api-tls-client-ca` (see [`docs/management-api.md`](../docs/management-api.md)).
 
@@ -83,7 +87,7 @@ and set `--external-api-tls-cert` / `--external-api-tls-key` /
 ## Upgrading
 
 ```sh
-helm upgrade dora deploy/chart/
+helm upgrade dora deploy/chart/ -f <site values> --set-file db.password=db-password.txt
 ```
 
 ## Uninstalling

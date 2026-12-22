@@ -762,7 +762,7 @@ macro_rules! storage_conformance_tests {
 
     use $crate::{
         ConfigCandidateRecord, IpState, OperationRecord, OperationStatus,
-        RuntimeReservationRecord, State, Storage,
+        DnsRecord, RuntimeReservationRecord, State, Storage,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1361,6 +1361,108 @@ macro_rules! storage_conformance_tests {
 
     /// A client chooses the address it asks for, so an entry at the end of the
     /// range must not make the never-used addresses below it unreachable.
+    #[tokio::test]
+    async fn held_in_range_and_release_others() -> TestResult {
+        let db = $new.await?;
+        let net = v4("10.0.0.0");
+        let id: &[u8] = &[1];
+        let live = secs_from_now(60);
+        let range = Ipv4Addr::new(10, 0, 0, 0)..=Ipv4Addr::new(10, 0, 0, 255);
+        db.insert(v4("10.0.0.1"), net, id, live, Some(IpState::Lease)).await?;
+        db.insert(v4("10.0.0.2"), net, id, live, None).await?;
+        db.insert(v4("10.0.0.3"), net, id, live, None).await?;
+        db.insert(v4("10.0.0.4"), net, id, secs_from_now(-60), Some(IpState::Lease)).await?;
+        db.insert(v4("10.0.0.5"), net, &[2], live, Some(IpState::Lease)).await?;
+        db.insert(v4("10.0.0.6"), net, id, live, Some(IpState::Probate)).await?;
+        db.insert(v4("10.0.1.1"), v4("10.0.1.0"), id, live, Some(IpState::Lease)).await?;
+
+        let ips = |states: Vec<State>| states.iter().map(|s| s.as_ref().ip()).collect::<Vec<_>>();
+        let held = db.held_in_range(range.clone(), id).await?;
+        assert!(matches!(held[0], State::Leased(_)), "{held:?}");
+        assert!(matches!(held[1], State::Reserved(_)), "{held:?}");
+        assert_eq!(
+            ips(held),
+            [v4("10.0.0.1"), v4("10.0.0.2"), v4("10.0.0.3"), v4("10.0.0.6")]
+        );
+
+        // only offers
+        let keep = Ipv4Addr::new(10, 0, 0, 3);
+        assert_eq!(
+            db.release_others(range.clone(), id, keep, false).await?,
+            [Ipv4Addr::new(10, 0, 0, 2)]
+        );
+        // leases too, but not probation, other clients or other networks
+        assert_eq!(
+            db.release_others(range.clone(), id, keep, true).await?,
+            [Ipv4Addr::new(10, 0, 0, 1)]
+        );
+        assert_eq!(
+            ips(db.held_in_range(range.clone(), id).await?),
+            [v4("10.0.0.3"), v4("10.0.0.6")]
+        );
+        assert_eq!(ips(db.held_in_range(range, &[2]).await?), [v4("10.0.0.5")]);
+        assert!(db.get(v4("10.0.1.1")).await?.unwrap().as_ref().id().is_some());
+        // a released address can be handed out again
+        assert!(db.update_expired(v4("10.0.0.1"), None, &[3], live).await?);
+        assert_eq!(db.get_id(&[3]).await?, Some(v4("10.0.0.1")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_records_swap_and_go_stale() -> TestResult {
+        let db = $new.await?;
+        let record = |name: &str| DnsRecord {
+            name: name.to_owned(),
+            dhcid_type: 1,
+            dhcid: vec![1, 2, 3],
+            forward: true,
+        };
+        let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(db.swap_dns_record(a, None).await?, None);
+        assert_eq!(db.swap_dns_record(a, Some(record("a."))).await?, None);
+        assert_eq!(db.swap_dns_record(a, Some(record("a."))).await?, None, "unchanged");
+        assert_eq!(db.swap_dns_record(a, Some(record("b."))).await?, Some(record("a.")));
+        assert_eq!(db.swap_dns_record(a, None).await?, Some(record("b.")));
+        assert_eq!(db.swap_dns_record(a, None).await?, None);
+
+        // only records without a live lease are stale
+        let net = v4("10.0.0.0");
+        db.insert(a.into(), net, &[1], secs_from_now(60), Some(IpState::Lease)).await?;
+        db.insert(b.into(), net, &[2], secs_from_now(-60), Some(IpState::Lease)).await?;
+        db.swap_dns_record(a, Some(record("a."))).await?;
+        db.swap_dns_record(b, Some(record("b."))).await?;
+        assert!(db.take_stale_dns_records(0).await?.is_empty());
+        assert_eq!(db.take_stale_dns_records(9).await?, [(b, record("b."))]);
+        assert!(db.take_stale_dns_records(9).await?.is_empty());
+        db.release_ip(a.into(), &[1]).await?;
+        assert_eq!(db.take_stale_dns_records(9).await?, [(a, record("a."))]);
+        Ok(())
+    }
+
+    /// A release must never free an address that went to another client between
+    /// the check of its owner and the write.
+    #[tokio::test]
+    async fn concurrent_release_and_reassignment_keep_the_new_lease() -> TestResult {
+        let db = std::sync::Arc::new($new.await?);
+        let net = v4("10.0.0.0");
+        for round in 0..20u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, round));
+            db.insert(ip, net, &[1], secs_from_now(-60), Some(IpState::Lease)).await?;
+            let releases = (0..4).map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { db.release_ip(ip, &[1]).await.map(|r| r.is_some()) })
+            }).collect::<Vec<_>>();
+            assert!(db.update_expired(ip, Some(IpState::Lease), &[2], secs_from_now(60)).await?);
+            let mut released = 0;
+            for task in releases {
+                released += usize::from(task.await??);
+            }
+            assert!(released <= 1, "one release at most takes effect");
+            assert_eq!(db.get(ip).await?.unwrap().as_ref().id(), Some(&[2u8][..]));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn entry_at_range_end_does_not_strand_the_rest() -> TestResult {
         let db = $new.await?;

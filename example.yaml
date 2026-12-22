@@ -236,6 +236,9 @@ v4:
     #
     # Example Client Classifier
     #
+    # A class named DROP drops the packets it matches, and malformed ones it can't be evaluated for. Clients
+    # choose what they send, so classes sort clients but don't keep any out: the others never match a
+    # packet they can't be evaluated for. An absent option counts as empty and equals nothing.
     # We define in the dora config a client_classes section, where each class has a predicate whose syntax
     # is identical to Kea's expression syntax. At least initially, all client classes will be evaluated when a packet is received.
     # The classes will be evaluated in topological order, according to their dependencies. Option precedence will still be

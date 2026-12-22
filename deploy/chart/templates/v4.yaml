@@ -17,6 +17,7 @@ spec:
     metadata:
       labels: *labels
     spec:
+      automountServiceAccountToken: false
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -31,6 +32,7 @@ spec:
       containers:
         - name: dora
           image: {{ include "dora.image" (dict "root" . "image" .Values.image.v4) }}
+          {{- include "dora.dhcpSecurityContext" . | nindent 10 }}
           args:
             - "-c"
             - "/etc/dora/config.yaml"
@@ -51,8 +53,9 @@ spec:
             {{- toYaml .Values.resources.v4 | nindent 12 }}
       volumes:
         - name: config
-          configMap:
-            name: dora-config
+          secret:
+            secretName: dora-config
+            defaultMode: 0400
         {{- with include "dora.dbCaVolume" . }}{{ . | trim | nindent 8 }}{{ end }}
 ---
 apiVersion: v1

@@ -15,6 +15,7 @@ spec:
         {{- include "dora.labels" . | nindent 8 }}
         app.kubernetes.io/name: usg-dora-migrate
     spec:
+      automountServiceAccountToken: false
       restartPolicy: OnFailure
       containers:
         {{- include "dora.initMigrate" . | nindent 8 }}

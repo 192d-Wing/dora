@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
     ops::RangeInclusive,
@@ -204,17 +205,27 @@ impl Config {
         self.rapid_commit
     }
 
-    /// If opt 61 (client id) exists return that, otherwise return `chaddr` from the message
-    /// header.
-    pub fn client_id<'a>(&self, msg: &'a Message) -> &'a [u8] {
-        if self.chaddr_only {
-            msg.chaddr()
-        } else if let Some(DhcpOption::ClientIdentifier(id)) =
-            msg.opts().get(OptionCode::ClientIdentifier)
-        {
-            id
-        } else {
-            msg.chaddr()
+    /// The key a client's leases are stored under: option 61 (client id) if
+    /// there is one, otherwise the hardware address from the message header.
+    ///
+    /// Both share one key space, so a client could send another's hardware
+    /// address as its option 61 and be taken for it. An option 61 that looks
+    /// like an Ethernet address but isn't the sender's own is therefore kept
+    /// apart by a leading 0, the type of an identifier that is not a hardware
+    /// address (RFC 2132 §9.14).
+    pub fn client_id<'a>(&self, msg: &'a Message) -> Cow<'a, [u8]> {
+        const ETHERNET_ADDR_LEN: usize = 6;
+        match msg.opts().get(OptionCode::ClientIdentifier) {
+            Some(DhcpOption::ClientIdentifier(id)) if !self.chaddr_only => {
+                if id.len() == ETHERNET_ADDR_LEN && id != msg.chaddr() {
+                    let mut tagged = vec![0];
+                    tagged.extend_from_slice(id);
+                    Cow::Owned(tagged)
+                } else {
+                    Cow::Borrowed(id)
+                }
+            }
+            _ => Cow::Borrowed(msg.chaddr()),
         }
     }
 

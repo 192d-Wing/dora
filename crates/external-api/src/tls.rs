@@ -10,16 +10,17 @@
 //! token.
 
 use std::{
+    collections::HashMap,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use parking_lot::RwLock;
-use tokio::net::TcpListener;
+use parking_lot::{Mutex, RwLock};
+use tokio::{net::TcpListener, time::Instant};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -50,6 +51,36 @@ pub struct TlsConfig {
     pub require_client_auth: bool,
     /// how often to re-read the files and hot-swap on rotation
     pub reload_interval: Duration,
+}
+
+impl TlsConfig {
+    /// From the command line options; `None` if TLS is not configured at all.
+    /// Options that only make sense together are an error when one is missing:
+    /// the alternative is an API that serves plaintext, or without mTLS, while
+    /// its operator believes otherwise.
+    pub fn from_options(
+        cert: Option<PathBuf>,
+        key: Option<PathBuf>,
+        client_ca: Option<PathBuf>,
+        reload_interval: Duration,
+    ) -> Result<Option<Self>> {
+        match (cert, key) {
+            (Some(cert), Some(key)) => Ok(Some(Self {
+                cert,
+                key,
+                client_ca,
+                // decided in `ExternalApi::with_tls`
+                require_client_auth: false,
+                reload_interval,
+            })),
+            (None, None) if client_ca.is_none() => Ok(None),
+            (None, None) => bail!(
+                "--external-api-tls-client-ca needs --external-api-tls-cert and \
+                 --external-api-tls-key"
+            ),
+            _ => bail!("--external-api-tls-cert and --external-api-tls-key need each other"),
+        }
+    }
 }
 
 /// The raw bytes last loaded from the TLS files, used to detect rotation cheaply
@@ -167,12 +198,15 @@ pub async fn serve(
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     /// bound concurrent connections so unfinished handshakes can't exhaust memory/FDs
     const MAX_CONNECTIONS: usize = 1024;
+    /// and how many of them one address may have, so that it can't take them all
+    const MAX_CONNECTIONS_PER_IP: usize = 128;
     /// how long to let in-flight connections drain after shutdown is requested
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     /// pause after a failed accept (e.g. out of file descriptors)
     const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
     let limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let per_ip = PerIp::default();
     let mut conns = tokio::task::JoinSet::new();
 
     loop {
@@ -198,11 +232,16 @@ pub async fn serve(
             }
         };
 
+        let Some(per_ip_slot) = per_ip.acquire(addr.ip(), MAX_CONNECTIONS_PER_IP) else {
+            debug!(%addr, "too many connections from this address; dropping connection");
+            continue;
+        };
+
         let acceptor = tls.as_ref().map(|tls| TlsAcceptor::from(tls.current()));
         let app = app.clone();
         let conn_shutdown = shutdown.clone();
         conns.spawn(async move {
-            let _permit = permit; // held for the connection's lifetime
+            let _held = (permit, per_ip_slot); // for the connection's lifetime
             let Some(acceptor) = acceptor else {
                 let conn_data = ConnData {
                     addr,
@@ -246,6 +285,93 @@ pub async fn serve(
     Ok(())
 }
 
+/// Open connections by address.
+#[derive(Clone, Default)]
+struct PerIp(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+impl PerIp {
+    /// Count one more connection from `ip` until the slot is dropped, or `None`
+    /// if there are `max` already.
+    fn acquire(&self, ip: IpAddr, max: usize) -> Option<PerIpSlot> {
+        // an IPv4 client of a dual-stack socket
+        let ip = ip.to_canonical();
+        let mut open = self.0.lock();
+        let count = open.entry(ip).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(PerIpSlot {
+            ip,
+            open: self.clone(),
+        })
+    }
+}
+
+struct PerIpSlot {
+    ip: IpAddr,
+    open: PerIp,
+}
+
+impl Drop for PerIpSlot {
+    fn drop(&mut self) {
+        let mut open = self.open.0.lock();
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// The requests in progress on a connection, and when that last changed.
+struct Activity {
+    requests: usize,
+    since: Instant,
+}
+
+/// Counts a request in [`Activity`] while it is alive, whether it completes or
+/// the client goes away.
+struct InProgress(Arc<Mutex<Activity>>);
+
+impl InProgress {
+    fn new(activity: Arc<Mutex<Activity>>) -> Self {
+        activity.lock().requests += 1;
+        Self(activity)
+    }
+}
+
+impl Drop for InProgress {
+    fn drop(&mut self) {
+        let mut activity = self.0.lock();
+        activity.requests -= 1;
+        activity.since = Instant::now();
+    }
+}
+
+/// Wait until the connection has had no request in progress for `timeout`.
+async fn idle(activity: &Mutex<Activity>, timeout: Duration) {
+    loop {
+        let wait = {
+            let activity = activity.lock();
+            if activity.requests > 0 {
+                timeout
+            } else {
+                timeout.saturating_sub(activity.since.elapsed())
+            }
+        };
+        if wait.is_zero() {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Close a connection that has been idle this long, whatever the protocol and
+/// also before the first byte, when hyper has no timeout yet.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Serve HTTP on one connection: stamp `conn_data` onto every request, then run
 /// it through the shared `Router`.
 async fn serve_connection<IO>(
@@ -261,16 +387,25 @@ async fn serve_connection<IO>(
 
     /// close a connection that doesn't deliver a request head in time
     const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    /// how long an idle connection gets to close in an orderly way
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
     /// concurrent HTTP/2 requests per connection, each of which may buffer a body
     const MAX_HTTP2_STREAMS: u32 = 16;
 
     let addr = conn_data.addr;
+    let activity = Arc::new(Mutex::new(Activity {
+        requests: 0,
+        since: Instant::now(),
+    }));
+    let requests = activity.clone();
     let hyper_service =
         hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(conn_data.clone());
             let app = app.clone();
+            let in_progress = InProgress::new(requests.clone());
             async move {
                 use tower::ServiceExt;
+                let _in_progress = in_progress;
                 app.oneshot(req).await
             }
         });
@@ -291,6 +426,11 @@ async fn serve_connection<IO>(
             if let Err(err) = res {
                 debug!(?err, %addr, "error serving connection");
             }
+        }
+        _ = idle(&activity, IDLE_TIMEOUT) => {
+            debug!(%addr, "closing idle connection");
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn).await;
         }
         _ = shutdown.cancelled() => {
             // begin a graceful shutdown of this connection, then finish
@@ -406,6 +546,97 @@ fn load_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_tls_options_are_an_error() {
+        let path = || Some(PathBuf::from("x.pem"));
+        let config = |cert, key, ca| TlsConfig::from_options(cert, key, ca, Duration::ZERO);
+        assert!(config(None, None, None).unwrap().is_none());
+        assert!(config(path(), path(), None).unwrap().is_some());
+        let mtls = config(path(), path(), path()).unwrap().unwrap();
+        assert!(mtls.client_ca.is_some());
+        for (cert, key, ca) in [
+            (path(), None, None),
+            (None, path(), None),
+            (None, None, path()),
+            (path(), None, path()),
+            (None, path(), path()),
+        ] {
+            assert!(config(cert, key, ca).is_err());
+        }
+    }
+
+    #[test]
+    fn connections_per_address_are_limited() {
+        let per_ip = PerIp::default();
+        let (a, b): (IpAddr, IpAddr) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
+        let first = per_ip.acquire(a, 2).unwrap();
+        let _second = per_ip.acquire(a, 2).unwrap();
+        assert!(per_ip.acquire(a, 2).is_none());
+        assert!(
+            per_ip
+                .acquire("::ffff:10.0.0.1".parse().unwrap(), 2)
+                .is_none()
+        );
+        let other = per_ip.acquire(b, 2).unwrap();
+        drop(first);
+        assert!(per_ip.acquire(a, 2).is_some());
+        drop(other);
+        assert_eq!(per_ip.0.lock().len(), 1, "addresses are forgotten");
+    }
+
+    /// A connection without requests is closed, before and after its first one,
+    /// but not while a request takes long.
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_are_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SLOW: Duration = Duration::from_secs(300);
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(SLOW).await;
+                    "done"
+                }),
+            );
+        let connect = || {
+            let (client, server) = tokio::io::duplex(4096);
+            let conn_data = ConnData {
+                addr: ([127, 0, 0, 1], 1).into(),
+                mtls_authenticated: false,
+            };
+            tokio::spawn(serve_connection(
+                server,
+                conn_data,
+                app.clone(),
+                tokio_util::sync::CancellationToken::new(),
+            ));
+            client
+        };
+        for (request, at_least, expected) in [
+            ("", Duration::from_secs(30), ""),
+            ("GET / HTTP/1.1\r\nhost: a\r\n\r\n", Duration::ZERO, "ok"),
+            ("GET /slow HTTP/1.1\r\nhost: a\r\n\r\n", SLOW, "done"),
+            // the HTTP/2 preface, then silence
+            (
+                "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0",
+                IDLE_TIMEOUT,
+                "",
+            ),
+        ] {
+            let mut client = connect();
+            let start = Instant::now();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            let open = start.elapsed();
+            assert!(open >= at_least, "{request:?} closed after {open:?}");
+            assert!(open < SLOW + 2 * IDLE_TIMEOUT, "{request:?} open {open:?}");
+            assert!(String::from_utf8_lossy(&received).ends_with(expected) || expected.is_empty());
+        }
+    }
     use tokio_rustls::{
         TlsConnector,
         rustls::{

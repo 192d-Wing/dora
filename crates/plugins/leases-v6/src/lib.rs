@@ -44,6 +44,9 @@ use register_derive::Register;
 /// a Request. Committed leases persist for their full valid lifetime.
 const OFFER_WINDOW: Duration = Duration::from_secs(60);
 
+/// A DUID is a 2 byte type code and at most 128 bytes (RFC 8415 §11.1).
+const MAX_DUID_LEN: usize = 130;
+
 /// Upper bound on how many IA_NA / IA_PD options we will process from a single
 /// client message. A legitimate client asks for one, or a small handful; a
 /// crafted relayed datagram can pack thousands of distinct IAIDs (~16 bytes
@@ -771,12 +774,13 @@ fn status_code(status: Status, msg: &str) -> DhcpOption {
 }
 
 /// pull the mandatory client DUID (opt 1), the requested IA_NAs (opt 3) and
-/// IA_PDs (opt 25) from a request. Returns `None` if there is no Client
+/// IA_PDs (opt 25) from a request. Returns `None` if there is no valid Client
 /// Identifier.
 fn extract_client(msg: &v6::Message) -> Option<(Vec<u8>, Vec<IANA>, Vec<IAPD>)> {
     let opts = msg.opts();
     let duid = match opts.get(OptionCode::ClientId) {
-        Some(DhcpOption::ClientId(d)) => d.clone(),
+        // it is stored with every lease
+        Some(DhcpOption::ClientId(d)) if d.len() <= MAX_DUID_LEN => d.clone(),
         _ => return None,
     };
     let ianas: Vec<IANA> = opts

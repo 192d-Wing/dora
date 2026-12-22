@@ -669,11 +669,21 @@ pub mod ddns {
         pub ip: SocketAddr,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
     pub struct TsigKey {
         #[serde(with = "tsig_algo")]
         pub algorithm: TsigAlgorithm,
         pub data: String,
+    }
+
+    // the config is logged at debug level; the key must not be
+    impl std::fmt::Debug for TsigKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TsigKey")
+                .field("algorithm", &self.algorithm)
+                .field("data", &"<redacted>")
+                .finish()
+        }
     }
 
     mod tsig_algo {

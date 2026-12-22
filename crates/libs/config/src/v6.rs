@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::Ipv6Addr,
     ops::RangeInclusive,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime},
 };
@@ -39,6 +39,8 @@ pub struct Config {
     /// used to make a selection on which network or subnet to use
     networks: HashMap<Ipv6Net, Network>,
     server_id: Duid,
+    /// set if `server_id` was generated and is to be kept
+    unsaved_server_id: Option<UnsavedServerId>,
     /// whether to honor the Rapid Commit option (opt 14)
     rapid_commit: bool,
     /// v6 client classes (from `v6.client_classes`)
@@ -46,6 +48,19 @@ pub struct Config {
 }
 
 impl Config {
+    /// Write a newly generated server id to its file, so that it stays the same
+    /// after a restart. For the DHCPv6 server to call when it starts: parsing a
+    /// config has no side effects, because the management API also parses the
+    /// ones it is only asked to check.
+    pub fn persist_server_id(&self) -> Result<()> {
+        if let Some(UnsavedServerId { path, identifier }) = &self.unsaved_server_id {
+            identifier
+                .to_json(path)
+                .with_context(|| format!("can not write server identifier {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// return server id as a slice of bytes
     pub fn server_id(&self) -> &[u8] {
         self.server_id.as_ref()
@@ -524,20 +539,28 @@ pub fn generate_duid_from_config(server_id: &ServerDuidInfo, link_layer: Ipv6Add
     }
 }
 
-fn generate_duid_and_persist(
+/// A generated server DUID that is to be kept in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsavedServerId {
+    path: PathBuf,
+    identifier: PersistIdentifier,
+}
+
+fn generate_duid_to_persist(
     server_id_info: &ServerDuidInfo,
     link_layer_address: Ipv6Addr,
     server_id_path: &Path,
-) -> Result<Duid> {
+) -> Result<(Duid, UnsavedServerId)> {
     let duid = generate_duid_from_config(server_id_info, link_layer_address)
         .context("can not generate duid from config")?;
-    PersistIdentifier {
-        identifier: hex::encode(duid.as_ref()),
-        duid_config: server_id_info.clone(),
-    }
-    .to_json(server_id_path)
-    .context("can not write server identifier json")?;
-    Ok(duid)
+    let unsaved = UnsavedServerId {
+        path: server_id_path.to_owned(),
+        identifier: PersistIdentifier {
+            identifier: hex::encode(duid.as_ref()),
+            duid_config: server_id_info.clone(),
+        },
+    };
+    Ok((duid, unsaved))
 }
 
 impl TryFrom<wire::v6::Config> for Config {
@@ -555,6 +578,7 @@ impl TryFrom<wire::v6::Config> for Config {
                 })
             })
             .context("unable to find a link local ip")?;
+        let mut unsaved_server_id = None;
         let server_id = match cfg.server_id {
             None => {
                 // if server id file exists, then use it
@@ -587,7 +611,10 @@ impl TryFrom<wire::v6::Config> for Config {
                     generate_duid_from_config(&server_id.info, link_local.ip())
                         .context("can not generate duid from config")?
                 } else if !server_id_path.exists() {
-                    generate_duid_and_persist(&server_id.info, link_local.ip(), server_id_path)?
+                    let (duid, unsaved) =
+                        generate_duid_to_persist(&server_id.info, link_local.ip(), server_id_path)?;
+                    unsaved_server_id = Some(unsaved);
+                    duid
                 } else {
                     let identifier_file = PersistIdentifier::from_json(server_id_path)
                         .context("can not read server identifier json")?;
@@ -597,7 +624,13 @@ impl TryFrom<wire::v6::Config> for Config {
                             .duid()
                             .context("can not get duid from server identifier file")?
                     } else {
-                        generate_duid_and_persist(&server_id.info, link_local.ip(), server_id_path)?
+                        let (duid, unsaved) = generate_duid_to_persist(
+                            &server_id.info,
+                            link_local.ip(),
+                            server_id_path,
+                        )?;
+                        unsaved_server_id = Some(unsaved);
+                        duid
                     }
                 }
             }
@@ -714,6 +747,7 @@ impl TryFrom<wire::v6::Config> for Config {
             networks,
             opts: global_opts.map(|o| o.get()),
             server_id,
+            unsaved_server_id,
             rapid_commit: cfg.rapid_commit,
             client_classes,
         })
@@ -993,11 +1027,17 @@ v6:
             }
         };
 
+        // parsing leaves no trace; the server saves the id when it starts
+        assert!(!path.exists());
+        cfg.v6().unwrap().persist_server_id().unwrap();
         let identifier_file = PersistIdentifier::from_json(path).unwrap();
         let file_server_id = identifier_file.duid().unwrap();
         let file_server_id = file_server_id.as_ref();
         let server_id = cfg.v6().unwrap().server_id();
         assert_eq!(server_id, file_server_id);
+        // and finds it again after a restart
+        let restarted = Config::new(CONFIG_V6_YAML).unwrap();
+        assert_eq!(restarted.v6().unwrap().server_id(), server_id);
     }
 
     /// test if we can generate a different server_id using different config rather than using the config file that exists

@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
     str::FromStr,
     time::SystemTime,
@@ -16,7 +16,7 @@ use sqlx::{
 use tracing::debug;
 
 use crate::{
-    ClientInfo, ConfigCandidateRecord, IpState, OperationRecord, OperationStatus,
+    ClientInfo, ConfigCandidateRecord, DnsRecord, IpState, OperationRecord, OperationStatus,
     RuntimeReservationRecord, State, Storage,
 };
 
@@ -702,6 +702,63 @@ impl Storage for PostgresDb {
             }
         }
     }
+
+    async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>, Self::Error> {
+        util::held_in_range(
+            &self.inner,
+            u32::from(*range.start()) as i64,
+            u32::from(*range.end()) as i64,
+            id,
+            util::systime_epoch(SystemTime::now()),
+        )
+        .await
+    }
+
+    async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>, Self::Error> {
+        util::release_others(
+            &self.inner,
+            (
+                u32::from(*range.start()) as i64,
+                u32::from(*range.end()) as i64,
+            ),
+            id,
+            u32::from(keep) as i64,
+            leases,
+            util::systime_epoch(SystemTime::now()),
+        )
+        .await
+    }
+
+    async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, Self::Error> {
+        util::swap_dns_record(&self.inner, u32::from(ip) as i64, new).await
+    }
+
+    async fn take_stale_dns_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, Self::Error> {
+        util::take_stale_dns_records(
+            &self.inner,
+            limit as i64,
+            util::systime_epoch(SystemTime::now()),
+        )
+        .await
+    }
+
     async fn count(&self, state: IpState) -> Result<usize, Self::Error> {
         let (lease, probation) = state.into();
         let now = util::systime_epoch(SystemTime::now());
@@ -1065,10 +1122,6 @@ impl Storage for PostgresDb {
 }
 
 mod util {
-    use std::net::Ipv4Addr;
-
-    use crate::State;
-
     use super::*;
     // address stepping + timestamp helpers are shared by every backend
     pub use crate::common::{
@@ -1096,38 +1149,198 @@ mod util {
         Ok(())
     }
 
+    /// Release `ip` if `id` holds it, returning the entry as it was.
+    ///
+    /// The row is expired and unassigned instead of deleted: a deleted row below
+    /// the allocator's high-water mark is only revisited once the range is used
+    /// up to its end (`insert_max_in_range` steps upward from MAX first), while
+    /// an expired one is reclaimable by `next_expired` at once.
+    ///
+    /// One statement, with the owner checked on the locked row: with a separate
+    /// check, the address could go to another client in between, and that
+    /// client's lease would be the one released.
     pub async fn release_ip(
         conn: &PgPool,
         ip: i64,
         id: &[u8],
     ) -> Result<Option<ClientInfo>, sqlx::Error> {
-        let mut trans = conn.begin().await?;
-        let cur = sqlx::query!(
-            "SELECT * FROM leases WHERE ip = $1 AND client_id = $2",
-            ip,
-            id
+        let cur: Option<(i64, i64)> = sqlx::query_as(
+            r#"
+            WITH cur AS (
+                SELECT ip, network, expires_at FROM leases
+                WHERE ip = $1 AND client_id = $2
+                FOR UPDATE
+            )
+            UPDATE leases
+            SET client_id = NULL, expires_at = 0, leased = FALSE, probation = FALSE
+            FROM cur
+            WHERE leases.ip = cur.ip AND leases.client_id = $2
+            RETURNING cur.network, cur.expires_at
+            "#,
         )
+        .bind(ip)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+        Ok(cur.map(|(network, expires_at)| ClientInfo {
+            ip: IpAddr::V4(Ipv4Addr::from(ip as u32)),
+            id: Some(id.to_vec()),
+            network: IpAddr::V4(Ipv4Addr::from(network as u32)),
+            expires_at: to_systime(expires_at),
+        }))
+    }
+
+    pub async fn held_in_range(
+        pool: &PgPool,
+        start: i64,
+        end: i64,
+        id: &[u8],
+        now: i64,
+    ) -> Result<Vec<State>, sqlx::Error> {
+        let rows: Vec<(i64, i64, i64, bool, bool)> = sqlx::query_as(
+            "SELECT ip, network, expires_at, leased, probation FROM leases \
+             WHERE client_id = $1 AND expires_at > $2 AND ip >= $3 AND ip <= $4 ORDER BY ip",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(start)
+        .bind(end)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(ip, network, expires_at, leased, probation)| {
+                into_clientinfo(
+                    ClientInfo {
+                        ip: IpAddr::V4(Ipv4Addr::from(ip as u32)),
+                        id: Some(id.to_vec()),
+                        network: IpAddr::V4(Ipv4Addr::from(network as u32)),
+                        expires_at: to_systime(expires_at),
+                    },
+                    leased,
+                    probation,
+                )
+            })
+            .collect())
+    }
+
+    pub async fn release_others(
+        pool: &PgPool,
+        (start, end): (i64, i64),
+        id: &[u8],
+        keep: i64,
+        leases: bool,
+        now: i64,
+    ) -> Result<Vec<Ipv4Addr>, sqlx::Error> {
+        let ips: Vec<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE leases
+            SET client_id = NULL, expires_at = 0, leased = FALSE
+            WHERE client_id = $1 AND expires_at > $2 AND ip >= $3 AND ip <= $4
+                AND ip <> $5 AND NOT probation AND ($6 OR NOT leased)
+            RETURNING ip
+            "#,
+        )
+        .bind(id)
+        .bind(now)
+        .bind(start)
+        .bind(end)
+        .bind(keep)
+        .bind(leases)
+        .fetch_all(pool)
+        .await?;
+        Ok(ips
+            .into_iter()
+            .map(|ip| Ipv4Addr::from(ip as u32))
+            .collect())
+    }
+
+    type DnsRow = (String, i16, Vec<u8>, bool);
+
+    fn dns_record((name, dhcid_type, dhcid, forward): DnsRow) -> DnsRecord {
+        DnsRecord {
+            name,
+            dhcid_type: dhcid_type as u8,
+            dhcid,
+            forward,
+        }
+    }
+
+    pub async fn swap_dns_record(
+        pool: &PgPool,
+        ip: i64,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, sqlx::Error> {
+        let mut trans = pool.begin().await?;
+        let old = sqlx::query_as::<_, DnsRow>(
+            "SELECT name, dhcid_type, dhcid, forward FROM dns_records WHERE ip = $1 FOR UPDATE",
+        )
+        .bind(ip)
         .fetch_optional(&mut *trans)
         .await?
-        .map(|cur| ClientInfo {
-            ip: IpAddr::V4(Ipv4Addr::from(cur.ip as u32)),
-            id: cur.client_id.map(|v| v.to_vec()),
-            network: IpAddr::V4(Ipv4Addr::from(cur.network as u32)),
-            expires_at: to_systime(cur.expires_at),
-        });
-        // only release the binding if the (ip, id) pair actually matched, so a
-        // client cannot release an address leased to someone else
-        if cur.is_some() {
-            // Expire + unassign the row instead of DELETEing it. A deleted row
-            // that sits below the allocator's high-water mark is only revisited
-            // once the range is used up to its end (`insert_max_in_range` steps
-            // upward from MAX first).
-            // Marking it expired (`expires_at = 0`, unowned) makes it
-            // immediately reclaimable by `next_expired` instead.
-            util::update_ip(&mut *trans, ip, None, 0, false, false).await?;
+        .map(dns_record);
+        if old == new {
+            return Ok(None);
+        }
+        match new {
+            Some(new) => {
+                sqlx::query(
+                    r#"INSERT INTO dns_records (ip, name, dhcid_type, dhcid, forward)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (ip) DO UPDATE SET
+                        name = $2, dhcid_type = $3, dhcid = $4, forward = $5"#,
+                )
+                .bind(ip)
+                .bind(new.name)
+                .bind(i16::from(new.dhcid_type))
+                .bind(new.dhcid)
+                .bind(new.forward)
+                .execute(&mut *trans)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM dns_records WHERE ip = $1")
+                    .bind(ip)
+                    .execute(&mut *trans)
+                    .await?;
+            }
         }
         trans.commit().await?;
-        Ok(cur)
+        Ok(old)
+    }
+
+    pub async fn take_stale_dns_records(
+        pool: &PgPool,
+        limit: i64,
+        now: i64,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, sqlx::Error> {
+        let rows: Vec<(i64, String, i16, Vec<u8>, bool)> = sqlx::query_as(
+            r#"
+            DELETE FROM dns_records WHERE ip IN (
+                SELECT d.ip FROM dns_records d
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM leases l
+                    WHERE l.ip = d.ip AND l.leased AND l.expires_at > $1
+                )
+                ORDER BY d.ip LIMIT $2
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING ip, name, dhcid_type, dhcid, forward
+            "#,
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(ip, name, ty, id, forward)| {
+                (
+                    Ipv4Addr::from(ip as u32),
+                    dns_record((name, ty, id, forward)),
+                )
+            })
+            .collect())
     }
 
     /// Inserts ip/network/client_id/expires_at into db.
@@ -1493,7 +1706,6 @@ mod util {
 mod util_v6 {
     use super::util::{GAP_PAGE, GapFinder, into_clientinfo, to_systime};
     use super::*;
-    use crate::{ClientInfo, State};
 
     /// encode an IPv6 address to its 16-byte big-endian BLOB form.
     /// Returns a fixed array (no heap allocation); `&bytes` coerces to `&[u8]`
@@ -1610,35 +1822,37 @@ mod util_v6 {
         Ok(())
     }
 
+    /// v6 counterpart of the v4 `release_ip`.
     pub async fn release_ip(
         pool: &PgPool,
         addr: &[u8],
         id: &[u8],
     ) -> Result<Option<ClientInfo>, sqlx::Error> {
-        let mut trans = pool.begin().await?;
-        let cur = sqlx::query!(
-            "SELECT * FROM leases_v6 WHERE addr = $1 AND client_id = $2 AND prefix_len = 128",
-            addr,
-            id
+        let cur: Option<(Vec<u8>, i64)> = sqlx::query_as(
+            r#"
+            WITH cur AS (
+                SELECT addr, network, expires_at FROM leases_v6
+                WHERE addr = $1 AND prefix_len = 128 AND client_id = $2
+                FOR UPDATE
+            )
+            UPDATE leases_v6
+            SET client_id = NULL, expires_at = 0, leased = FALSE, probation = FALSE
+            FROM cur
+            WHERE leases_v6.addr = cur.addr AND leases_v6.prefix_len = 128
+                AND leases_v6.client_id = $2
+            RETURNING cur.network, cur.expires_at
+            "#,
         )
-        .fetch_optional(&mut *trans)
-        .await?
-        .map(|cur| ClientInfo {
-            ip: from_bytes(&cur.addr),
-            id: cur.client_id,
-            network: from_bytes(&cur.network),
-            expires_at: to_systime(cur.expires_at),
-        });
-        // only release the binding if the (addr, id) pair actually matched, so a
-        // client cannot release an address leased to another client
-        if cur.is_some() {
-            // Expire + unassign rather than DELETE, so the address is reclaimed
-            // by `next_expired` instead of leaking below the allocator's
-            // high-water mark (see the v4 `release_ip` note).
-            update_ip(&mut *trans, addr, None, 0, false, false).await?;
-        }
-        trans.commit().await?;
-        Ok(cur)
+        .bind(addr)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(cur.map(|(network, expires_at)| ClientInfo {
+            ip: from_bytes(addr),
+            id: Some(id.to_vec()),
+            network: from_bytes(&network),
+            expires_at: to_systime(expires_at),
+        }))
     }
 
     /// v6 counterpart of the v4 `lowest_gap` (single addresses, not prefixes).
@@ -2011,32 +2225,21 @@ mod util_v6 {
         prefix_len: i64,
         id: &[u8],
     ) -> Result<Option<ClientInfo>, sqlx::Error> {
-        let mut trans = pool.begin().await?;
-        let cur = sqlx::query!(
-            "SELECT * FROM leases_v6 WHERE addr = $1 AND prefix_len = $2 AND client_id = $3",
-            addr,
-            prefix_len,
-            id
+        let cur: Option<(Vec<u8>, i64)> = sqlx::query_as(
+            "DELETE FROM leases_v6 WHERE addr = $1 AND prefix_len = $2 AND client_id = $3 \
+             RETURNING network, expires_at",
         )
-        .fetch_optional(&mut *trans)
-        .await?
-        .map(|cur| ClientInfo {
-            ip: from_bytes(&cur.addr),
-            id: cur.client_id,
-            network: from_bytes(&cur.network),
-            expires_at: to_systime(cur.expires_at),
-        });
-        if cur.is_some() {
-            sqlx::query!(
-                "DELETE FROM leases_v6 WHERE addr = $1 AND prefix_len = $2",
-                addr,
-                prefix_len
-            )
-            .execute(&mut *trans)
-            .await?;
-        }
-        trans.commit().await?;
-        Ok(cur)
+        .bind(addr)
+        .bind(prefix_len)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(cur.map(|(network, expires_at)| ClientInfo {
+            ip: from_bytes(addr),
+            id: Some(id.to_vec()),
+            network: from_bytes(&network),
+            expires_at: to_systime(expires_at),
+        }))
     }
 
     /// count leases_v6 rows in the given state that are un-expired

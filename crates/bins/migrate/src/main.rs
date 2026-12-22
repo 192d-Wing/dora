@@ -24,7 +24,8 @@ fn main() -> Result<()> {
     let dotenv = dotenv::dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
-    debug!(?config, ?trace_config);
+    // not `config`: the database URL in it may hold a password
+    debug!(?trace_config);
     match dotenv {
         Ok(path) => debug!(?path, ".env loaded"),
         Err(err) => debug!(?err, ".env file not loaded"),
