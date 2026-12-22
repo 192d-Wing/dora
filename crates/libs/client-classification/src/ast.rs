@@ -91,6 +91,8 @@ pub enum ParseErr {
     Bool(String),
     #[error("undefined with: {0:?}")]
     Undefined(Rule),
+    #[error("expression too complex: {0}")]
+    TooComplex(&'static str),
     #[error("pest error: {0:?}")]
     PestErr(#[from] Box<pest::error::Error<Rule>>),
 }
@@ -101,8 +103,72 @@ impl From<pest::error::Error<Rule>> for ParseErr {
     }
 }
 
+/// How deep an expression may nest: parentheses, function calls and brackets,
+/// plus the operators that nest when they follow each other (`not`, `==`, `!=`,
+/// `.hex`).
+pub const MAX_DEPTH: usize = 32;
+/// Terms joined by `and` and `or`. They nest to the left in the syntax tree, and
+/// copying or printing it recurses, if with far smaller frames than parsing.
+pub const MAX_OPERATORS: usize = 1024;
+
+/// Parse an expression. Expressions come from the config, which the management
+/// API validates on behalf of its callers, and parsing recurses: without limits
+/// a few kilobytes of `(` overflow the stack, which ends the process.
 pub fn parse<S: AsRef<str>>(expr: S) -> ParseResult<Expr> {
+    check_complexity(expr.as_ref())?;
     build_ast(PredicateParser::parse(Rule::expr, expr.as_ref())?)
+}
+
+fn check_complexity(expr: &str) -> ParseResult<()> {
+    let bytes = expr.as_bytes();
+    // operators in the current term, inside each open parenthesis
+    let mut terms = vec![0usize];
+    let mut depth = 0;
+    let mut operators = 0;
+    let mut in_string = false;
+    for (i, byte) in bytes.iter().enumerate() {
+        if *byte == b'\'' {
+            in_string = !in_string;
+        }
+        if in_string {
+            continue;
+        }
+        let rest = &bytes[i..];
+        let (nests, ends_term) = match byte {
+            b'(' | b'[' => {
+                depth += 1;
+                terms.push(0);
+                (false, false)
+            }
+            b')' | b']' if terms.len() > 1 => {
+                depth -= 1 + terms.pop().unwrap_or_default();
+                (false, false)
+            }
+            b'.' => (true, false),
+            b'=' | b'!' => (rest.get(1) == Some(&b'='), false),
+            b'n' => (rest.starts_with(b"not"), false),
+            b'a' if rest.starts_with(b"and") => (false, true),
+            b'o' if rest.starts_with(b"or") => (false, true),
+            b',' => (false, true),
+            _ => (false, false),
+        };
+        if let Some(term) = terms.last_mut() {
+            if nests {
+                *term += 1;
+                depth += 1;
+            } else if ends_term {
+                depth -= std::mem::take(term);
+                operators += 1;
+            }
+        }
+        if depth > MAX_DEPTH {
+            return Err(ParseErr::TooComplex("nested too deeply"));
+        }
+        if operators > MAX_OPERATORS {
+            return Err(ParseErr::TooComplex("too many `and` and `or`"));
+        }
+    }
+    Ok(())
 }
 
 pub fn build_ast(pair: Pairs<Rule>) -> ParseResult<Expr> {

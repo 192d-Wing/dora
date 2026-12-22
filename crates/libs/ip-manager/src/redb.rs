@@ -43,26 +43,35 @@ use std::{
 
 use async_trait::async_trait;
 use redb::{
-    Database, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable, Table,
-    TableDefinition, WriteTransaction,
+    Database, Durability, Key, MultimapTableDefinition, ReadTransaction, ReadableDatabase,
+    ReadableMultimapTable, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tracing::{debug, trace, warn};
 
 use crate::{
-    ClientInfo, ConfigCandidateRecord, IpState, OperationRecord, OperationStatus,
+    ClientInfo, ConfigCandidateRecord, DnsRecord, IpState, OperationRecord, OperationStatus,
     RuntimeReservationRecord, State, Storage,
     common::{GapFinder, inc_ip, into_clientinfo, systime_epoch, to_systime},
 };
 
 /// Bump when the encoding of any table changes; add an entry to [`UPGRADES`].
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const LEASES_V4: TableDefinition<u32, &[u8]> = TableDefinition::new("leases_v4");
 const LEASES_V6: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("leases_v6_na");
 const LEASES_PD: TableDefinition<([u8; 16], u8), &[u8]> = TableDefinition::new("leases_v6_pd");
+/// Which addresses each client identity holds, so finding a client's lease does
+/// not read a whole lease table. [`write_rec`] and [`remove_rec`] keep them in
+/// step with the lease tables.
+const CLIENTS_V4: MultimapTableDefinition<&[u8], u32> = MultimapTableDefinition::new("clients_v4");
+const CLIENTS_V6: MultimapTableDefinition<&[u8], [u8; 16]> =
+    MultimapTableDefinition::new("clients_v6_na");
+const CLIENTS_PD: MultimapTableDefinition<&[u8], ([u8; 16], u8)> =
+    MultimapTableDefinition::new("clients_v6_pd");
+const DNS_RECORDS: TableDefinition<u32, &[u8]> = TableDefinition::new("dns_records");
 const OPERATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("operations");
 const RESERVATIONS: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("runtime_reservations");
@@ -378,10 +387,30 @@ fn v6_octets(ip: IpAddr) -> Option<[u8; 16]> {
     }
 }
 
+/// Key of a lease table, with the index of its rows by client identity.
+trait LeaseKey: Key + 'static + Sized {
+    const TABLE: TableDefinition<'static, Self, &'static [u8]>;
+    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self>;
+}
+
+impl LeaseKey for u32 {
+    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V4;
+    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_V4;
+}
+
+impl LeaseKey for [u8; 16] {
+    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V6;
+    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_V6;
+}
+
+impl LeaseKey for ([u8; 16], u8) {
+    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_PD;
+    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_PD;
+}
+
 /// The two single-address lease tables (v4, v6 IA_NA) share every allocator
 /// operation; this trait is what lets those operations be written once.
-trait AddrKey: Key + 'static + Sized {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]>;
+trait AddrKey: LeaseKey {
     /// Caller guarantees `ip` is of this family (`Storage` panics on a mixed
     /// family, like the Postgres backend).
     fn key_of(ip: IpAddr) -> Self::SelfType<'static>;
@@ -389,7 +418,6 @@ trait AddrKey: Key + 'static + Sized {
 }
 
 impl AddrKey for u32 {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V4;
     fn key_of(ip: IpAddr) -> u32 {
         match ip {
             IpAddr::V4(a) => u32::from(a),
@@ -402,7 +430,6 @@ impl AddrKey for u32 {
 }
 
 impl AddrKey for [u8; 16] {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V6;
     fn key_of(ip: IpAddr) -> [u8; 16] {
         match ip {
             IpAddr::V6(a) => a.octets(),
@@ -441,13 +468,47 @@ where
     }
 }
 
-fn write_rec<'k, K: Key + 'static>(
+/// Store `rec` at `key` and index it under its owner.
+fn write_rec<'k, K: LeaseKey>(
+    txn: &WriteTransaction,
     table: &mut Table<'_, K, &'static [u8]>,
     key: impl Borrow<K::SelfType<'k>>,
     rec: &LeaseRec,
 ) -> Result<()> {
+    let key = key.borrow();
     let bytes = encode(rec)?;
-    table.insert(key, bytes.as_slice())?;
+    let old: Option<LeaseRec> = table
+        .insert(key, bytes.as_slice())?
+        .map(|old| decode("leases", old.value()))
+        .transpose()?;
+    let old_id = old.and_then(|old| old.client_id);
+    if old_id != rec.client_id {
+        let mut clients = txn.open_multimap_table(K::CLIENTS)?;
+        if let Some(id) = &old_id {
+            clients.remove(id.as_slice(), key)?;
+        }
+        if let Some(id) = &rec.client_id {
+            clients.insert(id.as_slice(), key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the record at `key` and its index entry.
+fn remove_rec<'k, K: LeaseKey>(
+    txn: &WriteTransaction,
+    key: impl Borrow<K::SelfType<'k>>,
+) -> Result<()> {
+    let key = key.borrow();
+    let mut table = txn.open_table(K::TABLE)?;
+    let old: Option<LeaseRec> = table
+        .remove(key)?
+        .map(|old| decode("leases", old.value()))
+        .transpose()?;
+    if let Some(id) = old.and_then(|old| old.client_id) {
+        txn.open_multimap_table(K::CLIENTS)?
+            .remove(id.as_slice(), key)?;
+    }
     Ok(())
 }
 
@@ -538,6 +599,7 @@ impl RedbDb {
         tmp: Option<tempfile::TempDir>,
     ) -> Result<Self> {
         debug!(path = %path.display(), ?opts, "opening redb store");
+        restrict_to_owner(&path)?;
         let db = Database::builder()
             .set_cache_size(opts.cache_size_bytes)
             .create(&path)?;
@@ -614,6 +676,32 @@ impl RedbDb {
     }
 }
 
+/// Make the database file readable by its owner only, creating it if needed: it
+/// holds client identities and staged configs, which carry TSIG keys.
+fn restrict_to_owner(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0
+            && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
+        {
+            // the file of another user, on which the group may let us write
+            warn!(?err, path = %path.display(), "database file is readable by other users");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Periodically issue an empty durable commit so `Durability::None` commits
 /// reach the disk. Stops once the store is dropped.
 fn spawn_flusher(inner: Weak<Inner>, every: Duration) {
@@ -646,7 +734,7 @@ fn spawn_flusher(inner: Weak<Inner>, every: Duration) {
 type Upgrade = fn(&WriteTransaction) -> Result<()>;
 
 /// `UPGRADES[n]` migrates a store at schema version `n` to `n + 1`.
-const UPGRADES: [Upgrade; SCHEMA_VERSION as usize] = [create_v1];
+const UPGRADES: [Upgrade; SCHEMA_VERSION as usize] = [create_v1, create_v2];
 
 fn migrate(txn: &WriteTransaction) -> Result<()> {
     let found = txn
@@ -685,6 +773,29 @@ fn create_v1(txn: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+/// 1 → 2: index the lease tables by client identity, and remember the DNS name
+/// of each leased address.
+fn create_v2(txn: &WriteTransaction) -> Result<()> {
+    index_clients::<u32>(txn)?;
+    index_clients::<[u8; 16]>(txn)?;
+    index_clients::<([u8; 16], u8)>(txn)?;
+    txn.open_table(DNS_RECORDS)?;
+    Ok(())
+}
+
+fn index_clients<K: LeaseKey>(txn: &WriteTransaction) -> Result<()> {
+    let table = txn.open_table(K::TABLE)?;
+    let mut clients = txn.open_multimap_table(K::CLIENTS)?;
+    for item in table.iter()? {
+        let (key, rec) = item?;
+        let rec: LeaseRec = decode("leases", rec.value())?;
+        if let Some(id) = rec.client_id {
+            clients.insert(id.as_slice(), key.value())?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // family-generic lease operations (v4 and v6 IA_NA)
 // ---------------------------------------------------------------------------
@@ -701,11 +812,13 @@ fn get_in<K: AddrKey>(txn: &ReadTransaction, ip: IpAddr) -> Result<Option<State>
 fn get_id_in<K: AddrKey>(txn: &ReadTransaction, id: &[u8]) -> Result<Option<IpAddr>> {
     let table = txn.open_table(K::TABLE)?;
     let now = now_epoch();
-    for item in table.iter()? {
-        let (k, v) = item?;
-        let rec: LeaseRec = decode("leases", v.value())?;
-        if rec.owned_by(id) && rec.is_live(now) {
-            return Ok(Some(K::ip_of(k.value())));
+    for key in txn.open_multimap_table(K::CLIENTS)?.get(id)? {
+        let key = key?;
+        if let Some(rec) = read_rec::<K, _>(&table, key.value())?
+            && rec.owned_by(id)
+            && rec.is_live(now)
+        {
+            return Ok(Some(K::ip_of(key.value())));
         }
     }
     Ok(None)
@@ -732,7 +845,7 @@ fn insert_in<K: AddrKey>(
         leased,
         probation,
     };
-    write_rec(&mut table, key, &rec)?;
+    write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(()))
 }
 
@@ -756,7 +869,7 @@ fn update_expired_in<K: AddrKey>(
     rec.client_id = Some(id.to_vec());
     rec.expires_at = systime_epoch(expires_at);
     rec.set_state(state);
-    write_rec(&mut table, key, &rec)?;
+    write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(true))
 }
 
@@ -781,7 +894,7 @@ fn update_unexpired_in<K: AddrKey>(
     rec.client_id = new_id.map(<[u8]>::to_vec);
     rec.expires_at = systime_epoch(expires_at);
     rec.set_state(Some(state));
-    write_rec(&mut table, key, &rec)?;
+    write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(Some(ip)))
 }
 
@@ -801,7 +914,7 @@ fn update_ip_in<K: AddrKey>(
     rec.client_id = id.map(<[u8]>::to_vec);
     rec.expires_at = systime_epoch(expires_at);
     rec.set_state(Some(state));
-    write_rec(&mut table, key, &rec.clone())?;
+    write_rec(txn, &mut table, key, &rec.clone())?;
     Ok(Txn::Commit(Some(rec.into_state(ip)?)))
 }
 
@@ -827,13 +940,12 @@ fn release_ip_in<K: AddrKey>(
     rec.expires_at = 0;
     rec.leased = false;
     rec.probation = false;
-    write_rec(&mut table, key, &rec)?;
+    write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(Some(prior)))
 }
 
 fn delete_in<K: AddrKey>(txn: &WriteTransaction, ip: IpAddr) -> Result<Txn<()>> {
-    let mut table = txn.open_table(K::TABLE)?;
-    table.remove(K::key_of(ip))?;
+    remove_rec::<K>(txn, K::key_of(ip))?;
     Ok(Txn::Commit(()))
 }
 
@@ -876,7 +988,7 @@ fn next_expired_in<K: AddrKey>(
     rec.expires_at = systime_epoch(expires_at);
     rec.leased = flags(state).0;
     rec.probation = false;
-    write_rec(&mut table, K::key_of(ip), &rec)?;
+    write_rec(txn, &mut table, K::key_of(ip), &rec)?;
     Ok(Txn::Commit(Some(ip)))
 }
 
@@ -928,7 +1040,7 @@ fn insert_max_in_range_in<K: AddrKey>(
         leased,
         probation,
     };
-    write_rec(&mut table, key, &rec)?;
+    write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(Some(ip)))
 }
 
@@ -1009,21 +1121,16 @@ impl PdTables for WriteTransaction {
 
 fn pd_write(txn: &WriteTransaction, slot: &PdSlot, rec: &LeaseRec) -> Result<()> {
     match slot {
-        PdSlot::Na(k) => write_rec(&mut txn.open_table(LEASES_V6)?, k, rec),
-        PdSlot::Pd(k) => write_rec(&mut txn.open_table(LEASES_PD)?, k, rec),
+        PdSlot::Na(k) => write_rec(txn, &mut txn.open_table(LEASES_V6)?, k, rec),
+        PdSlot::Pd(k) => write_rec(txn, &mut txn.open_table(LEASES_PD)?, k, rec),
     }
 }
 
 fn pd_remove(txn: &WriteTransaction, slot: &PdSlot) -> Result<()> {
     match slot {
-        PdSlot::Na(k) => {
-            txn.open_table(LEASES_V6)?.remove(k)?;
-        }
-        PdSlot::Pd(k) => {
-            txn.open_table(LEASES_PD)?.remove(k)?;
-        }
+        PdSlot::Na(k) => remove_rec::<[u8; 16]>(txn, k),
+        PdSlot::Pd(k) => remove_rec::<([u8; 16], u8)>(txn, k),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,11 +1306,13 @@ impl Storage for RedbDb {
         self.with_read(move |txn| {
             let table = txn.open_table(LEASES_PD)?;
             let now = now_epoch();
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let rec: LeaseRec = decode("leases_v6_pd", v.value())?;
-                if rec.owned_by(&id) && rec.is_live(now) {
-                    let (octets, len) = k.value();
+            for key in txn.open_multimap_table(CLIENTS_PD)?.get(id.as_slice())? {
+                let key = key?;
+                if let Some(rec) = read_rec::<([u8; 16], u8), _>(&table, key.value())?
+                    && rec.owned_by(&id)
+                    && rec.is_live(now)
+                {
+                    let (octets, len) = key.value();
                     return Ok(Some((IpAddr::V6(Ipv6Addr::from(octets)), len)));
                 }
             }
@@ -1289,6 +1398,134 @@ impl Storage for RedbDb {
     async fn delete(&self, ip: IpAddr) -> Result<()> {
         self.with_write(move |txn| by_family!(ip, |K| delete_in::<K>(txn, ip)))
             .await
+    }
+
+    async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>> {
+        let id = id.to_vec();
+        self.with_read(move |txn| {
+            let table = txn.open_table(LEASES_V4)?;
+            let now = now_epoch();
+            let mut held = Vec::new();
+            for key in txn.open_multimap_table(CLIENTS_V4)?.get(id.as_slice())? {
+                let ip = Ipv4Addr::from(key?.value());
+                if range.contains(&ip)
+                    && let Some(rec) = read_rec::<u32, _>(&table, u32::from(ip))?
+                    && rec.owned_by(&id)
+                    && rec.is_live(now)
+                {
+                    held.push(rec.into_state(ip.into())?);
+                }
+            }
+            Ok(held)
+        })
+        .await
+    }
+
+    async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>> {
+        let id = id.to_vec();
+        self.with_write(move |txn| {
+            let mut held = Vec::new();
+            for key in txn.open_multimap_table(CLIENTS_V4)?.get(id.as_slice())? {
+                held.push(Ipv4Addr::from(key?.value()));
+            }
+            let mut table = txn.open_table(LEASES_V4)?;
+            let now = now_epoch();
+            let mut released = Vec::new();
+            for ip in held {
+                if ip == keep || !range.contains(&ip) {
+                    continue;
+                }
+                let key = u32::from(ip);
+                if let Some(mut rec) = read_rec::<u32, _>(&table, key)?
+                    && rec.owned_by(&id)
+                    && rec.is_live(now)
+                    && !rec.probation
+                    && (leases || !rec.leased)
+                {
+                    rec.client_id = None;
+                    rec.expires_at = 0;
+                    rec.leased = false;
+                    write_rec(txn, &mut table, key, &rec)?;
+                    released.push(ip);
+                }
+            }
+            Ok(if released.is_empty() {
+                Txn::Abort(released)
+            } else {
+                Txn::Commit(released)
+            })
+        })
+        .await
+    }
+
+    async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>> {
+        self.with_write(move |txn| {
+            let mut table = txn.open_table(DNS_RECORDS)?;
+            let key = u32::from(ip);
+            let old: Option<DnsRecord> = table
+                .get(key)?
+                .map(|old| decode("dns_records", old.value()))
+                .transpose()?;
+            if old == new {
+                return Ok(Txn::Abort(None));
+            }
+            match &new {
+                Some(new) => {
+                    table.insert(key, encode(new)?.as_slice())?;
+                }
+                None => {
+                    table.remove(key)?;
+                }
+            }
+            Ok(Txn::Commit(old))
+        })
+        .await
+    }
+
+    async fn take_stale_dns_records(&self, limit: usize) -> Result<Vec<(Ipv4Addr, DnsRecord)>> {
+        self.with_write(move |txn| {
+            let mut table = txn.open_table(DNS_RECORDS)?;
+            let leases = txn.open_table(LEASES_V4)?;
+            let now = now_epoch();
+            let mut stale = Vec::new();
+            for item in table.iter()? {
+                if stale.len() == limit {
+                    break;
+                }
+                let (key, record) = item?;
+                let leased = read_rec::<u32, _>(&leases, key.value())?
+                    .is_some_and(|rec| rec.leased && rec.is_live(now));
+                if !leased {
+                    stale.push((
+                        Ipv4Addr::from(key.value()),
+                        decode("dns_records", record.value())?,
+                    ));
+                }
+            }
+            for (ip, _) in &stale {
+                table.remove(u32::from(*ip))?;
+            }
+            Ok(if stale.is_empty() {
+                Txn::Abort(stale)
+            } else {
+                Txn::Commit(stale)
+            })
+        })
+        .await
     }
 
     async fn next_expired(
@@ -1692,6 +1929,57 @@ mod redb_tests {
         assert_eq!(all[0].as_ref().ip(), ip);
         assert_eq!(all[0].as_ref().id(), Some(&[1u8, 2, 3][..]));
         assert_eq!(db.get_server_mode().await?, Some("drain".to_owned()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn version_1_store_is_indexed_on_open() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("v1.redb");
+        let later = systime_epoch(SystemTime::now()) + 600;
+        let rec = |id: u8, network: Vec<u8>| LeaseRec {
+            client_id: Some(vec![id]),
+            network,
+            expires_at: later,
+            leased: true,
+            probation: false,
+        };
+        let addr = Ipv6Addr::from(0x2001_0db8_u128 << 96);
+        {
+            let db = Database::create(&path)?;
+            let txn = db.begin_write()?;
+            create_v1(&txn)?;
+            txn.open_table(META)?.insert(SCHEMA_VERSION_KEY, 1)?;
+            let v6 = addr.octets();
+            txn.open_table(LEASES_V4)?
+                .insert(9, encode(&rec(1, vec![0; 4]))?.as_slice())?;
+            txn.open_table(LEASES_V6)?
+                .insert(v6, encode(&rec(2, v6.to_vec()))?.as_slice())?;
+            txn.open_table(LEASES_PD)?
+                .insert((v6, 56), encode(&rec(3, v6.to_vec()))?.as_slice())?;
+            txn.commit()?;
+        }
+        let db = RedbDb::open(&path, RedbOptions::default())?;
+        assert_eq!(db.get_id(&[1]).await?, Some(Ipv4Addr::from(9).into()));
+        assert_eq!(db.get_id_v6(&[2]).await?, Some(addr.into()));
+        assert_eq!(db.get_id_pd(&[3]).await?, Some((addr.into(), 56)));
+        assert_eq!(db.swap_dns_record(Ipv4Addr::from(9), None).await?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_file_is_private() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("mode.redb");
+        let mode = || std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
+        drop(RedbDb::open(&path, RedbOptions::default())?);
+        assert_eq!(mode()?, 0o600);
+        // a file from an earlier version is tightened
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        drop(RedbDb::open(&path, RedbOptions::default())?);
+        assert_eq!(mode()?, 0o600);
         Ok(())
     }
 

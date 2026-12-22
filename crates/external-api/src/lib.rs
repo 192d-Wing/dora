@@ -430,7 +430,8 @@ fn api_router<S: Storage>(
         .route_layer(axum::middleware::from_fn({
             let auth = auth.clone();
             move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let authorized = handlers::authorize(request.headers(), &auth);
+                let authorized = handlers::authorize(request.headers(), &auth)
+                    .and_then(|()| handlers::refuse_cross_site(&request));
                 async move {
                     match authorized {
                         Ok(()) => next.run(request).await,
@@ -728,7 +729,7 @@ mod handlers {
         Extension(mode): Extension<SharedMode>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         // shutting-down is terminal: refuse changes that would re-enable serving
         // while the graceful-shutdown grace period is counting down
@@ -775,7 +776,7 @@ mod handlers {
         Extension(mode): Extension<SharedMode>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         reject_if_shutting_down(&mode)?;
         let req: DrainRequest = parse_optional_body(&body)?;
@@ -813,7 +814,7 @@ mod handlers {
         Extension(shutdown): Extension<CancellationToken>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         // a shutdown is already terminal; don't accept a second one
         reject_if_shutting_down(&mode)?;
@@ -914,7 +915,7 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let req: ReservationMutationRequest = parse_required_body(&body)?;
         write_reservation(
             &auth,
@@ -936,7 +937,7 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let req: ReservationMutationRequest = parse_required_body(&body)?;
         write_reservation(
             &auth,
@@ -958,7 +959,7 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: DeleteReservationRequest = parse_required_body(&body)?;
         if req.family != "v4" && req.family != "v6" {
@@ -2168,14 +2169,52 @@ mod handlers {
 
     // ---- config lifecycle -------------------------------------------------
 
+    /// Refuse a state change that a page of another site made the user's browser
+    /// send: the browser adds a client certificate by itself, and without
+    /// authentication reaching the API is enough. Browsers mark such requests
+    /// with `Sec-Fetch-Site` or, before that, `Origin`; other clients send
+    /// neither.
+    pub(crate) fn refuse_cross_site(request: &axum::extract::Request) -> ServerResult<()> {
+        if request.method().is_safe() {
+            return Ok(());
+        }
+        let headers = request.headers();
+        let allowed = if let Some(site) = headers.get("sec-fetch-site") {
+            // "none": the user's own doing, not a page's
+            site == "same-origin" || site == "none"
+        } else if let Some(origin) = headers.get(header::ORIGIN) {
+            // HTTP/2 has the host in the URI
+            let host = headers
+                .get(header::HOST)
+                .and_then(|host| host.to_str().ok())
+                .or_else(|| request.uri().authority().map(|host| host.as_str()));
+            let origin = origin
+                .to_str()
+                .ok()
+                .and_then(|origin| origin.split_once("://"))
+                .map(|(_, host)| host);
+            matches!((origin, host), (Some(origin), Some(host)) if origin.eq_ignore_ascii_case(host))
+        } else {
+            true
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(crate::models::ServerError::forbidden(
+                "cross-site request refused",
+            ))
+        }
+    }
+
     /// grace before an activate/rollback/reload restarts the process, so the
     /// `202` response can flush first
     const CONFIG_RESTART_GRACE: Duration = Duration::from_secs(2);
 
-    /// Require privileged auth for config-lifecycle writes: a verified client
-    /// cert (mTLS) when a client-CA is configured (production / GitOps), else the
-    /// Bearer token (dev / no client-CA). This is how config pushes are gated to
-    /// the GitOps orchestrator's certificate in production.
+    /// Require privileged auth for everything that changes state: a verified
+    /// client cert (mTLS) when a client-CA is configured (production / GitOps),
+    /// else the Bearer token (dev / no client-CA). This is how changes are gated
+    /// to the orchestrator's certificate in production, while the token, which
+    /// monitoring needs too, only reads.
     fn authorize_privileged(headers: &HeaderMap, auth: &crate::ApiAuth) -> ServerResult<()> {
         if auth.mtls_enabled {
             if headers.get(crate::MTLS_HEADER).is_some_and(|v| v == "1") {
@@ -2261,7 +2300,12 @@ mod handlers {
         let tmp = dir.join(format!(".{}.tmp", new_candidate_id()));
 
         let write = || -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
+            // the document may hold TSIG keys: private from the start
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&tmp)?;
             file.write_all(contents)?;
             file.sync_all()?;
             drop(file);
@@ -2631,7 +2675,7 @@ mod handlers {
         Extension(cfg): Extension<Arc<DhcpConfig>>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: ReleaseLeaseRequest = parse_required_body(&body)?;
         let ip: IpAddr = req.ip.parse().map_err(|_| {
@@ -2665,22 +2709,37 @@ mod handlers {
             ));
         }
 
-        // best-effort reverse DDNS cleanup (v4 only; forward needs the hostname)
+        // best-effort DDNS cleanup (v4 only)
         let mut ddns_status = "skipped";
         if req.ddns_cleanup
             && let IpAddr::V4(v4) = ip
             && let Some(ddns_cfg) = cfg.v4().ddns()
         {
-            match ddns::apply(
-                ddns_cfg,
-                ddns::dhcid::DhcId::client_id(id.clone()),
-                v4,
-                Duration::ZERO,
-                None,
-                true,
-            )
-            .await
-            {
+            // the DHCP server remembers what it registered; without a record
+            // only the PTR can be removed
+            let registered = ip_mgr.swap_dns_record(v4, None).await?.and_then(|record| {
+                ddns::Cleanup::from_parts(
+                    &record.name,
+                    record.dhcid_type,
+                    record.dhcid,
+                    record.forward,
+                )
+            });
+            let cleaned = match registered {
+                Some(cleanup) => ddns::clean_up(ddns_cfg, v4, cleanup).await,
+                None => {
+                    ddns::apply(
+                        ddns_cfg,
+                        ddns::dhcid::DhcId::client_id(id.clone()),
+                        v4,
+                        Duration::ZERO,
+                        None,
+                        true,
+                    )
+                    .await
+                }
+            };
+            match cleaned {
                 Ok(()) => ddns_status = "ok",
                 Err(err) => {
                     warn!(?err, "DDNS cleanup on lease release failed");
@@ -2718,7 +2777,7 @@ mod handlers {
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
         use std::str::FromStr;
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: TriggerDdnsRequest = parse_required_body(&body)?;
         let cleanup = match req.operation.as_str() {
@@ -5261,6 +5320,80 @@ v4:
             .await?;
         assert_eq!(invalid.status(), reqwest::StatusCode::CONFLICT);
 
+        token.cancel();
+        Ok(())
+    }
+
+    /// With a client-CA configured, the bearer token reads but changes nothing.
+    #[tokio::test]
+    async fn test_every_change_requires_mtls_when_enabled() -> anyhow::Result<()> {
+        let auth = ApiAuth {
+            bearer_token: Some(std::sync::Arc::from("secret")),
+            allow_unauthenticated: false,
+            mtls_enabled: true,
+        };
+        let (addr, token, mode, _mgr) = spawn_test_api_full(Health::Good, auth).await?;
+        let client = reqwest::Client::new();
+        for action in [
+            "reload",
+            "activate-config",
+            "rollback-config",
+            "maintenance-mode",
+            "drain",
+            "shutdown",
+            "create-reservation",
+            "update-reservation",
+            "delete-reservation",
+            "release-lease",
+            "trigger-ddns-update",
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/v1/actions/{action}"))
+                .bearer_auth("secret")
+                .json(&serde_json::json!({}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{action}");
+        }
+        assert_eq!(mode.get(), dora_core::mode::ServerMode::Normal);
+        assert!(!token.is_cancelled());
+        token.cancel();
+        Ok(())
+    }
+
+    /// A page of another site can't use the user's browser to change anything.
+    #[tokio::test]
+    async fn test_cross_site_changes_are_refused() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        let own = format!("http://{addr}");
+        for (header, value, allowed) in [
+            ("origin", "https://evil.example", false),
+            ("origin", "null", false),
+            ("origin", own.as_str(), true),
+            ("sec-fetch-site", "cross-site", false),
+            ("sec-fetch-site", "same-site", false),
+            ("sec-fetch-site", "same-origin", true),
+            ("sec-fetch-site", "none", true),
+            ("accept", "*/*", true),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/v1/actions/release-lease"))
+                .header(header, value)
+                .json(&serde_json::json!({ "family": "v4", "ip": "192.168.0.50" }))
+                .send()
+                .await?;
+            // there is no such lease
+            let expected = if allowed { 404 } else { 403 };
+            assert_eq!(resp.status(), expected, "{header}: {value}");
+            // reading is not affected
+            let resp = client
+                .get(format!("http://{addr}/v1/leases"))
+                .header(header, value)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200, "{header}: {value}");
+        }
         token.cancel();
         Ok(())
     }

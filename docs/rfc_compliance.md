@@ -32,12 +32,12 @@ remaining gaps, in order of impact, are:
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases` |
+| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again and keeps the lease meanwhile (§4.3.1). A client holds one address per network: taking another releases the previous one |
 | DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases` |
 | DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period` |
 | DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse` |
 | DHCPINFORM | ✅ | Authoritative networks answer with local config regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
-| Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with ACK |
+| Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with ACK, for the full lease time |
 | BOOTP (RFC 951 / 1542) | ✅ | Supported when `bootp_enable` is set (off by default); responses padded to the 300-byte minimum (`encode_v4_response`) |
 | Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` |
 | Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors requested lease time (opt 51) |
@@ -94,7 +94,7 @@ non-authoritative network still ignores INFORM (intentional, for coexistence).
 | 3011 | Subnet Selection option | ✅ | `relay_subnet` |
 | 3527 | Link Selection sub-option (precedence over 3011) | ✅ | `relay_subnet` |
 | 4578 | Client System Architecture / PXE options | ✅ | Via option passthrough |
-| 4093 / 6842 | Client Identifier echo | ✅ | `populate_opts` copies opt 61 |
+| 4093 / 6842 | Client Identifier echo | ✅ | `populate_opts` copies opt 61. Without option 61 the hardware address identifies the client; an option 61 of 6 bytes that isn't the sender's own hardware address is kept apart from those. Longer than 255 bytes: dropped |
 | 5107 | Server Identifier Override sub-option | ✅ | `RespServerId` |
 
 ---
@@ -105,7 +105,7 @@ non-authoritative network still ignores INFORM (intentional, for coexistence).
 | --- | --- | --- | --- |
 | 4701 | DHCID RR rdata | ✅ | `libs/ddns/src/dhcid.rs` |
 | 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns`; names a client may not have are answered with the N flag and not registered. Updates are sent after the reply, so the flags state intent (§4) |
-| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs` |
+| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs`; the PTR record follows only a successful forward update (§5.4). Records are removed when the lease ends (§5.5): the address first, the DHCID once no address is left |
 
 See [ddns.md](./ddns.md) for configuration and details.
 
@@ -116,7 +116,8 @@ See [ddns.md](./ddns.md) for configuration and details.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Information-Request → Reply (stateless, RFC 3736) | ✅ | `message-type` v6 handler |
-| Server DUID | ✅ | `libs/config/src/v6.rs` |
+| Server DUID | ✅ | `libs/config/src/v6.rs`; a generated one is saved when the server starts |
+| Client DUID length (§11.1) | ✅ | Longer than 130 bytes: dropped |
 | ORO (option request) handling, client-id echo | ✅ | `MsgContext::<v6>::populate_opts` |
 | Solicit → Advertise → Request → Reply | ✅ | `plugins/leases-v6` |
 | IA_NA address assignment | ✅ | `plugins/leases-v6`; pools in v6 `ranges` |

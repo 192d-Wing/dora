@@ -3,7 +3,10 @@
 use std::{net::Ipv4Addr, str::FromStr, sync::OnceLock, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use config::v4::{Ddns, NetRange};
+use config::{
+    v4::{Ddns, NetRange},
+    wire::v4::ddns::DdnsServer,
+};
 use dora_core::tracing;
 use dora_core::{
     dhcproto::{
@@ -16,14 +19,14 @@ use dora_core::{
     hickory_proto::{dnssec::DnsSecError, rr::TSigner},
     prelude::MsgContext,
     tokio::{self, sync::mpsc},
-    tracing::{debug, error, info, trace, warn},
+    tracing::{debug, error, info, warn},
 };
 
 pub mod dhcid;
 pub mod update;
 
 use crate::dhcid::DhcId;
-use crate::update::Updater;
+use crate::update::{UpdateError, Updater};
 
 /// Sends the DNS updates for leases in the background, so that a slow or
 /// unreachable DNS server never delays the DHCP reply.
@@ -39,15 +42,44 @@ const WORKERS: usize = 8;
 /// Updates waiting per worker; beyond that they are dropped.
 const QUEUE_LEN: usize = 128;
 
+/// The DNS records to register for a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub domain: Name,
+    pub duid: DhcId,
+    /// seconds
+    pub lease_length: u32,
+    /// register the A record, not only the PTR
+    pub forward: bool,
+    pub reverse: bool,
+}
+
+/// DNS records registered earlier, to be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleanup {
+    pub domain: Name,
+    pub duid: DhcId,
+    pub forward: bool,
+}
+
+impl Cleanup {
+    /// From the form it is stored in; `None` if that isn't valid.
+    pub fn from_parts(name: &str, dhcid_type: u8, dhcid: Vec<u8>, forward: bool) -> Option<Self> {
+        Some(Self {
+            domain: Name::from_ascii(name).ok()?,
+            duid: DhcId::from_parts(dhcid_type, dhcid)?,
+            forward,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Job {
     cfg: Ddns,
-    duid: DhcId,
     leased: Ipv4Addr,
-    lease_length: u32,
-    domain: Name,
-    forward: bool,
-    reverse: bool,
+    /// done first
+    cleanup: Option<Cleanup>,
+    update: Option<Update>,
 }
 
 /// Host names clients look up to find infrastructure (proxies, tunnels, mail
@@ -106,17 +138,36 @@ impl DdnsUpdate {
             .map_err(|_| DdnsError::QueueFull(leased))
     }
 
-    /// Add the FQDN option to the response and queue the DNS updates for the
-    /// lease. Returns before they are sent.
-    pub fn update(
+    /// Queue the removal of the records in `cleanup`, then the registration of
+    /// `update`, for `leased`. Returns before anything is sent.
+    pub fn submit(
+        &self,
+        cfg: &Ddns,
+        leased: Ipv4Addr,
+        cleanup: Option<Cleanup>,
+        update: Option<Update>,
+    ) -> Result<(), DdnsError> {
+        if cleanup.is_none() && update.is_none() {
+            return Ok(());
+        }
+        self.enqueue(Job {
+            cfg: cfg.clone(),
+            leased,
+            cleanup,
+            update,
+        })
+    }
+
+    /// Add the FQDN option to the response and return the DNS records to
+    /// register for the lease with [`DdnsUpdate::submit`], if any.
+    pub fn prepare(
         &self,
         ctx: &mut MsgContext<v4::Message>,
         duid: DhcId,
         cfg: Option<&Ddns>,
         server_opts: &NetRange,
-        leased: Ipv4Addr,
         lease_length: Duration,
-    ) -> Result<(), DdnsError> {
+    ) -> Result<Option<Update>, DdnsError> {
         let Some(cfg) = cfg else {
             debug!("no DDNS config is present. No update performed");
             if let Some(DhcpOption::ClientFQDN(fqdn)) = ctx.msg().opts().get(OptionCode::ClientFQDN)
@@ -128,44 +179,30 @@ impl DdnsUpdate {
                         .insert(DhcpOption::ClientFQDN(ClientFQDN::new(resp_flags, domain)))
                 });
             }
-            return Ok(());
+            return Ok(None);
         };
-        let lease_length = lease_length.as_secs() as u32;
-        match self.get_fqdn(ctx, cfg, server_opts) {
-            Ok(Action::UpdateFQDN((resp_fqdn, forward, reverse, cfg))) => {
+        let (domain, forward, reverse) = match self.get_fqdn(ctx, cfg, server_opts)? {
+            Action::UpdateFQDN((resp_fqdn, forward, reverse, _)) => {
                 let domain = resp_fqdn.domain().clone();
                 ctx.resp_msg_mut()
                     .map(|msg| msg.opts_mut().insert(DhcpOption::ClientFQDN(resp_fqdn)));
-                self.enqueue(Job {
-                    cfg: cfg.clone(),
-                    duid,
-                    leased,
-                    lease_length,
-                    domain,
-                    forward,
-                    reverse,
-                })?;
+                (domain, forward, reverse)
             }
-            Ok(Action::UpdateHostname((domain, forward, reverse, cfg))) => {
-                self.enqueue(Job {
-                    cfg: cfg.clone(),
-                    duid,
-                    leased,
-                    lease_length,
-                    domain,
-                    forward,
-                    reverse,
-                })?;
-            }
-            Ok(Action::DontUpdateFQDN(mut resp_fqdn)) => {
+            Action::UpdateHostname((domain, forward, reverse, _)) => (domain, forward, reverse),
+            Action::DontUpdateFQDN(mut resp_fqdn) => {
                 resp_fqdn.set_flags(resp_fqdn.flags().set_n(true));
                 ctx.resp_msg_mut()
                     .map(|msg| msg.opts_mut().insert(DhcpOption::ClientFQDN(resp_fqdn)));
-                return Err(DdnsError::NoUpdate);
+                return Ok(None);
             }
-            Err(err) => return Err(err),
-        }
-        Ok(())
+        };
+        Ok((forward || reverse).then_some(Update {
+            domain,
+            duid,
+            lease_length: lease_length.as_secs() as u32,
+            forward,
+            reverse,
+        }))
     }
     pub fn get_fqdn<'a>(
         &self,
@@ -324,72 +361,121 @@ fn client_hostname(hostname: &[u8], domain: &Name) -> Option<Name> {
     client_fqdn(&Name::from_str(hostname).ok()?, Some(domain))
 }
 
-#[tracing::instrument(skip_all, fields(domain = %job.domain, duid = ?job.duid, leased_ip = %job.leased))]
+#[tracing::instrument(skip_all, fields(leased_ip = %job.leased))]
 async fn send_dns(job: Job) -> Result<(), DdnsError> {
     let Job {
         cfg,
-        duid,
         leased,
-        lease_length,
+        cleanup,
+        update,
+    } = job;
+    if let Some(Cleanup {
         domain,
+        duid,
+        forward,
+    }) = cleanup
+    {
+        debug!(%domain, "removing DNS records of the previous lease");
+        // the new records are registered even if this fails
+        if let Err(err) = remove(&cfg, &duid, leased, Some(domain), forward).await {
+            error!(?err, "failed to remove DNS records");
+        }
+    }
+    if let Some(update) = update {
+        debug!(domain = %update.domain, duid = ?update.duid, "updating DNS");
+        register(&cfg, leased, update).await?;
+    }
+    Ok(())
+}
+
+fn updater_tsig(srv: &DdnsServer, cfg: &Ddns) -> Result<Option<TSigner>, DdnsError> {
+    if srv.key.is_none() {
+        warn!(zone = %srv.name, "no signing key configured for zone");
+    }
+    Ok(srv.key.as_ref().map(|key| tsigner(key, cfg)).transpose()?)
+}
+
+/// Register the forward record and then the reverse one. If the DNS server
+/// refuses the forward record (the name belongs to someone else), the reverse is
+/// not sent: it would claim that name for the address all the same. No usable
+/// answer is not a refusal, some servers' answers lack the zone section.
+async fn register(cfg: &Ddns, leased: Ipv4Addr, update: Update) -> Result<(), DdnsError> {
+    let Update {
+        domain,
+        duid,
+        lease_length,
         forward,
         reverse,
-    } = job;
-    let cfg = &cfg;
+    } = update;
+    let mut forwarded = Ok(());
     if forward && let Some(srv) = cfg.match_longest_forward(&domain) {
-        let tsig = if let Some(key_name) = &srv.key {
-            trace!(?key_name, "using signing key");
-            Some(tsigner(key_name, cfg)?)
-        } else {
-            warn!("no signing key found for domain");
-            None
-        };
-        let zone = srv.name.clone();
         // todo: likely re-creating the same client for each update
         // should cache this in parent type
-        let mut client = Updater::new(srv.ip, tsig).await?;
-
-        // todo: zone origin same as domain?
-        match client
-            .forward(zone, domain.clone(), duid.clone(), leased, lease_length)
-            .await
-        {
-            Ok(_) => {
-                debug!("updated DNS");
-            }
-            Err(err) => {
-                error!(?err, "failed to update DNS");
-            }
+        forwarded = Updater::new(srv.ip, updater_tsig(srv, cfg)?)
+            .await?
+            .forward(
+                srv.name.clone(),
+                domain.clone(),
+                duid.clone(),
+                leased,
+                lease_length,
+            )
+            .await;
+        if !matches!(forwarded, Ok(()) | Err(UpdateError::Net(_))) {
+            return Ok(forwarded?);
         }
     }
-    if reverse {
-        let rev_ip = crate::update::reverse_ip(leased);
-        let arpa_name = Name::from_str(&rev_ip).unwrap();
-        if let Some(srv) = cfg.match_longest_reverse(&arpa_name) {
-            let tsig = if let Some(key_name) = &srv.key {
-                Some(tsigner(key_name, cfg)?)
-            } else {
-                None
-            };
-            let zone = srv.name.clone();
-            // todo: should cache this in parent type
-            let mut client = Updater::new(srv.ip, tsig).await?;
-
-            match client
-                .reverse(zone, domain.clone(), duid.clone(), leased, lease_length)
-                .await
-            {
-                Ok(_) => {
-                    debug!("successfully updated DNS");
-                }
-                Err(err) => {
-                    error!(?err, "failed to update DNS");
-                }
-            }
-        }
+    if reverse && let Some(srv) = cfg.match_longest_reverse(&arpa_name(leased)) {
+        Updater::new(srv.ip, updater_tsig(srv, cfg)?)
+            .await?
+            .reverse(srv.name.clone(), domain, duid, leased, lease_length)
+            .await?;
     }
+    Ok(forwarded?)
+}
 
-    Ok(())
+/// Remove the records of an ended lease; the forward one needs the name. Tries
+/// both even if one fails.
+async fn remove(
+    cfg: &Ddns,
+    duid: &DhcId,
+    leased: Ipv4Addr,
+    domain: Option<Name>,
+    forward: bool,
+) -> Result<(), DdnsError> {
+    let mut forwarded = Ok(());
+    if forward
+        && let Some(domain) = &domain
+        && let Some(srv) = cfg.match_longest_forward(domain)
+    {
+        forwarded = Updater::new(srv.ip, updater_tsig(srv, cfg)?)
+            .await?
+            .forward_cleanup(srv.name.clone(), domain.clone(), duid.clone(), leased)
+            .await;
+    }
+    if let Some(srv) = cfg.match_longest_reverse(&arpa_name(leased)) {
+        Updater::new(srv.ip, updater_tsig(srv, cfg)?)
+            .await?
+            .reverse_cleanup(srv.name.clone(), leased, domain)
+            .await?;
+    }
+    Ok(forwarded?)
+}
+
+fn arpa_name(ip: Ipv4Addr) -> Name {
+    Name::from_str(&crate::update::reverse_ip(ip))
+        .expect("reverse_ip always yields a valid in-addr.arpa name")
+}
+
+/// Remove the records of a lease ended through the management API. Best-effort,
+/// like [`apply`].
+pub async fn clean_up(cfg: &Ddns, leased: Ipv4Addr, cleanup: Cleanup) -> Result<(), DdnsError> {
+    let Cleanup {
+        domain,
+        duid,
+        forward,
+    } = cleanup;
+    remove(cfg, &duid, leased, Some(domain), forward).await
 }
 
 /// Perform a DDNS update (add) or cleanup (remove) for a lease *outside* the DHCP
@@ -409,46 +495,22 @@ pub async fn apply(
     domain: Option<Name>,
     cleanup: bool,
 ) -> Result<(), DdnsError> {
-    let lease_length = lease_length.as_secs() as u32;
-
-    // forward zone needs the hostname (A + DHCID live at it). An update without a
-    // hostname is a caller error; a cleanup without one does reverse-only.
-    if let Some(domain) = &domain {
-        if let Some(srv) = cfg.match_longest_forward(domain) {
-            let tsig = srv.key.as_ref().map(|key| tsigner(key, cfg)).transpose()?;
-            let mut client = Updater::new(srv.ip, tsig).await?;
-            let zone = srv.name.clone();
-            if cleanup {
-                client
-                    .forward_cleanup(zone, domain.clone(), id.clone(), leased)
-                    .await?;
-            } else {
-                client
-                    .forward(zone, domain.clone(), id.clone(), leased, lease_length)
-                    .await?;
-            }
-        }
-    } else if !cleanup {
-        return Err(DdnsError::NoUpdate);
+    if cleanup {
+        return remove(cfg, &id, leased, domain, true).await;
     }
-
-    // reverse zone: cleanup is keyed only by the address; an update needs the name
-    let rev = Name::from_str(&crate::update::reverse_ip(leased))
-        .expect("reverse_ip always yields a valid in-addr.arpa name");
-    if let Some(srv) = cfg.match_longest_reverse(&rev) {
-        let tsig = srv.key.as_ref().map(|key| tsigner(key, cfg)).transpose()?;
-        let mut client = Updater::new(srv.ip, tsig).await?;
-        let zone = srv.name.clone();
-        if cleanup {
-            client.reverse_cleanup(zone, leased).await?;
-        } else if let Some(domain) = domain {
-            client
-                .reverse(zone, domain, id, leased, lease_length)
-                .await?;
-        }
-    }
-
-    Ok(())
+    let domain = domain.ok_or(DdnsError::NoUpdate)?;
+    register(
+        cfg,
+        leased,
+        Update {
+            domain,
+            duid: id,
+            lease_length: lease_length.as_secs() as u32,
+            forward: true,
+            reverse: true,
+        },
+    )
+    .await
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -550,7 +612,7 @@ fn handle_flags(
 mod tests {
     use std::{collections::HashMap, net::SocketAddr};
 
-    use config::wire::v4::ddns::{self, DdnsServer};
+    use config::wire::v4::ddns;
     use dora_core::{
         hickory_proto::{self, op},
         tokio::net::UdpSocket,
@@ -667,37 +729,10 @@ mod tests {
         );
     }
 
-    async fn mock_dns_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-
-        let handle = tokio::spawn(async move {
-            loop {
-                let mut buf = [0; 512];
-                if let Ok((len, src)) = socket.recv_from(&mut buf).await {
-                    let request = op::Message::from_vec(&buf[..len]).unwrap();
-                    assert_eq!(request.metadata.op_code, hickory_proto::op::OpCode::Update);
-
-                    let mut response = op::Message::new(
-                        request.metadata.id,
-                        op::MessageType::Response,
-                        op::OpCode::Update,
-                    );
-                    response.metadata.response_code = op::ResponseCode::NoError;
-
-                    let response_bytes = response.to_vec().unwrap();
-                    socket.send_to(&response_bytes, src).await.unwrap();
-                }
-            }
-        });
-
-        (addr, handle)
-    }
-
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_ddns_send() {
-        let (server_addr, server_handle) = mock_dns_server().await;
+        let (server_addr, mut updates) = recording_server(op::ResponseCode::NoError).await;
 
         let key_name = "test.key.";
         // This is a 32-byte secret key.
@@ -740,18 +775,148 @@ mod tests {
 
         let result = send_dns(Job {
             cfg: ddns_config,
-            duid,
             leased: leased_ip,
-            lease_length,
-            domain,
-            forward: true,
-            reverse: true,
+            cleanup: None,
+            update: Some(Update {
+                domain,
+                duid,
+                lease_length,
+                forward: true,
+                reverse: true,
+            }),
         })
         .await;
 
-        assert!(result.is_ok());
+        // the answers aren't signed, so they don't count
+        assert!(matches!(
+            result,
+            Err(DdnsError::UpdateError(UpdateError::Net(_)))
+        ));
+        // but both updates were sent, and signed
+        for _ in ["forward", "reverse"] {
+            let update = updates.try_recv().unwrap();
+            assert!(update.signature.is_some(), "{update:?}");
+        }
+    }
 
-        server_handle.abort();
+    /// A DNS server that answers every update with `code` and passes it on.
+    async fn recording_server(
+        code: op::ResponseCode,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<op::Message>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let request = op::Message::from_vec(&buf[..len]).unwrap();
+                let mut response = op::Message::new(
+                    request.metadata.id,
+                    op::MessageType::Response,
+                    op::OpCode::Update,
+                );
+                response.metadata.response_code = code;
+                response.queries = request.queries.clone();
+                socket
+                    .send_to(&response.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+                if tx.send(request).is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    fn zones(forward: SocketAddr, reverse: SocketAddr) -> Ddns {
+        let server = |name: &str, ip| DdnsServer {
+            name: Name::from_str(name).unwrap(),
+            key: None,
+            ip,
+        };
+        Ddns {
+            forward: vec![server("example.com.", forward)],
+            reverse: vec![server("1.168.192.in-addr.arpa.", reverse)],
+            ..Default::default()
+        }
+    }
+
+    fn update_for(name: &str) -> Update {
+        Update {
+            domain: Name::from_str(name).unwrap(),
+            duid: DhcId::client_id(b"id"),
+            lease_length: 3600,
+            forward: true,
+            reverse: true,
+        }
+    }
+
+    /// A name the DNS server refuses must not get a PTR either.
+    #[tokio::test]
+    async fn no_reverse_record_for_a_refused_name() {
+        let leased = Ipv4Addr::new(192, 168, 1, 10);
+        for (code, reverse_sent) in [
+            (op::ResponseCode::Refused, false),
+            (op::ResponseCode::NoError, true),
+        ] {
+            let (fwd, mut fwd_rx) = recording_server(code).await;
+            let (rev, mut rev_rx) = recording_server(op::ResponseCode::NoError).await;
+            let sent = send_dns(Job {
+                cfg: zones(fwd, rev),
+                leased,
+                cleanup: None,
+                update: Some(update_for("pc1.example.com.")),
+            })
+            .await;
+            assert_eq!(sent.is_ok(), reverse_sent);
+            assert!(fwd_rx.try_recv().is_ok());
+            assert_eq!(rev_rx.try_recv().is_ok(), reverse_sent);
+        }
+    }
+
+    /// The previous client's records go before the new ones are registered.
+    #[tokio::test]
+    async fn previous_records_are_removed_first() {
+        use hickory_proto::{
+            op::UpdateMessage,
+            rr::{DNSClass, RecordType},
+        };
+        let leased = Ipv4Addr::new(192, 168, 1, 10);
+        let (dns, mut rx) = recording_server(op::ResponseCode::NoError).await;
+        let old = Name::from_str("old.example.com.").unwrap();
+        send_dns(Job {
+            cfg: zones(dns, dns),
+            leased,
+            cleanup: Some(Cleanup {
+                domain: old.clone(),
+                duid: DhcId::chaddr([1, 2, 3, 4, 5, 6]),
+                forward: true,
+            }),
+            update: Some(update_for("new.example.com.")),
+        })
+        .await
+        .unwrap();
+        let mut next = || rx.try_recv().unwrap();
+
+        let address = next();
+        assert_eq!(address.updates()[0].name, old);
+        assert_eq!(address.updates()[0].record_type(), RecordType::A);
+        assert_eq!(address.updates()[0].dns_class, DNSClass::NONE);
+        // the DHCID only goes when no address is left
+        let dhcid = next();
+        assert_eq!(dhcid.prerequisites().len(), 3);
+        assert_eq!(dhcid.updates()[0].record_type(), RecordType::Unknown(49));
+        let ptr = next();
+        assert_eq!(ptr.prerequisites()[0].record_type(), RecordType::PTR);
+
+        assert_eq!(
+            next().updates()[0].name,
+            Name::from_str("new.example.com.").unwrap()
+        );
+        let reverse = next();
+        assert_eq!(reverse.updates()[0].dns_class, DNSClass::ANY);
+        assert!(rx.try_recv().is_err());
     }
 
     /// A DNS server that never answers costs the DHCP path nothing, and the
@@ -769,12 +934,15 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            duid: DhcId::duid(b"test-duid"),
             leased: Ipv4Addr::new(192, 168, 1, 10),
-            lease_length: 3600,
-            domain: Name::from_str("myhost.example.com.").unwrap(),
-            forward: true,
-            reverse: false,
+            cleanup: None,
+            update: Some(Update {
+                domain: Name::from_str("myhost.example.com.").unwrap(),
+                duid: DhcId::duid(b"test-duid"),
+                lease_length: 3600,
+                forward: true,
+                reverse: false,
+            }),
         };
         let start = std::time::Instant::now();
         for _ in 0..QUEUE_LEN {
