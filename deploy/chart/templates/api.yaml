@@ -1,3 +1,6 @@
+{{- if not (or .Values.api.tls.secretName .Values.api.allowPlaintext) -}}
+{{- fail "the management API would send its bearer token unencrypted: set api.tls.secretName, or accept that with api.allowPlaintext=true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +39,16 @@ spec:
             - "/etc/dora/config.yaml"
             - "--external-api"
             - "0.0.0.0:3333"
+            {{- if .Values.api.tls.secretName }}
+            - "--external-api-tls-cert"
+            - "/etc/dora-api-tls/tls.crt"
+            - "--external-api-tls-key"
+            - "/etc/dora-api-tls/tls.key"
+            {{- if .Values.api.tls.clientCa }}
+            - "--external-api-tls-client-ca"
+            - "/etc/dora-api-tls/ca.crt"
+            {{- end }}
+            {{- end }}
           env:
             {{- include "dora.envCommon" . | nindent 12 }}
             - name: DORA_API_TOKEN
@@ -51,16 +64,28 @@ spec:
             - name: config
               mountPath: /etc/dora
               readOnly: true
+            {{- with include "dora.dbCaMount" . }}{{ . | trim | nindent 12 }}{{ end }}
+            {{- if .Values.api.tls.secretName }}
+            - name: api-tls
+              mountPath: /etc/dora-api-tls
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /ready
               port: http
+              {{- if .Values.api.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
               port: http
+              {{- if .Values.api.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:
@@ -69,6 +94,12 @@ spec:
         - name: config
           configMap:
             name: dora-config
+        {{- with include "dora.dbCaVolume" . }}{{ . | trim | nindent 8 }}{{ end }}
+        {{- if .Values.api.tls.secretName }}
+        - name: api-tls
+          secret:
+            secretName: {{ .Values.api.tls.secretName }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

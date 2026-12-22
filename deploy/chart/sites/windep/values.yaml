@@ -11,3 +11,9 @@ bgp:
 db:
     password: "CHANGE_ME"
     storageClass: local-path
+    # TODO: create a certificate Secret and set tls.secretName instead
+    allowPlaintext: true
+
+api:
+    # TODO: create a certificate Secret and set tls.secretName instead
+    allowPlaintext: true

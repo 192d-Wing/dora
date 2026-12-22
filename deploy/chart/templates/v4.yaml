@@ -46,12 +46,14 @@ spec:
             - name: config
               mountPath: /etc/dora
               readOnly: true
+            {{- with include "dora.dbCaMount" . }}{{ . | trim | nindent 12 }}{{ end }}
           resources:
             {{- toYaml .Values.resources.v4 | nindent 12 }}
       volumes:
         - name: config
           configMap:
             name: dora-config
+        {{- with include "dora.dbCaVolume" . }}{{ . | trim | nindent 8 }}{{ end }}
 ---
 apiVersion: v1
 kind: Service

@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Breaking: BOOTP is off by default.** Set `bootp_enable: true` if you have
+  BOOTP clients, including ones with reservations. BOOTP requests now also honor
+  the `DROP` client class and the drain and maintenance modes.
+- Reserved addresses (from the config file or the management API) and reserved
+  prefixes are never leased to another client, even when they lie inside a range
+  or were leased before the reservation existed.
+- **Breaking: client-chosen DNS names are restricted.** DDNS registers only plain
+  host names directly below the network's domain name, and never `wpad`,
+  `isatap` and similar names. See `docs/ddns.md`.
+- **Breaking: the Helm chart requires TLS** for the management API
+  (`api.tls.secretName`) and PostgreSQL (`db.tls.secretName`), or an explicit
+  `api.allowPlaintext` / `db.allowPlaintext`. The servers log a warning when
+  either link is unprotected on a non-loopback address.
+- The management API authenticates requests before reading their body, and limits
+  connections and request-header time without TLS as it does with it.
+- An option requested repeatedly by a DHCPv6 client is returned once.
+- At most 8 IA_NA and 8 IA_PD options are processed per DHCPv6 message (was 64),
+  and at most 8 addresses or prefixes in each.
 - DHCPv6 messages whose options are nested more than 32 levels deep are rejected
   before decoding.
 - Address allocation falls back to the lowest free address in a range once the
@@ -32,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On PostgreSQL, an expired address can no longer be given to two clients that
+  ask for it at the same moment.
+- A slow or unreachable DNS server no longer delays DHCPv4 replies: DDNS updates
+  are sent in the background.
+- Delegating from a mostly used prefix pool no longer costs a database statement
+  per used prefix.
 - `register_derive_impl` declares the `syn` `extra-traits` feature it uses,
   instead of relying on another crate in the build to enable it.
 

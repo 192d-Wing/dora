@@ -68,6 +68,25 @@ db:
 The chart builds `DATABASE_URL` automatically from `db.user`, `db.password`, and
 `db.name`.
 
+Create a Secret with a certificate for PostgreSQL, valid for the DNS name
+`usg-dora-db`, together with its CA (cert-manager produces this layout):
+
+```sh
+kubectl -n dora create secret generic dora-db-tls \
+  --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+```
+
+```yaml
+db:
+  tls:
+    secretName: dora-db-tls
+```
+
+dora then connects with `sslmode=verify-full`. The chart refuses to render
+without it unless you set `db.allowPlaintext: true`, which sends the password and
+all lease data over the cluster network unencrypted. Restart the
+`usg-dora-db` pod after renewing the certificate.
+
 For production, manage the password out of band (SealedSecrets / External Secrets
 / SOPS / Vault) rather than committing plaintext.
 
@@ -181,8 +200,8 @@ VIPs as `EXTERNAL-IP`, and the BGP session to your router is `established`.
 - Configure your DHCP relays (`ip helper-address` / DHCPv6 relay destination) to
   forward to the v4 and v6 anycast VIPs.
 - Reach the management API at the site-local VIP on port 3333, e.g.
-  `curl http://<api_vip>:3333/health`. The OpenAPI docs are at
-  `http://<api_vip>:3333/docs`.
+  `curl --cacert ca.crt https://<api_name>:3333/health`. The OpenAPI docs are at
+  `https://<api_name>:3333/docs`.
 
 ## Using the management API
 
@@ -195,10 +214,20 @@ kubectl -n dora create secret generic dora-api \
 kubectl -n dora rollout restart deploy/usg-dora-api
 ```
 
-For production prefer **mTLS**: mount a server cert/key and a client-CA and set
-`--external-api-tls-cert` / `--external-api-tls-key` / `--external-api-tls-client-ca`
-(see [management-api.md](./management-api.md)). With a client-CA and no bearer
-token, mTLS is mandatory.
+The API needs a server certificate, valid for the name clients use for the API
+VIP, in a Secret with `tls.crt` and `tls.key`:
+
+```yaml
+api:
+  tls:
+    secretName: dora-api-tls
+    clientCa: true   # optional: accept client certificates issued by ca.crt
+```
+
+For production prefer **mTLS** by adding the client CA as `ca.crt` to the Secret
+and setting `clientCa` (see [management-api.md](./management-api.md)). The chart
+refuses to render without a certificate unless you set `api.allowPlaintext: true`,
+which exposes the bearer token on the network.
 
 ## Upgrading
 

@@ -20,9 +20,42 @@ spec:
         app.kubernetes.io/name: usg-dora-db
         app.kubernetes.io/component: database
     spec:
+      {{- if .Values.db.tls.secretName }}
+      initContainers:
+        # PostgreSQL refuses a key it doesn't own or that others can read, and a
+        # Secret volume can't be owned by the postgres user.
+        - name: tls
+          image: {{ .Values.db.image }}
+          command:
+            - install
+            - "-o"
+            - postgres
+            - "-g"
+            - postgres
+            - "-m"
+            - "0600"
+            - /tls-secret/tls.crt
+            - /tls-secret/tls.key
+            - /tls/
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /tls-secret
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+      {{- end }}
       containers:
         - name: postgres
           image: {{ .Values.db.image }}
+          {{- if .Values.db.tls.secretName }}
+          args:
+            - "-c"
+            - "ssl=on"
+            - "-c"
+            - "ssl_cert_file=/tls/tls.crt"
+            - "-c"
+            - "ssl_key_file=/tls/tls.key"
+          {{- end }}
           ports:
             - name: postgres
               containerPort: 5432
@@ -35,6 +68,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            {{- if .Values.db.tls.secretName }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", {{ .Values.db.user | quote }}, "-d", {{ .Values.db.name | quote }}]
@@ -47,6 +85,15 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.resources.db | nindent 12 }}
+      {{- if .Values.db.tls.secretName }}
+      volumes:
+        - name: tls-secret
+          secret:
+            secretName: {{ .Values.db.tls.secretName }}
+        - name: tls
+          emptyDir:
+            medium: Memory
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data
