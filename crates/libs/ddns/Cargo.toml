@@ -12,13 +12,13 @@ config = { path = "../config" }
 # hickory-net (which pins hickory-proto ^0.26.0, matching the workspace's
 # 0.26.1). hickory-client 0.26.0-alpha.1 still requires hickory-proto's
 # removed `tokio`/`text-parsing` features, so it cannot be used here.
-hickory-net = { version = "0.26.3", features = ["dnssec-ring"] }
+hickory-net = { version = "0.26.3", features = ["dnssec-aws-lc-rs"] }
 base64 = { workspace = true }
 thiserror = { workspace = true }
 # `#[tracing::instrument]` in this crate expands to absolute `::tracing::` paths,
 # so tracing must be a direct dependency (the dora_core re-export isn't enough).
 tracing = { workspace = true }
-ring = "0.17.14"
+aws-lc-rs = "1.20"
 hex = "0.4"
 rand = { workspace = true }
 

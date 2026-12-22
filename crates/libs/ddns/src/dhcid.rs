@@ -1,9 +1,9 @@
 use std::fmt;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use dora_core::dhcproto::{Name, NameError, v4::HType};
 use dora_core::hickory_proto::serialize::binary::{BinEncodable, BinEncoder, NameEncoding};
-use ring::digest::{Context, SHA256};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct DhcId {

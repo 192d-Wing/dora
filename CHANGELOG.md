@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locked but not built on Linux. Also clears the `tokio` (RUSTSEC-2026-0386)
   and `rustix` (RUSTSEC-2026-0486) soundness warnings and four yanked crates.
 
+### Changed
+
+- **`aws-lc-rs` replaces `ring`** as the crypto library for the management API's
+  TLS, PostgreSQL TLS, DDNS TSIG and DHCID. The management API now prefers
+  ML-KEM-1024 key exchange (SecP384r1MLKEM1024, then MLKEM1024); clients without
+  it still connect with P-384, X25519 or P-256. X25519MLKEM768 is not accepted.
+  Building from source needs a C compiler. `rustls` moves to 0.23.49.
+
 ### Fixed
 
 - `register_derive_impl` declares the `syn` `extra-traits` feature it uses,
