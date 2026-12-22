@@ -108,11 +108,12 @@ async fn start(cli: EmbeddedCli) -> Result<()> {
         .into_redb()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         // private if we create it: the database holds client identities and TSIG keys
-        let mut dir = std::fs::DirBuilder::new();
+        let mut dir = tokio::fs::DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.mode(0o700);
         dir.create(parent)
+            .await
             .with_context(|| format!("creating store directory {}", parent.display()))?;
     }
     let opts = RedbOptions {

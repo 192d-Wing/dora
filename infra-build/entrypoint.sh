@@ -93,11 +93,11 @@ if [ -n "$IFACE" ]; then
     # services keep no local state.
     if [ "${DORA_SERVICE:-}" = "embedded" ]; then
         # private: it holds client identities
-        [ -e "$data_dir/dora.redb" ] || (umask 077 && touch "$data_dir/dora.redb")
+        [[ -e "$data_dir/dora.redb" ]] || (umask 077 && touch "$data_dir/dora.redb")
         chown dhcpd:dhcpd "$data_dir/dora.redb"
     fi
     # written by earlier versions as root
-    [ ! -e "$data_dir/server_id" ] || chown dhcpd:dhcpd "$data_dir/server_id"
+    [[ ! -e "$data_dir/server_id" ]] || chown dhcpd:dhcpd "$data_dir/server_id"
 
     # Warn when we are not on the host network: outside --net=host the
     # container's $HOSTNAME defaults to a prefix of its container id. Done in
@@ -119,13 +119,13 @@ if [ -n "$IFACE" ]; then
     bounding=$((16#$(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/self/status)))
     caps="-all"
     for cap in 10:net_bind_service 12:net_admin 13:net_raw; do
-        if [ $(( bounding >> ${cap%%:*} & 1 )) -eq 1 ]; then
+        if [[ $(( bounding >> ${cap%%:*} & 1 )) -eq 1 ]]; then
             caps="$caps,+${cap#*:}"
         fi
     done
     drop=(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
         --bounding-set="$caps" --inh-caps="$caps" --ambient-caps="$caps")
-    if [ "${DORA_RUN_AS_ROOT:-}" = 1 ]; then
+    if [[ "${DORA_RUN_AS_ROOT:-}" = 1 ]]; then
         exec "$DORA_BIN"
     elif "${drop[@]}" test -r "$dora_conf" 2>/dev/null; then
         exec "${drop[@]}" "$DORA_BIN"

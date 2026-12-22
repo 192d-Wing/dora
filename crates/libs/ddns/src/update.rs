@@ -202,7 +202,7 @@ pub fn update(
     message.add_update(a_record);
     message.add_update(dhcid_record);
 
-    trace!(?message, "created ddns update message");
+    trace!(update = ?message, "created ddns update message");
 
     Ok(message)
 }
@@ -244,7 +244,7 @@ pub fn update_present(
     let a_record: Record = Record::from_rdata(name, ttl, A(leased).into_rdata());
     message.add_update(a_record);
 
-    trace!(?message, "created update message with dhcid");
+    trace!(update = ?message, "created update message with dhcid");
     Ok(message)
 }
 
@@ -281,7 +281,7 @@ pub fn delete(
     message.add_update(ptr_record);
     message.add_update(dhcid_record);
 
-    trace!(?message, "created delete message");
+    trace!(update = ?message, "created delete message");
     Ok(message)
 }
 
@@ -318,7 +318,7 @@ pub fn cleanup_forward(
     a_del.dns_class = DNSClass::NONE;
     message.add_update(a_del);
 
-    trace!(?message, "created forward cleanup message");
+    trace!(update = ?message, "created forward cleanup message");
     Ok(message)
 }
 
@@ -344,7 +344,7 @@ pub fn cleanup_dhcid(
     dhcid_del.dns_class = DNSClass::ANY;
     message.add_update(dhcid_del);
 
-    trace!(?message, "created forward dhcid cleanup message");
+    trace!(update = ?message, "created forward dhcid cleanup message");
     Ok(message)
 }
 
@@ -377,7 +377,7 @@ pub fn cleanup_reverse(
     message.add_update(ptr_del);
     message.add_update(dhcid_del);
 
-    trace!(?message, "created reverse cleanup message");
+    trace!(update = ?message, "created reverse cleanup message");
     Ok(message)
 }
 

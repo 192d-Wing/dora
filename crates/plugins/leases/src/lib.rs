@@ -24,7 +24,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr},
     ops::RangeInclusive,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -554,7 +554,10 @@ where
     /// Now and then, remove the DNS records of leases that expired.
     async fn sweep_dns(&self) {
         {
-            let mut last = self.dns_sweep.lock().unwrap_or_else(|err| err.into_inner());
+            let mut last = self
+                .dns_sweep
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if last.is_some_and(|last| last.elapsed() < DNS_SWEEP_INTERVAL) {
                 return;
             }

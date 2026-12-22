@@ -387,25 +387,28 @@ fn v6_octets(ip: IpAddr) -> Option<[u8; 16]> {
     }
 }
 
+type LeaseTable<K> = TableDefinition<'static, K, &'static [u8]>;
+type ClientIndex<K> = MultimapTableDefinition<'static, &'static [u8], K>;
+
 /// Key of a lease table, with the index of its rows by client identity.
 trait LeaseKey: Key + 'static + Sized {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]>;
-    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self>;
+    const TABLE: LeaseTable<Self>;
+    const CLIENTS: ClientIndex<Self>;
 }
 
 impl LeaseKey for u32 {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V4;
-    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_V4;
+    const TABLE: LeaseTable<Self> = LEASES_V4;
+    const CLIENTS: ClientIndex<Self> = CLIENTS_V4;
 }
 
 impl LeaseKey for [u8; 16] {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_V6;
-    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_V6;
+    const TABLE: LeaseTable<Self> = LEASES_V6;
+    const CLIENTS: ClientIndex<Self> = CLIENTS_V6;
 }
 
 impl LeaseKey for ([u8; 16], u8) {
-    const TABLE: TableDefinition<'static, Self, &'static [u8]> = LEASES_PD;
-    const CLIENTS: MultimapTableDefinition<'static, &'static [u8], Self> = CLIENTS_PD;
+    const TABLE: LeaseTable<Self> = LEASES_PD;
+    const CLIENTS: ClientIndex<Self> = CLIENTS_PD;
 }
 
 /// The two single-address lease tables (v4, v6 IA_NA) share every allocator
