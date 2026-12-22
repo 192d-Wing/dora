@@ -190,7 +190,7 @@ cargo run --bin dora-cfg -- <args>
 
 It will pretty-print the internal dora config representation as well as parse the wire format so hex encoded values are human-readable.
 
-[see dora-cfg readme](dora-cfg/README.md)
+[see dora-cfg readme](crates/dora-cfg/README.md)
 
 ## HTTP API
 
