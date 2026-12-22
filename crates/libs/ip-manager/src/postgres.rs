@@ -271,7 +271,13 @@ impl Storage for PostgresDb {
                         let start = cur.ip;
                         let end = *range.end();
                         debug!(?start, "get next IP starting from");
-                        util::inc_ip(start, end, exclusions)
+                        match util::inc_ip(start, end, exclusions) {
+                            Some(ip) => Some(ip),
+                            // the last address is taken; look for a gap below it
+                            None => {
+                                util::lowest_gap(&mut conn, *range.start(), end, exclusions).await?
+                            }
+                        }
                     }
                     None => {
                         debug!(start = ?range.start(), "using start of range");
@@ -313,7 +319,11 @@ impl Storage for PostgresDb {
                 .await?
                 {
                     Some(State::Leased(cur) | State::Reserved(cur) | State::Probated(cur)) => {
-                        util_v6::inc_ip(cur.ip, IpAddr::V6(end), exclusions)
+                        match util_v6::inc_ip(cur.ip, IpAddr::V6(end), exclusions) {
+                            Some(ip) => Some(ip),
+                            // the last address is taken; look for a gap below it
+                            None => util_v6::lowest_gap(&mut conn, start, end, exclusions).await?,
+                        }
                     }
                     // range is empty; use the first non-excluded address
                     None => util::first_available(*range.start(), *range.end(), exclusions),
@@ -999,7 +1009,12 @@ mod util {
 
     use super::*;
     // address stepping + timestamp helpers are shared by every backend
-    pub use crate::common::{first_available, inc_ip, into_clientinfo, systime_epoch, to_systime};
+    pub use crate::common::{
+        GapFinder, first_available, inc_ip, into_clientinfo, systime_epoch, to_systime,
+    };
+
+    /// Rows read per query while looking for a gap in a range.
+    pub const GAP_PAGE: i64 = 1_000;
 
     pub async fn delete<'a, E>(conn: E, ip: i64) -> Result<(), sqlx::Error>
     where
@@ -1034,9 +1049,9 @@ mod util {
         // client cannot release an address leased to someone else
         if cur.is_some() {
             // Expire + unassign the row instead of DELETEing it. A deleted row
-            // that sits below the allocator's high-water mark is never revisited
-            // (`insert_max_in_range` only steps upward from MAX), so released
-            // addresses would leak out of the pool until the table was cleared.
+            // that sits below the allocator's high-water mark is only revisited
+            // once the range is used up to its end (`insert_max_in_range` steps
+            // upward from MAX first).
             // Marking it expired (`expires_at = 0`, unowned) makes it
             // immediately reclaimable by `next_expired` instead.
             util::update_ip(&mut *trans, ip, None, 0, false, false).await?;
@@ -1302,6 +1317,38 @@ mod util {
         .map(|cur| IpAddr::V4(Ipv4Addr::from(cur.ip as u32))))
     }
 
+    /// The lowest address in the range with no row and no exclusion. Reads the
+    /// taken addresses in pages, stopping at the first gap.
+    pub async fn lowest_gap(
+        conn: &mut sqlx::PgConnection,
+        start: IpAddr,
+        end: IpAddr,
+        exclusions: &HashSet<IpAddr>,
+    ) -> Result<Option<IpAddr>, sqlx::Error> {
+        let to_i64 = |ip| match ip {
+            IpAddr::V4(ip) => u32::from(ip) as i64,
+            IpAddr::V6(_) => unreachable!("v4 range"),
+        };
+        let mut gap = GapFinder::new(start, end, exclusions);
+        while let Some(from) = gap.candidate() {
+            let taken: Vec<i64> = sqlx::query_scalar(
+                "SELECT ip FROM leases WHERE ip >= $1 AND ip <= $2 ORDER BY ip LIMIT $3",
+            )
+            .bind(to_i64(from))
+            .bind(to_i64(end))
+            .bind(GAP_PAGE)
+            .fetch_all(&mut *conn)
+            .await?;
+            let settled = taken
+                .iter()
+                .any(|ip| gap.taken(IpAddr::V4(Ipv4Addr::from(*ip as u32))));
+            if settled || (taken.len() as i64) < GAP_PAGE {
+                break;
+            }
+        }
+        Ok(gap.candidate())
+    }
+
     /// get the max IP in a given range
     pub async fn max_in_range<'a, E>(
         conn: E,
@@ -1385,7 +1432,7 @@ mod util {
 /// Because IPv6 octets are big-endian, SQLite's bytewise BLOB comparison
 /// matches numeric address ordering, so range queries and ORDER BY work directly.
 mod util_v6 {
-    use super::util::{into_clientinfo, to_systime};
+    use super::util::{GAP_PAGE, GapFinder, into_clientinfo, to_systime};
     use super::*;
     use crate::{ClientInfo, State};
 
@@ -1533,6 +1580,32 @@ mod util_v6 {
         }
         trans.commit().await?;
         Ok(cur)
+    }
+
+    /// v6 counterpart of the v4 `lowest_gap` (single addresses, not prefixes).
+    pub async fn lowest_gap(
+        conn: &mut sqlx::PgConnection,
+        start: Ipv6Addr,
+        end: Ipv6Addr,
+        exclusions: &HashSet<IpAddr>,
+    ) -> Result<Option<IpAddr>, sqlx::Error> {
+        let mut gap = GapFinder::new(IpAddr::V6(start), IpAddr::V6(end), exclusions);
+        while let Some(IpAddr::V6(from)) = gap.candidate() {
+            let taken: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT addr FROM leases_v6 WHERE prefix_len = 128 AND addr >= $1 AND addr <= $2 \
+                 ORDER BY addr LIMIT $3",
+            )
+            .bind(to_bytes(from).to_vec())
+            .bind(to_bytes(end).to_vec())
+            .bind(GAP_PAGE)
+            .fetch_all(&mut *conn)
+            .await?;
+            let settled = taken.iter().any(|addr| gap.taken(from_bytes(addr)));
+            if settled || (taken.len() as i64) < GAP_PAGE {
+                break;
+            }
+        }
+        Ok(gap.candidate())
     }
 
     pub async fn max_in_range<'a, E>(

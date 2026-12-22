@@ -60,6 +60,43 @@ pub fn inc_ip(max: IpAddr, end: IpAddr, exclusions: &HashSet<IpAddr>) -> Option<
     }
 }
 
+/// Finds the lowest address in `[start, end]` that is neither taken nor
+/// excluded, given the taken addresses in ascending order. They can be fed in
+/// batches, so a backend can stop reading at the first gap.
+pub struct GapFinder<'a> {
+    candidate: Option<IpAddr>,
+    end: IpAddr,
+    exclusions: &'a HashSet<IpAddr>,
+}
+
+impl<'a> GapFinder<'a> {
+    pub fn new(start: IpAddr, end: IpAddr, exclusions: &'a HashSet<IpAddr>) -> Self {
+        Self {
+            candidate: first_available(start, end, exclusions),
+            end,
+            exclusions,
+        }
+    }
+
+    /// The lowest address not ruled out so far; `None` once the range is full.
+    pub fn candidate(&self) -> Option<IpAddr> {
+        self.candidate
+    }
+
+    /// Feed the next taken address. Returns `true` when the answer is settled:
+    /// `taken` lies beyond the candidate, or no candidate is left.
+    pub fn taken(&mut self, taken: IpAddr) -> bool {
+        match self.candidate {
+            Some(candidate) if taken == candidate => {
+                self.candidate = inc_ip(candidate, self.end, self.exclusions);
+                self.candidate.is_none()
+            }
+            Some(candidate) => taken > candidate,
+            None => true,
+        }
+    }
+}
+
 /// Decode the stored `(leased, probation)` flags into a [`State`].
 pub fn into_clientinfo(info: ClientInfo, leased: bool, probation: bool) -> State {
     if leased {

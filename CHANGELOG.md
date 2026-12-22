@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - DHCPv6 messages whose options are nested more than 32 levels deep are rejected
   before decoding.
+- Address allocation falls back to the lowest free address in a range once the
+  range is used up to its end, instead of reporting the range as full. Applies
+  to DHCPv4 and DHCPv6 on both storage backends.
 - Semver-compatible dependency refresh clearing 19 `cargo audit` findings:
   `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `rustls` 0.23.47
   (RUSTSEC-2026-0346 to -0349), `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382),

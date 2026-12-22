@@ -1358,6 +1358,51 @@ macro_rules! storage_conformance_tests {
         Ok(())
     }
 
+    /// A client chooses the address it asks for, so an entry at the end of the
+    /// range must not make the never-used addresses below it unreachable.
+    #[tokio::test]
+    async fn entry_at_range_end_does_not_strand_the_rest() -> TestResult {
+        let db = $new.await?;
+        for (net, prefix) in [(v4("10.10.0.0"), "10.10.0."), (v6("2001:db8:a::"), "2001:db8:a::")] {
+            let ip = |n: u8| match net {
+                IpAddr::V4(_) => v4(&format!("{prefix}{n}")),
+                IpAddr::V6(_) => v6(&format!("{prefix}{n:x}")),
+            };
+            let range = ip(10)..=ip(15);
+            // the first address and one in the middle are excluded
+            let excl: HashSet<IpAddr> = [ip(10), ip(13)].into_iter().collect();
+            db.insert(ip(15), net, &[0xff], secs_from_now(60), None).await?;
+            for (id, want) in [(1, Some(11)), (2, Some(12)), (3, Some(14)), (4, None)] {
+                let got = db
+                    .insert_max_in_range(range.clone(), &excl, net, &[id], secs_from_now(60), None)
+                    .await?;
+                assert_eq!(got, want.map(ip));
+            }
+        }
+        Ok(())
+    }
+
+    /// The gap search reads the taken addresses in pages on PostgreSQL; cross
+    /// a page boundary before the gap.
+    #[tokio::test]
+    async fn gap_beyond_many_entries_is_found() -> TestResult {
+        let db = $new.await?;
+        for (net, first) in [(v4("10.11.0.0"), v4("10.11.0.1")), (v6("2001:db8:b::"), v6("2001:db8:b::1"))] {
+            let ip = |n: u32| match first {
+                IpAddr::V4(ip) => IpAddr::from(std::net::Ipv4Addr::from(u32::from(ip) + n)),
+                IpAddr::V6(ip) => IpAddr::from(std::net::Ipv6Addr::from(u128::from(ip) + n as u128)),
+            };
+            for n in (0..1100).chain([1200]) {
+                db.insert(ip(n), net, &n.to_be_bytes(), secs_from_now(600), None).await?;
+            }
+            let got = db
+                .insert_max_in_range(ip(0)..=ip(1200), &HashSet::new(), net, b"new", secs_from_now(60), None)
+                .await?;
+            assert_eq!(got, Some(ip(1100)));
+        }
+        Ok(())
+    }
+
     /// Concurrent DISCOVERs must never be handed the same address. Mirrors the
     /// two-step allocation of `IpManager::reserve_first`, retrying on a storage
     /// error (Postgres may report a key conflict under a race).
