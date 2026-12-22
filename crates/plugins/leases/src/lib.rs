@@ -33,6 +33,7 @@ use static_addr::StaticAddr;
 
 use config::{
     DhcpConfig,
+    reservations::RuntimeReservations,
     v4::{NetRange, Network},
 };
 use ip_manager::{IpError, IpManager, IpState, Storage};
@@ -48,6 +49,9 @@ where
     ddns: DdnsUpdate,
     ip_mgr: Arc<IpManager<S>>,
     renew_cache: Option<RenewThreshold<Vec<u8>>>,
+    /// runtime (API-managed) reservations, whose addresses are kept out of the
+    /// dynamic pool. Empty unless wired in via [`Leases::with_reservations`].
+    reservations: RuntimeReservations,
 }
 
 impl<S> fmt::Debug for Leases<S>
@@ -69,7 +73,21 @@ where
             ip_mgr,
             cfg,
             ddns: DdnsUpdate::new(),
+            reservations: RuntimeReservations::new(),
         }
+    }
+
+    /// Attach the shared runtime-reservation store, so an address reserved
+    /// through the API is not leased to another client.
+    pub fn with_reservations(mut self, reservations: RuntimeReservations) -> Self {
+        self.reservations = reservations;
+        self
+    }
+
+    /// Whether `ip` is reserved. The client it is reserved for never gets this
+    /// far: `StaticAddr` has already answered it.
+    fn is_reserved(&self, network: &Network, ip: Ipv4Addr) -> bool {
+        network.is_reserved(ip) || self.reservations.contains("v4", ip.into())
     }
 
     /// Remaining lease time if `id` is renewing `addr` within the threshold.
@@ -207,7 +225,9 @@ where
         // requested ip included in message, try to reserve
         if let Some(ip) = ctx.requested_ip() {
             // within our range. `range` makes sure IP is not in exclude list
-            if let Some(range) = network.range(ip, classes) {
+            if let Some(range) = network.range(ip, classes)
+                && !self.is_reserved(network, ip)
+            {
                 match self
                     .ip_mgr
                     .try_ip(
@@ -248,7 +268,15 @@ where
         for range in network.ranges_with_class(classes) {
             match self
                 .ip_mgr
-                .reserve_first(range, network, client_id, expires_at, state)
+                .reserve_first_except(
+                    range,
+                    network,
+                    client_id,
+                    expires_at,
+                    state,
+                    self.reservations
+                        .reserved_in(range.start().into()..=range.end().into()),
+                )
                 .await
             {
                 Ok(IpAddr::V4(ip)) => {
@@ -310,6 +338,16 @@ where
         classes: Option<Vec<String>>,
     ) -> Result<Action> {
         let classes = classes.as_deref();
+        // An address reserved for another client is never granted, not even as
+        // the renewal of a lease older than the reservation.
+        if let RequestState::Selecting { requested: ip }
+        | RequestState::InitReboot { requested: ip }
+        | RequestState::Renewing { ciaddr: ip }
+        | RequestState::Rebinding { ciaddr: ip } = ctx.request_state()
+            && self.is_reserved(network, ip)
+        {
+            return self.nak_or_silent(ctx, network, "address is reserved for another client");
+        }
         match ctx.request_state() {
             // Responding to our DHCPOFFER: commit the offered address (creating
             // the lease if needed), or NAK if we can't honor it.
@@ -493,7 +531,8 @@ where
         if let Err(err) = self
             .ddns
             .update(ctx, dhcid, self.cfg.v4().ddns(), range, ip, lease.0)
-            .await
+            // the reason for not updating has been logged already
+            && !matches!(err, ddns::DdnsError::NoUpdate)
         {
             error!(?err, "error during ddns update");
         }
@@ -1014,6 +1053,66 @@ mod tests {
                 .has_msg_type(v4::MessageType::Nak),
             "an out-of-pool request must not be NAKed"
         );
+        Ok(())
+    }
+
+    /// An address reserved in the config or through the API is not offered or
+    /// leased to a client it isn't reserved for, however it is asked for.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_reserved_address_is_not_leased_to_others() -> Result<()> {
+        use config::{
+            reservations::{ResMatch, RuntimeReservation},
+            wire::v4::Condition,
+        };
+        // put the configured reservation (.160) inside the range (.100-.150)
+        let yaml = SAMPLE_YAML.replace("ip: 192.168.0.160", "ip: 192.168.0.100");
+        let cfg = DhcpConfig::parse_str(yaml).unwrap();
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let store = RuntimeReservations::new();
+        store
+            .insert(
+                RuntimeReservation {
+                    ip: "192.168.0.101".parse()?,
+                    prefix: None,
+                    network: None,
+                    match_: ResMatch::V4(Condition::Mac("02:00:00:00:00:01".parse().unwrap())),
+                    options: Default::default(),
+                    class: None,
+                    lease_time: None,
+                },
+                false,
+            )
+            .unwrap();
+        let leases = Leases::new(Arc::new(cfg), mgr).with_reservations(store);
+
+        for reserved in ["192.168.0.100", "192.168.0.101"] {
+            let reserved: Ipv4Addr = reserved.parse()?;
+            // SELECTING -> NAK
+            let mut ctx = request_ctx()?;
+            let opts = ctx.msg_mut().opts_mut();
+            opts.insert(v4::DhcpOption::RequestedIpAddress(reserved));
+            opts.insert(v4::DhcpOption::ServerIdentifier("192.168.0.1".parse()?));
+            leases.handle(&mut ctx).await?;
+            let resp = ctx.resp_msg().unwrap();
+            assert!(resp.opts().has_msg_type(v4::MessageType::Nak));
+
+            // DISCOVER asking for it -> the first unreserved address
+            let mut ctx = message_type::util::blank_ctx(
+                "192.168.0.1:67".parse()?,
+                "192.168.0.1".parse()?,
+                "192.168.0.1".parse()?,
+                v4::MessageType::Discover,
+            )?;
+            ctx.msg_mut()
+                .opts_mut()
+                .insert(v4::DhcpOption::RequestedIpAddress(reserved));
+            leases.handle(&mut ctx).await?;
+            assert_eq!(
+                ctx.resp_msg().unwrap().yiaddr(),
+                Ipv4Addr::new(192, 168, 0, 102)
+            );
+        }
         Ok(())
     }
 }

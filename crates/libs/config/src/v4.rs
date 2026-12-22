@@ -338,11 +338,15 @@ fn build_network(
     let net_policy = policy_opts(policies, policy.as_deref())?;
     let net_ctx = fold_opts(net_own, &[&net_policy, global]);
 
+    // a reserved address belongs to its client, so no range may hand it out
+    let reserved_ips: HashSet<Ipv4Addr> = reservations.iter().map(|res| res.ip).collect();
     let ranges = ranges
         .into_iter()
         .map(|range| {
             let range_policy = policy_opts(policies, range.policy.as_deref())?;
             let mut r: NetRange = range.into();
+            r.exclude
+                .extend(reserved_ips.iter().filter(|ip| r.addrs.contains(*ip)));
             r.opts = fold_opts(r.opts, &[&range_policy, &net_ctx]);
             Ok(r)
         })
@@ -386,6 +390,7 @@ fn build_network(
         ranges,
         reserved_macs,
         reserved_opts,
+        reserved_ips,
         authoritative,
         ping_timeout_ms: Duration::from_millis(ping_timeout_ms),
         server_name,
@@ -406,6 +411,8 @@ pub struct Network {
     /// Reserved addresses based on opt
     /// Currently only support matching on a single option
     reserved_opts: HashMap<OptionCode, (DhcpOption, Reserved)>,
+    /// every reserved address; already excluded from `ranges`
+    reserved_ips: HashSet<Ipv4Addr>,
     /// Will send an ICMP echo request to an IP before OFFER
     /// Should this be a global configuration?
     ping_check: bool,
@@ -493,6 +500,10 @@ impl Network {
         self.reserved_macs
             .values()
             .chain(self.reserved_opts.values().map(|(_, r)| r))
+    }
+    /// whether `ip` is reserved for some client of this network
+    pub fn is_reserved(&self, ip: Ipv4Addr) -> bool {
+        self.reserved_ips.contains(&ip)
     }
     /// get reservation based on mac & matched client classes
     pub fn get_reserved_mac(&self, mac: MacAddr, classes: Option<&[String]>) -> Option<&Reserved> {
@@ -928,6 +939,24 @@ v4:
             format!("{err:#}").contains("unknown policy"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn test_reserved_address_is_not_in_range() {
+        let cfg = Config::new(include_str!("../../../../example.yaml")).unwrap();
+        let mut overlaps = 0;
+        for net in cfg.networks().values() {
+            for res in net.get_reservations() {
+                assert!(net.is_reserved(res.ip()));
+                assert!(!net.in_range(res.ip()));
+                overlaps += net
+                    .ranges()
+                    .iter()
+                    .filter(|r| r.addrs().contains(&res.ip()))
+                    .count();
+            }
+        }
+        assert!(overlaps > 0, "the example has a reservation inside a range");
     }
 
     #[test]

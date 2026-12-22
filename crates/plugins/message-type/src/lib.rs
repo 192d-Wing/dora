@@ -135,6 +135,11 @@ impl Plugin<Message> for MsgType {
                     return Ok(Action::NoResponse);
                 }
             }
+            // BOOTP: every request is a new acquisition
+            None if mode.suppresses_new_leases() => {
+                debug!(?mode, "server mode suppresses new leases; dropping BOOTP");
+                return Ok(Action::NoResponse);
+            }
             _ => {}
         }
 
@@ -237,10 +242,12 @@ impl Plugin<Message> for MsgType {
                         debug!(
                             "INFORM address not in any configured range; answering with local config"
                         );
-                        // no range to draw from, but global options still apply
-                        self.cfg
-                            .v4()
-                            .collect_opts(self.cfg.v4().global_opts(), matched.as_deref())
+                        // a reserved address carries its own options; for any
+                        // other, the global ones still apply
+                        let opts = network
+                            .and_then(|net| net.get_reservations().find(|res| res.ip() == addr))
+                            .map_or(self.cfg.v4().global_opts(), |res| res.opts());
+                        self.cfg.v4().collect_opts(opts, matched.as_deref())
                     }
                 };
                 ctx.populate_opts(&opts);
@@ -262,9 +269,8 @@ impl Plugin<Message> for MsgType {
                 }
             }
             None if req.opcode() == Opcode::BootRequest && self.cfg.v4().bootp_enabled() => {
-                // No message type but BOOTREQUEST, this is a BOOTP message
-                ctx.set_resp_msg(resp);
-                return Ok(Action::Continue);
+                // No message type but BOOTREQUEST, this is a BOOTP message. It
+                // goes through the DROP class check below like any other.
             }
             _ => {
                 debug!("unsupported message type");
@@ -706,19 +712,35 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn test_bootp() -> Result<()> {
+        use dora_core::mode::{ServerMode, SharedMode};
+        let bootp_ctx = || -> Result<MsgContext<Message>> {
+            let mut ctx = util::blank_ctx(
+                "192.168.0.1:67".parse()?,
+                "192.168.0.1".parse()?,
+                "192.168.0.1".parse()?,
+                v4::MessageType::Request,
+            )?;
+            // remove msg type so we're bootp
+            ctx.msg_mut().opts_mut().remove(v4::OptionCode::MessageType);
+            Ok(ctx)
+        };
+        // off unless configured
         let cfg = DhcpConfig::parse_str(SAMPLE_YAML).unwrap();
-        let plugin = MsgType::new(Arc::new(cfg.clone()))?;
-        let mut ctx = util::blank_ctx(
-            "192.168.0.1:67".parse()?,
-            "192.168.0.1".parse()?,
-            "192.168.0.1".parse()?,
-            v4::MessageType::Request,
-        )?;
-        // remove msg type so we're bootp
-        ctx.msg_mut().opts_mut().remove(v4::OptionCode::MessageType);
-        plugin.handle(&mut ctx).await?;
+        let plugin = MsgType::new(Arc::new(cfg))?;
+        let action = plugin.handle(&mut bootp_ctx()?).await?;
+        assert!(matches!(action, Action::NoResponse));
 
+        let yaml = SAMPLE_YAML.replacen("v4:\n", "v4:\n    bootp_enable: true\n", 1);
+        let cfg = Arc::new(DhcpConfig::parse_str(yaml).unwrap());
+        let plugin = MsgType::new(Arc::clone(&cfg))?;
+        let mut ctx = bootp_ctx()?;
+        assert!(matches!(plugin.handle(&mut ctx).await?, Action::Continue));
         assert!(ctx.resp_msg().unwrap().opts().msg_type().is_none());
+
+        // and it stops with new leases in drain mode
+        let plugin = MsgType::new(cfg)?.with_mode(SharedMode::new(ServerMode::Drain));
+        let action = plugin.handle(&mut bootp_ctx()?).await?;
+        assert!(matches!(action, Action::NoResponse));
         Ok(())
     }
 

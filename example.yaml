@@ -23,7 +23,8 @@ v4:
     #
     # chaddr_only: false
     #
-    # (default true) enable/disable BOOTP support. Dora supports only RFC1497. BOOTP clients
+    # (default false) enable/disable BOOTP support, including reservations for BOOTP clients.
+    # BOOTP leases don't expire, so enable it only if you have BOOTP clients. Dora supports only RFC1497. BOOTP clients
     # will be assigned an IP based on their chaddr, they don't have client-ids.
     # The `lease_time` property of a reservation will be ignored
     #

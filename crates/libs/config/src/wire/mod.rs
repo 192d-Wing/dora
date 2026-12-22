@@ -113,8 +113,10 @@ pub const fn default_chaddr_only() -> bool {
     false
 }
 
+/// Off: a BOOTP lease never expires, and any host can ask for one without
+/// completing an exchange, so it has to be asked for.
 pub const fn default_bootp_enable() -> bool {
-    true
+    false
 }
 
 pub const fn default_rapid_commit() -> bool {

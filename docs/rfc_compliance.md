@@ -38,7 +38,7 @@ remaining gaps, in order of impact, are:
 | DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse` |
 | DHCPINFORM | ✅ | Authoritative networks answer with local config regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
 | Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with ACK |
-| BOOTP (RFC 951 / 1542) | ✅ | Supported when `bootp_enabled`; responses padded to the 300-byte minimum (`encode_v4_response`) |
+| BOOTP (RFC 951 / 1542) | ✅ | Supported when `bootp_enable` is set (off by default); responses padded to the 300-byte minimum (`encode_v4_response`) |
 | Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` |
 | Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors requested lease time (opt 51) |
 | Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK |
@@ -104,7 +104,7 @@ non-authoritative network still ignores INFORM (intentional, for coexistence).
 | RFC | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | 4701 | DHCID RR rdata | ✅ | `libs/ddns/src/dhcid.rs` |
-| 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns` |
+| 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns`; names a client may not have are answered with the N flag and not registered. Updates are sent after the reply, so the flags state intent (§4) |
 | 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs` |
 
 See [ddns.md](./ddns.md) for configuration and details.

@@ -35,6 +35,7 @@ use config::{
     v6::{NetRange, Network, PdPool},
 };
 use ip_manager::{IpManager, IpState, Storage};
+use ipnet::Ipv6Net;
 use message_type::{MatchedClasses, MsgType};
 use register_derive::Register;
 
@@ -50,7 +51,7 @@ const OFFER_WINDOW: Duration = Duration::from_secs(60);
 /// plus DB round-trips. Capping bounds the per-packet work (and the mirrored
 /// response size) so one message can't drain the pool or amplify DB load.
 /// Options beyond the cap are ignored.
-const MAX_IAS_PER_MSG: usize = 64;
+const MAX_IAS_PER_MSG: usize = 8;
 
 #[derive(Register)]
 #[register(msg(v6::Message))]
@@ -211,7 +212,7 @@ where
         for iana in ianas {
             let id = binding_id(duid, iana.id);
             match self
-                .allocate(network, &id, state, reserved_addr.take())
+                .allocate(network, duid, &id, state, reserved_addr.take())
                 .await
             {
                 Some((addr, preferred, valid)) => {
@@ -225,10 +226,19 @@ where
             }
         }
         // IA_PD: delegate a prefix per IA (with that pool's lifetimes)
+        let others = self.reservations.prefixes_reserved_for_others(duid);
+        let mut exhausted = false;
         for iapd in iapds {
             let id = binding_id(duid, iapd.id);
             match self
-                .allocate_prefix(network, &id, state, reserved_prefix.take())
+                .allocate_prefix(
+                    network,
+                    &id,
+                    state,
+                    reserved_prefix.take(),
+                    &others,
+                    &mut exhausted,
+                )
                 .await
             {
                 Some((prefix, plen, preferred, valid)) => {
@@ -274,7 +284,10 @@ where
                 // Only extend an address that belongs to the client's current
                 // link; renewing an off-link address would keep the client using
                 // an unroutable address (RFC 8415 §18.3.4/§18.3.5).
-                if network.range(addr).is_none() {
+                // Nor one that has since been reserved for another client.
+                if network.range(addr).is_none()
+                    || self.reservations.is_reserved_for_other_v6(addr, duid)
+                {
                     continue;
                 }
                 let (preferred, valid) = na_lifetimes(network, addr);
@@ -305,12 +318,13 @@ where
         }
 
         // IA_PD: extend delegated prefixes (with that pool's lifetimes)
+        let others = self.reservations.prefixes_reserved_for_others(duid);
         for iapd in iapds {
             let id = binding_id(duid, iapd.id);
             let mut extended = None;
             for (prefix, plen) in iapd_prefixes(iapd) {
                 // only extend a prefix delegated from one of this network's pools
-                if !pd_on_link(network, prefix, plen) {
+                if !pd_on_link(network, prefix, plen) || overlaps(&others, prefix, plen) {
                     continue;
                 }
                 let (preferred, valid) = pd_lifetimes(network, prefix);
@@ -469,6 +483,7 @@ where
     async fn allocate(
         &self,
         network: &Network,
+        duid: &[u8],
         id: &[u8],
         state: IpState,
         reserved: Option<Ipv6Addr>,
@@ -519,7 +534,13 @@ where
         // reserve loop below matches the client id globally, so on a multi-range
         // network it would find (and then delete) a lease held in a *different*
         // range; reusing up front keeps the client's address stable.
-        if let Ok(IpAddr::V6(existing)) = self.ip_mgr.lookup_id_v6(id).await
+        let existing = self.ip_mgr.lookup_id_v6(id).await;
+        if let Ok(IpAddr::V6(existing)) = existing
+            && self.reservations.is_reserved_for_other_v6(existing, duid)
+        {
+            // reserved for another client since: give it up and allocate anew
+            let _ = self.ip_mgr.release_ip(IpAddr::V6(existing), id).await;
+        } else if let Ok(IpAddr::V6(existing)) = existing
             && let Some(range) = network.range(existing)
         {
             let (preferred, valid) = range_lifetimes(range);
@@ -552,7 +573,15 @@ where
             let expires_at = SystemTime::now() + db_ttl(state, valid);
             match self
                 .ip_mgr
-                .reserve_first(range, network, id, expires_at, Some(state))
+                .reserve_first_except(
+                    range,
+                    network,
+                    id,
+                    expires_at,
+                    Some(state),
+                    self.reservations
+                        .reserved_in(range.start().into()..=range.end().into()),
+                )
                 .await
             {
                 Ok(IpAddr::V6(ip)) => return Some((ip, preferred, valid)),
@@ -568,12 +597,16 @@ where
 
     /// delegate a prefix from the network's pd_pools for this binding id. Returns
     /// the prefix with the allocating pool's (preferred, valid) lifetimes.
+    /// `exhausted` is set once the pools turn out to be full, so that further
+    /// IA_PDs of the same message don't scan them again.
     async fn allocate_prefix(
         &self,
         network: &Network,
         id: &[u8],
         state: IpState,
         reserved: Option<(Ipv6Addr, u8)>,
+        others: &[Ipv6Net],
+        exhausted: &mut bool,
     ) -> Option<(Ipv6Addr, u8, Duration, Duration)> {
         let subnet = IpAddr::V6(network.subnet());
         // A runtime reservation pins a specific delegated prefix, overriding pool
@@ -607,7 +640,13 @@ where
         // Reuse the client's existing delegation from whichever pool holds it, so
         // a multi-pool network keeps the prefix stable (the per-pool loop below
         // returns on the first pool and would otherwise hand out a fresh prefix).
-        if let Ok(Some((IpAddr::V6(existing), len))) = self.ip_mgr.lookup_id_pd(id).await
+        let existing = self.ip_mgr.lookup_id_pd(id).await;
+        if let Ok(Some((IpAddr::V6(existing), len))) = existing
+            && overlaps(others, existing, len)
+        {
+            // reserved for another client since: give it up and delegate anew
+            let _ = self.ip_mgr.release_pd(IpAddr::V6(existing), len, id).await;
+        } else if let Ok(Some((IpAddr::V6(existing), len))) = existing
             && let Some(pool) = network
                 .pd_pools()
                 .iter()
@@ -619,7 +658,7 @@ where
                 let expires_at = SystemTime::now() + valid;
                 if let Ok(Some((prefix, plen))) = self
                     .ip_mgr
-                    .allocate_pd(pool, subnet, id, expires_at, IpState::Lease)
+                    .allocate_pd(pool, subnet, id, expires_at, IpState::Lease, others)
                     .await
                 {
                     return Some((prefix, plen, preferred, valid));
@@ -629,12 +668,15 @@ where
                 return Some((existing, len, preferred, valid));
             }
         }
+        if *exhausted {
+            return None;
+        }
         for pool in network.pd_pools() {
             let (preferred, valid) = pool_lifetimes(pool);
             let expires_at = SystemTime::now() + db_ttl(state, valid);
             match self
                 .ip_mgr
-                .allocate_pd(pool, subnet, id, expires_at, state)
+                .allocate_pd(pool, subnet, id, expires_at, state, others)
                 .await
             {
                 Ok(Some((prefix, plen))) => return Some((prefix, plen, preferred, valid)),
@@ -645,6 +687,7 @@ where
                 }
             }
         }
+        *exhausted = true;
         None
     }
 
@@ -834,6 +877,11 @@ fn pd_on_link(network: &Network, prefix: Ipv6Addr, plen: u8) -> bool {
         .pd_pools()
         .iter()
         .any(|p| p.delegated_len() == plen && p.prefix().contains(&prefix))
+}
+
+/// whether `prefix`/`plen` shares addresses with any of `nets`
+fn overlaps(nets: &[Ipv6Net], prefix: Ipv6Addr, plen: u8) -> bool {
+    Ipv6Net::new(prefix, plen).is_ok_and(|p| nets.iter().any(|n| n.contains(&p) || p.contains(n)))
 }
 
 /// the addresses a client listed inside an IA_NA (its IAADDR sub-options).
@@ -1064,7 +1112,7 @@ mod tests {
 
         // allocation honors the reservation instead of picking from the pool
         let got = plugin
-            .allocate(network, &id, IpState::Lease, Some(reserved))
+            .allocate(network, &duid, &id, IpState::Lease, Some(reserved))
             .await;
         assert_eq!(got.map(|(ip, _, _)| ip), Some(reserved));
 
@@ -1073,6 +1121,61 @@ mod tests {
             ip_mgr.lookup_id_v6(&id).await.ok(),
             Some(IpAddr::V6(reserved))
         );
+        Ok(())
+    }
+
+    /// Reserved addresses and prefixes are never given to other clients, and a
+    /// binding older than the reservation is given up.
+    #[tokio::test]
+    async fn test_reserved_v6_resources_are_kept_from_other_clients() -> anyhow::Result<()> {
+        use config::reservations::{ResMatch, RuntimeReservation};
+        use ip_manager::testing::new_test_store;
+
+        let cfg = Arc::new(DhcpConfig::parse_str(include_str!(
+            "../../../libs/config/sample/config_v6_pools.yaml"
+        ))?);
+        let (_subnet, network) = cfg.v6().get_first().expect("a v6 network");
+        let ip_mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let store = RuntimeReservations::new();
+        let plugin = LeasesV6::new(Arc::clone(&cfg), ip_mgr).with_reservations(store.clone());
+        let (owner, other) = ([0u8, 1], [0u8, 2]);
+        let (owner_id, other_id) = (binding_id(&owner, 1), binding_id(&other, 1));
+        let lease = IpState::Lease;
+        let mut full = false;
+
+        // the other client holds the first address and prefix of the pools ...
+        let addr = plugin.allocate(network, &other, &other_id, lease, None);
+        let addr = addr.await.unwrap().0;
+        let prefix = plugin.allocate_prefix(network, &other_id, lease, None, &[], &mut full);
+        let (prefix, plen, ..) = prefix.await.unwrap();
+
+        // ... which are then reserved
+        store
+            .insert(
+                RuntimeReservation {
+                    ip: IpAddr::V6(addr),
+                    prefix: Some((prefix, plen)),
+                    network: None,
+                    match_: ResMatch::V6Duid(owner.to_vec()),
+                    options: Default::default(),
+                    class: None,
+                    lease_time: None,
+                },
+                false,
+            )
+            .unwrap();
+        let others = store.prefixes_reserved_for_others(&other);
+        assert_eq!(others, [Ipv6Net::new(prefix, plen)?]);
+        assert!(store.prefixes_reserved_for_others(&owner).is_empty());
+
+        let got = plugin.allocate(network, &other, &other_id, lease, None);
+        assert_ne!(got.await.unwrap().0, addr);
+        let got = plugin.allocate_prefix(network, &other_id, lease, None, &others, &mut full);
+        assert_ne!(got.await.unwrap().0, prefix);
+
+        // and the owner gets the address
+        let got = plugin.allocate(network, &owner, &owner_id, lease, Some(addr));
+        assert_eq!(got.await.unwrap().0, addr);
         Ok(())
     }
 }

@@ -24,6 +24,31 @@ app.kubernetes.io/name: {{ .name }}
 
 {{- define "dora.databaseUrl" -}}
 postgres://{{ .Values.db.user }}:{{ .Values.db.password | urlquery }}@usg-dora-db:5432/{{ .Values.db.name }}
+{{- if .Values.db.tls.secretName -}}
+?sslmode=verify-full&sslrootcert=/etc/dora-db-tls/ca.crt
+{{- else if not .Values.db.allowPlaintext -}}
+{{- fail "PostgreSQL traffic (password and leases) would be unencrypted: set db.tls.secretName, or accept that with db.allowPlaintext=true" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* CA certificate the dora pods verify PostgreSQL with */}}
+{{- define "dora.dbCaMount" -}}
+{{- if .Values.db.tls.secretName }}
+- name: db-ca
+  mountPath: /etc/dora-db-tls
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "dora.dbCaVolume" -}}
+{{- if .Values.db.tls.secretName }}
+- name: db-ca
+  secret:
+    secretName: {{ .Values.db.tls.secretName }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- end }}
 {{- end -}}
 
 {{- define "dora.doraConfig" -}}
@@ -46,6 +71,10 @@ postgres://{{ .Values.db.user }}:{{ .Values.db.password | urlquery }}@usg-dora-d
         secretKeyRef:
           name: dora-db
           key: DATABASE_URL
+  {{- with include "dora.dbCaMount" . }}
+  volumeMounts:
+    {{- . | trim | nindent 4 }}
+  {{- end }}
   resources:
     {{- toYaml .Values.resources.migrate | nindent 4 }}
 {{- end -}}

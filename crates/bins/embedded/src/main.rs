@@ -197,7 +197,9 @@ async fn start(cli: EmbeddedCli) -> Result<()> {
     StaticAddr::new(Arc::clone(&dhcp_cfg))?
         .with_reservations(reservations.clone())
         .register(&mut v4_srv);
-    Leases::new(Arc::clone(&dhcp_cfg), Arc::clone(&ip_mgr)).register(&mut v4_srv);
+    Leases::new(Arc::clone(&dhcp_cfg), Arc::clone(&ip_mgr))
+        .with_reservations(reservations.clone())
+        .register(&mut v4_srv);
     if forensic {
         v4_srv.postresponse(forensic_log::ForensicLog);
     }

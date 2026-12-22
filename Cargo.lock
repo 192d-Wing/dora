@@ -2056,6 +2056,7 @@ dependencies = [
  "config",
  "dora-core",
  "ip-manager",
+ "ipnet",
  "message-type",
  "register_derive",
  "tokio",

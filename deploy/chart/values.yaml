@@ -32,6 +32,25 @@ db:
   storageClass: ""
   storageSize: 10Gi
   image: postgres:16
+  tls:
+    # -- Existing Secret with `tls.crt`, `tls.key` and `ca.crt` for PostgreSQL.
+    # The certificate must be valid for the DNS name `usg-dora-db`. Restart the
+    # database pod after renewing it.
+    secretName: ""
+  # -- Run without database TLS. The password and all lease data then cross the
+  # cluster network unencrypted.
+  allowPlaintext: false
+
+api:
+  tls:
+    # -- Existing Secret with `tls.crt` and `tls.key` for the management API
+    # (and `ca.crt` when `clientCa` is set). Renewals are picked up while running.
+    secretName: ""
+    # -- Also accept client certificates (mTLS) issued by the Secret's `ca.crt`.
+    clientCa: false
+  # -- Serve the management API over plain HTTP. Bearer tokens can then be read
+  # on the network between the clients and the VIP.
+  allowPlaintext: false
 
 replicas:
   v4: 2

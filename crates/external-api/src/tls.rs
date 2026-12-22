@@ -148,29 +148,29 @@ pub struct ConnData {
     pub mtls_authenticated: bool,
 }
 
-/// Serve the axum `Router` over TLS on `tcp` until `shutdown` fires.
+/// Serve the axum `Router` on `tcp` until `shutdown` fires, over TLS when `tls`
+/// is set and in plaintext otherwise.
 ///
-/// axum 0.7's `serve` only drives a plain `TcpListener`, so we run the accept
-/// loop ourselves: for each connection we perform the rustls handshake with the
-/// current (hot-reloadable) config, note whether a verified client certificate
-/// was presented, inject that [`ConnData`] into the request extensions, and hand
-/// the connection to hyper. On shutdown we stop accepting and let in-flight
-/// connections drain gracefully.
+/// We run the accept loop ourselves rather than use `axum::serve`, which can
+/// neither terminate TLS nor bound the number of connections: for each
+/// connection we perform the rustls handshake with the current (hot-reloadable)
+/// config, note whether a verified client certificate was presented, inject that
+/// [`ConnData`] into the request extensions, and hand the connection to hyper. On
+/// shutdown we stop accepting and let in-flight connections drain gracefully.
 pub async fn serve(
     tcp: TcpListener,
-    state: Arc<TlsState>,
+    tls: Option<Arc<TlsState>>,
     app: axum::Router,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-
     /// abort a stalled TLS handshake so slow-loris clients can't tie up a slot
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     /// bound concurrent connections so unfinished handshakes can't exhaust memory/FDs
     const MAX_CONNECTIONS: usize = 1024;
     /// how long to let in-flight connections drain after shutdown is requested
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// pause after a failed accept (e.g. out of file descriptors)
+    const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
     let limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut conns = tokio::task::JoinSet::new();
@@ -182,6 +182,7 @@ pub async fn serve(
                 Ok(conn) => conn,
                 Err(err) => {
                     debug!(?err, "tcp accept failed");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
                     continue;
                 }
             },
@@ -197,11 +198,18 @@ pub async fn serve(
             }
         };
 
-        let acceptor = TlsAcceptor::from(state.current());
+        let acceptor = tls.as_ref().map(|tls| TlsAcceptor::from(tls.current()));
         let app = app.clone();
         let conn_shutdown = shutdown.clone();
         conns.spawn(async move {
             let _permit = permit; // held for the connection's lifetime
+            let Some(acceptor) = acceptor else {
+                let conn_data = ConnData {
+                    addr,
+                    mtls_authenticated: false,
+                };
+                return serve_connection(stream, conn_data, app, conn_shutdown).await;
+            };
             let tls_stream =
                 match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(stream)) => stream,
@@ -223,36 +231,7 @@ pub async fn serve(
                 addr,
                 mtls_authenticated,
             };
-
-            // per-connection service: stamp ConnData onto every request, then
-            // run it through the shared Router (cloned per request via oneshot)
-            let hyper_service = hyper::service::service_fn(
-                move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(conn_data.clone());
-                    let app = app.clone();
-                    async move {
-                        use tower::ServiceExt;
-                        app.oneshot(req).await
-                    }
-                },
-            );
-
-            let builder = Builder::new(TokioExecutor::new());
-            let conn =
-                builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), hyper_service);
-            tokio::pin!(conn);
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        debug!(?err, %addr, "error serving TLS connection");
-                    }
-                }
-                _ = conn_shutdown.cancelled() => {
-                    // begin a graceful shutdown of this connection, then finish
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
+            serve_connection(tls_stream, conn_data, app, conn_shutdown).await;
         });
 
         // reap finished connections so the JoinSet doesn't grow unbounded
@@ -265,6 +244,60 @@ pub async fn serve(
     })
     .await;
     Ok(())
+}
+
+/// Serve HTTP on one connection: stamp `conn_data` onto every request, then run
+/// it through the shared `Router`.
+async fn serve_connection<IO>(
+    io: IO,
+    conn_data: ConnData,
+    app: axum::Router,
+    shutdown: tokio_util::sync::CancellationToken,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+
+    /// close a connection that doesn't deliver a request head in time
+    const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    /// concurrent HTTP/2 requests per connection, each of which may buffer a body
+    const MAX_HTTP2_STREAMS: u32 = 16;
+
+    let addr = conn_data.addr;
+    let hyper_service =
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(conn_data.clone());
+            let app = app.clone();
+            async move {
+                use tower::ServiceExt;
+                app.oneshot(req).await
+            }
+        });
+
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(MAX_HTTP2_STREAMS);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), hyper_service);
+    tokio::pin!(conn);
+    tokio::select! {
+        res = conn.as_mut() => {
+            if let Err(err) = res {
+                debug!(?err, %addr, "error serving connection");
+            }
+        }
+        _ = shutdown.cancelled() => {
+            // begin a graceful shutdown of this connection, then finish
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
 /// The aws-lc-rs provider with an explicit key exchange list: ML-KEM-1024 (the

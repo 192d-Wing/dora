@@ -971,8 +971,12 @@ impl MsgContext<v6::Message> {
             trace!(?requested, provided = ?param_opts, "requested opts");
             // look in the requested list of params
             for code in &requested.opts {
-                // if we have that option, add it to the response
-                if let Some(v) = param_opts.get(*code) {
+                // if we have that option, add it to the response -- once: v6
+                // options may repeat, so a code requested many times would
+                // otherwise multiply the size of the response
+                if let Some(v) = param_opts.get(*code)
+                    && resp.opts().get(*code).is_none()
+                {
                     resp.opts_mut().insert(v.clone());
                 }
             }
@@ -1126,6 +1130,30 @@ mod tests {
         }
         let (decoded, _) = v6::Message::server_decode(&msg.to_vec().unwrap()).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn v6_repeated_oro_code_is_answered_once() -> anyhow::Result<()> {
+        let dns = v6::OptionCode::DomainNameServers;
+        let mut msg = v6::Message::new(v6::MessageType::InformationRequest);
+        msg.opts_mut().insert(v6::DhcpOption::ORO(v6::ORO {
+            opts: vec![dns; 1_000],
+        }));
+        let mut ctx = MsgContext::<v6::Message>::new(
+            SerialMsg::from_msg(&msg, "[fe80::1]:546".parse()?)?,
+            RecvMeta::default(),
+            Arc::new(State::new(10)),
+        )?;
+        ctx.set_resp_msg(v6::Message::new(v6::MessageType::Reply));
+        let mut params = v6::DhcpOptions::new();
+        params.insert(v6::DhcpOption::DomainNameServers(vec![
+            "2001:db8::53".parse()?,
+        ]));
+        ctx.populate_opts(&params).unwrap();
+        let resp = ctx.resp_msg().unwrap();
+        assert_eq!(resp.opts().iter().count(), 1);
+        assert!(resp.opts().get(dns).is_some());
+        Ok(())
     }
 
     fn blank_msg() -> anyhow::Result<(v4::Message, SocketAddr, Arc<State>)> {
