@@ -14,6 +14,10 @@ updates:
     directory: "/infra-build"
     schedule:
       interval: "weekly"
+    # The runtime base image: its registry needs a login that Dependabot doesn't
+    # have, which fails the whole job. Update it by hand.
+    ignore:
+      - dependency-name: "ironbank/redhat/ubi/ubi10"
 
   - package-ecosystem: "github-actions"
     directory: "/"
