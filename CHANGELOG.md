@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update to `sqlx` 0.9, `redb` 5, `syn` 3, `jsonschema` 0.66, `parking_lot` 0.13,
+  `phf` 0.14 and `base64` 0.23. Databases need no migration: PostgreSQL and
+  `dora-embedded` data from 0.9.0 opens unchanged.
+
 ## [0.9.0] - 2026-12-22
 
 This release tightens many defaults. Before upgrading:
