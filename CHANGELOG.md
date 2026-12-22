@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- DHCPv6 messages whose options are nested more than 32 levels deep are rejected
+  before decoding.
 - Semver-compatible dependency refresh clearing 19 `cargo audit` findings:
   `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `rustls` 0.23.47
   (RUSTSEC-2026-0346 to -0349), `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382),

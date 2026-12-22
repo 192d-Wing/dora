@@ -38,8 +38,62 @@ impl ServerDecode for v4::Message {
     }
 }
 
+/// Most levels of nested DHCPv6 options accepted. Real messages use about four
+/// (IA_PD > IAPREFIX > status code).
+const V6_MAX_NESTING: usize = 32;
+
+/// Whether decoding `bytes` as DHCPv6 can recurse at most [`V6_MAX_NESTING`]
+/// levels.
+///
+/// `dhcproto` decodes encapsulated options recursively with no depth limit, and
+/// a stack overflow aborts the process, so this must hold before it is called.
+///
+/// The check deliberately does not walk the options: `dhcproto` ignores the
+/// declared length of some of them (Preference, Rapid Commit, ...), so a walk by
+/// length could be made to see a different structure than the decoder does.
+/// Instead every offset that could start an encapsulating option counts as one.
+/// The decoder does honour the length of those, so nested ones have extents that
+/// lie within each other, and the longest such sequence bounds the recursion.
+/// Encapsulated relay messages are sub-slices of `bytes`, so they are covered.
+fn v6_nesting_is_bounded(bytes: &[u8]) -> bool {
+    // Longest subsequence of extents (by ascending start) whose ends never
+    // increase: `ends[n]` is the furthest end of any sequence of n + 1 extents.
+    let mut ends: Vec<usize> = Vec::with_capacity(V6_MAX_NESTING);
+    for (start, header) in bytes.windows(4).enumerate() {
+        let code = u16::from_be_bytes([header[0], header[1]]);
+        let end = start + 4 + u16::from_be_bytes([header[2], header[3]]) as usize;
+        let encapsulates = matches!(
+            v6::OptionCode::from(code),
+            v6::OptionCode::IANA
+                | v6::OptionCode::IATA
+                | v6::OptionCode::IAAddr
+                | v6::OptionCode::VendorOpts
+                | v6::OptionCode::IAPD
+                | v6::OptionCode::IAPrefix
+        );
+        if !encapsulates || end > bytes.len() {
+            continue;
+        }
+        let depth = ends.partition_point(|&outer| outer >= end);
+        if depth == V6_MAX_NESTING {
+            return false;
+        }
+        match ends.get_mut(depth) {
+            Some(slot) => *slot = end,
+            None => ends.push(end),
+        }
+    }
+    true
+}
+
 impl ServerDecode for v6::Message {
     fn server_decode(bytes: &[u8]) -> io::Result<(Self, Option<RelayChain>)> {
+        if !v6_nesting_is_bounded(bytes) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "DHCPv6 options nested too deeply",
+            ));
+        }
         // Relay-forward has a different wire layout than a client message, so
         // unwrap it first; otherwise decode the message directly.
         if let Some((msg, chain)) = relay::unwrap(bytes) {
@@ -1007,6 +1061,72 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    /// a Solicit whose options are `levels` of IA_TA, each inside the last
+    fn nested_v6(levels: usize) -> Vec<u8> {
+        let mut msg = vec![1, 0, 0, 1];
+        for level in (0..levels).rev() {
+            msg.extend(u16::from(v6::OptionCode::IATA).to_be_bytes());
+            msg.extend(((level * 8 + 4) as u16).to_be_bytes());
+            msg.extend([0; 4]);
+        }
+        msg
+    }
+
+    #[test]
+    fn v6_deep_nesting_is_rejected_not_fatal() {
+        // the deepest nesting a UDP datagram can hold
+        let deep = nested_v6(8_000);
+        assert!(v6::Message::server_decode(&deep).is_err());
+
+        // the same inside a relay-forward
+        let mut relayed = vec![u8::from(v6::MessageType::RelayForw), 0];
+        relayed.extend([0; 32]);
+        relayed.extend(u16::from(v6::OptionCode::RelayMsg).to_be_bytes());
+        relayed.extend((deep.len() as u16).to_be_bytes());
+        relayed.extend(&deep);
+        assert!(v6::Message::server_decode(&relayed).is_err());
+
+        // Rapid Commit consumes no bytes in the decoder whatever length it
+        // declares, so nesting can hide behind a bogus one
+        let mut hidden = deep[..4].to_vec();
+        hidden.extend(u16::from(v6::OptionCode::RapidCommit).to_be_bytes());
+        hidden.extend(u16::MAX.to_be_bytes());
+        hidden.extend(&deep[4..]);
+        assert!(v6::Message::server_decode(&hidden).is_err());
+    }
+
+    #[test]
+    fn v6_nesting_limit_holds() {
+        // the bound must hold in the decoder too: this fits a worker's stack
+        assert!(v6::Message::server_decode(&nested_v6(V6_MAX_NESTING - 1)).is_ok());
+        assert!(v6::Message::server_decode(&nested_v6(V6_MAX_NESTING + 1)).is_err());
+    }
+
+    #[test]
+    fn v6_many_sibling_options_are_not_nesting() {
+        let mut msg = v6::Message::new(v6::MessageType::Request);
+        for id in 0..64 {
+            let mut prefix_opts = v6::DhcpOptions::new();
+            prefix_opts.insert(v6::DhcpOption::StatusCode(v6::StatusCode {
+                status: v6::Status::Success,
+                msg: String::new(),
+            }));
+            let mut opts = v6::DhcpOptions::new();
+            opts.insert(v6::DhcpOption::IAPrefix(v6::IAPrefix {
+                preferred_lifetime: 3,
+                valid_lifetime: 4,
+                prefix_len: 56,
+                prefix_ip: "2001:db8::3".parse().unwrap(),
+                opts: prefix_opts,
+            }));
+            let (t1, t2) = (3, 4);
+            msg.opts_mut()
+                .insert(v6::DhcpOption::IAPD(v6::IAPD { id, t1, t2, opts }));
+        }
+        let (decoded, _) = v6::Message::server_decode(&msg.to_vec().unwrap()).unwrap();
+        assert_eq!(decoded, msg);
+    }
 
     fn blank_msg() -> anyhow::Result<(v4::Message, SocketAddr, Arc<State>)> {
         let msg = v4::Message::new(
