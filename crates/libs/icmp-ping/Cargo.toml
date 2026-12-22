@@ -10,7 +10,7 @@ license = "MPL-2.0"
 rand = "0.10"
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["time", "net", "sync", "macros"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 pnet = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

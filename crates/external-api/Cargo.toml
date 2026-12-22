@@ -26,7 +26,7 @@ tower-http = { version = "0.7.1", features = ["trace", "timeout"] }
 tokio-util = { workspace = true }
 tracing-futures = { workspace = true }
 tracing = { workspace = true }
-parking_lot = "0.12"
+parking_lot = "0.13"
 serde = { workspace = true }
 serde_json = { workspace = true }
 yaml_serde = { workspace = true }
