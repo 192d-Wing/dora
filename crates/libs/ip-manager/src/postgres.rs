@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use sqlx::{
-    ConnectOptions, Connection, PgConnection, Postgres,
+    AssertSqlSafe, ConnectOptions, Connection, PgConnection, Postgres,
     postgres::{PgConnectOptions, PgPool},
 };
 use tracing::debug;
@@ -262,6 +262,9 @@ pub async fn create_test_database(db_name: &str) -> Result<(), sqlx::Error> {
 /// Create database `db_name` (optionally dropping any prior one first), on a
 /// single admin connection holding a cluster-wide advisory lock.
 ///
+/// An identifier can't be a bind parameter, so `db_name` becomes part of the SQL:
+/// it must come from test code, never from input.
+///
 /// `CREATE DATABASE` copies `template1`, and two of them running at once can
 /// transiently fail with SQLSTATE 55006 ("source database ... is being accessed
 /// by other users"). Parallel test processes each provision their own database,
@@ -281,11 +284,13 @@ async fn create_database(db_name: &str, drop_first: bool) -> Result<(), sqlx::Er
         .execute(&mut admin)
         .await?;
     if drop_first {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-            .execute(&mut admin)
-            .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+        )))
+        .execute(&mut admin)
+        .await?;
     }
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
         .execute(&mut admin)
         .await?;
     // closing the session releases the advisory lock
@@ -297,9 +302,11 @@ async fn create_database(db_name: &str, drop_first: bool) -> Result<(), sqlx::Er
 #[doc(hidden)]
 pub async fn drop_test_database(db_name: &str) -> Result<(), sqlx::Error> {
     let admin = PgPool::connect(&admin_base_url()).await?;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-        .execute(&admin)
-        .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await?;
     admin.close().await;
     Ok(())
 }

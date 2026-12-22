@@ -970,7 +970,7 @@ fn next_expired_in<K: AddrKey>(
     let end = K::key_of(*range.end());
     let found = {
         let mut found = None;
-        for item in table.range::<K::SelfType<'static>>(start..=end)? {
+        for item in table.range(start..=end)? {
             let (k, v) = item?;
             let ip = K::ip_of(k.value());
             if exclusions.contains(&ip) {
@@ -1009,7 +1009,7 @@ fn insert_max_in_range_in<K: AddrKey>(
     let mut table = txn.open_table(K::TABLE)?;
     let (start, end) = (*range.start(), *range.end());
     let max = {
-        let mut iter = table.range::<K::SelfType<'static>>(K::key_of(start)..=K::key_of(end))?;
+        let mut iter = table.range(K::key_of(start)..=K::key_of(end))?;
         match iter.next_back() {
             Some(item) => Some(K::ip_of(item?.0.value())),
             None => None,
@@ -1019,7 +1019,7 @@ fn insert_max_in_range_in<K: AddrKey>(
         Some(ip) => Some(ip),
         None => {
             let mut gap = GapFinder::new(start, end, exclusions);
-            for item in table.range::<K::SelfType<'static>>(K::key_of(start)..=K::key_of(end))? {
+            for item in table.range(K::key_of(start)..=K::key_of(end))? {
                 if gap.taken(K::ip_of(item?.0.value())) {
                     break;
                 }
