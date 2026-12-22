@@ -5463,17 +5463,17 @@ v4:
             .add_root_certificate(reqwest::Certificate::from_pem(pki.server_cert.as_bytes())?)
             .identity(reqwest::Identity::from_pem(pki.client_identity.as_bytes())?)
             .build()?;
-        let trusted = || async {
+        let is_served = || async {
             let response = client.get(format!("https://{addr}/v1/server")).send().await;
             response.is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
         };
-        assert!(trusted().await);
+        assert!(is_served().await);
 
         std::fs::write(&client_ca, gen_pki().ca_cert)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         // the connection is never idle
-        while trusted().await {
-            assert!(std::time::Instant::now() < deadline, "still trusted");
+        while is_served().await {
+            assert!(std::time::Instant::now() < deadline, "still served");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         token.cancel();
