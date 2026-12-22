@@ -24,7 +24,7 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         RootCertStore, ServerConfig,
-        crypto::CryptoProvider,
+        crypto::{CryptoProvider, aws_lc_rs},
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         server::WebPkiClientVerifier,
     },
@@ -82,7 +82,7 @@ impl fmt::Debug for TlsState {
 impl TlsState {
     /// Load the TLS files and build the initial server config.
     pub fn load(tls: TlsConfig) -> Result<Arc<Self>> {
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let (config, fingerprint) = build_config(&tls, read_fingerprint(&tls)?, &provider)?;
         info!(
             cert = %tls.cert.display(),
@@ -267,6 +267,19 @@ pub async fn serve(
     Ok(())
 }
 
+/// The aws-lc-rs provider with an explicit key exchange list: ML-KEM-1024 (the
+/// CNSA 2.0 parameter set) first, hybrid then pure, followed by the classical
+/// groups for clients without it. The provider's default list has only
+/// X25519MLKEM768, which is not CNSA 2.0.
+fn crypto_provider() -> CryptoProvider {
+    use aws_lc_rs::kx_group::{MLKEM1024, SECP256R1, SECP384R1, SECP384R1MLKEM1024, X25519};
+
+    CryptoProvider {
+        kx_groups: vec![SECP384R1MLKEM1024, MLKEM1024, SECP384R1, X25519, SECP256R1],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
 /// Build a `ServerConfig` from an already-read `fingerprint` (the file bytes),
 /// returning it with that fingerprint. Taking the bytes in avoids a second read
 /// that could pair a freshly-rotated cert with a stale key.
@@ -354,5 +367,106 @@ fn load_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
             Err(anyhow!("no private key found in PEM"))
         }
         Err(err) => Err(anyhow!(err)).context("parsing PEM private key"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{
+            ClientConfig, NamedGroup, crypto::SupportedKxGroup, pki_types::ServerName, version,
+        },
+    };
+
+    /// Handshake against `build_config` with a client offering only `groups`,
+    /// and return the key exchange group the two sides negotiated.
+    async fn negotiate(
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
+    ) -> Result<NamedGroup> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let tls = TlsConfig {
+            cert: "cert.pem".into(),
+            key: "key.pem".into(),
+            client_ca: None,
+            require_client_auth: false,
+            reload_interval: Duration::from_secs(60),
+        };
+        let fingerprint = Fingerprint {
+            cert: cert.cert.pem().into_bytes(),
+            key: cert.signing_key.serialize_pem().into_bytes(),
+            client_ca: None,
+        };
+        let (server, _) = build_config(&tls, fingerprint, &Arc::new(crypto_provider()))?;
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone())?;
+        let client = ClientConfig::builder_with_provider(Arc::new(CryptoProvider {
+            kx_groups: groups,
+            ..aws_lc_rs::default_provider()
+        }))
+        .with_protocol_versions(versions)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let connector = TlsConnector::from(Arc::new(client));
+        let (client, server) = tokio::join!(
+            connector.connect(ServerName::try_from("localhost")?, client_io),
+            TlsAcceptor::from(server).accept(server_io),
+        );
+        client?;
+        let server = server?;
+        let group = server
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .context("no key exchange group negotiated")?;
+        Ok(group.name())
+    }
+
+    #[tokio::test]
+    async fn test_prefers_ml_kem_1024() -> Result<()> {
+        use aws_lc_rs::kx_group::*;
+
+        // the server's preference wins over the client's order
+        assert_eq!(
+            negotiate(vec![X25519, SECP384R1MLKEM1024], &[&version::TLS13]).await?,
+            NamedGroup::secp384r1MLKEM1024
+        );
+        assert_eq!(
+            negotiate(vec![X25519, MLKEM1024], &[&version::TLS13]).await?,
+            NamedGroup::MLKEM1024
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_classical_clients_still_connect() -> Result<()> {
+        use aws_lc_rs::kx_group::*;
+
+        // offers the hybrid the server does not accept, then falls back
+        assert_eq!(
+            negotiate(vec![X25519MLKEM768, X25519], &[&version::TLS13]).await?,
+            NamedGroup::X25519
+        );
+        assert_eq!(
+            negotiate(vec![SECP256R1], &[&version::TLS12]).await?,
+            NamedGroup::secp256r1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rejects_ml_kem_768_only_client() {
+        use aws_lc_rs::kx_group::*;
+
+        assert!(
+            negotiate(vec![X25519MLKEM768], &[&version::TLS13])
+                .await
+                .is_err()
+        );
     }
 }

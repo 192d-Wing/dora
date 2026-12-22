@@ -27,7 +27,7 @@ version = "0.8.2"
 # hickory 0.26 to match usg-dhcproto (its Name type must be the same hickory
 # version dora's ddns code uses).
 hickory-proto = { version = "0.26.3", default-features = false, features = [
-    "dnssec-ring",
+    "dnssec-aws-lc-rs",
     "serde",
     "std",
 ] }

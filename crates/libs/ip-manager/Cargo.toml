@@ -29,12 +29,12 @@ tracing = { workspace = true, features = [
 moka = { version = "0.12.16", features = ["future"] }
 # TODO: hopefully the rustls feature can go away, the lib requires it
 # sqlx 0.7 split the combined runtime+tls feature and made offline mode part of
-# the default `macros` feature. `tls-rustls-ring` keeps the ring backend (now
-# on the patched 0.17 line) instead of pulling in aws-lc-rs.
+# the default `macros` feature. `tls-rustls-aws-lc-rs` selects the same
+# rustls provider as the rest of the workspace; do not enable a `ring` one.
 sqlx = { version = "0.8", optional = true, default-features = false, features = [
     "postgres",
     "runtime-tokio",
-    "tls-rustls-ring",
+    "tls-rustls-aws-lc-rs",
     "macros",
     "migrate",
 ] }

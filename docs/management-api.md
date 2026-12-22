@@ -43,6 +43,9 @@ provides the client-CA bundle.
 
 - TLS is enabled when **both** cert and key are set; otherwise the API serves
   plaintext (the default for local/dev, intended behind a terminating proxy).
+- **Key exchange.** ML-KEM-1024 is preferred (SecP384r1MLKEM1024, then
+  MLKEM1024). Clients without it negotiate P-384, X25519 or P-256;
+  X25519MLKEM768 is not accepted.
 - **Optional vs mandatory mTLS.** With a client-CA **and** a bearer token
   configured, mTLS is *optional* — a client may present a cert or use the bearer.
   With a client-CA and **no** bearer token, mTLS is *mandatory* at the TLS layer
