@@ -158,7 +158,8 @@ where
         if stored.is_none() {
             self.cache_remove(id);
         }
-        Ok(stored.map(|stored| stored.min(cached)))
+        // expiry times are stored in whole seconds, rounded down
+        Ok(stored.map(|stored| cached.min(stored + Duration::from_secs(1))))
     }
 
     pub fn cache_remove(&self, id: &[u8]) {
@@ -977,7 +978,14 @@ mod tests {
             .await?;
         leases.cache_insert(b"a", ip, hour);
         let left = leases.cached_lease(b"a", ip).await?.context("cached")?;
-        assert!(left <= hour / 2 && left > hour / 3, "{left:?}");
+        assert!(left <= hour / 2 + Duration::from_secs(1), "{left:?}");
+        assert!(left > hour / 3, "{left:?}");
+
+        // storing the lease in whole seconds doesn't shorten it
+        leases.cache_insert(b"a", ip, hour / 2);
+        let left = leases.cached_lease(b"a", ip).await?.context("cached")?;
+        let later = leases.cache_threshold(b"a", ip).context("cached")?;
+        assert!(left >= later, "{left:?} < {later:?}");
 
         // someone else's
         leases.cache_insert(b"b", ip, hour);
