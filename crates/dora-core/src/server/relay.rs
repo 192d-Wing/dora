@@ -50,6 +50,9 @@ impl RelayChain {
 /// If `bytes` is a Relay-forward, unwrap the (possibly nested) relay chain and
 /// return the innermost client message plus the chain (outermost hop first).
 /// Returns `None` if `bytes` is not a relay message or is malformed.
+///
+/// Decoding recurses into nested options: callers must bound the nesting first,
+/// as `v6::Message::server_decode` does.
 pub fn unwrap(bytes: &[u8]) -> Option<(v6::Message, RelayChain)> {
     if bytes.first().copied() != Some(MessageType::RelayForw.into()) {
         return None;

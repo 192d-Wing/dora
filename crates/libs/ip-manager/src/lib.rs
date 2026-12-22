@@ -182,6 +182,10 @@ pub trait Storage: Send + Sync + 'static {
         state: Option<IpState>,
     ) -> Result<Option<IpAddr>, Self::Error>;
 
+    /// Allocate an address in `range` that has no entry yet: the one after the
+    /// highest entry or, when that is at the end of the range, the lowest gap.
+    /// The gap search matters because a client chooses the address it requests:
+    /// one entry at the end of a range must not make the rest unreachable.
     async fn insert_max_in_range(
         &self,
         range: RangeInclusive<IpAddr>,

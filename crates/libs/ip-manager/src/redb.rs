@@ -53,7 +53,7 @@ use tracing::{debug, trace, warn};
 use crate::{
     ClientInfo, ConfigCandidateRecord, IpState, OperationRecord, OperationStatus,
     RuntimeReservationRecord, State, Storage,
-    common::{first_available, inc_ip, into_clientinfo, systime_epoch, to_systime},
+    common::{GapFinder, inc_ip, into_clientinfo, systime_epoch, to_systime},
 };
 
 /// Bump when the encoding of any table changes; add an entry to [`UPGRADES`].
@@ -806,8 +806,9 @@ fn update_ip_in<K: AddrKey>(
 }
 
 /// Release keeps the row (expired, unowned, reserved) so the allocator can hand
-/// it out again: `insert_max_in_range` only ever moves upward from the highest
-/// allocated address, so a deleted row would be lost from the pool.
+/// it out again: `insert_max_in_range` moves upward from the highest allocated
+/// address first, so a deleted row would only be revisited once the range is
+/// used up to its end.
 fn release_ip_in<K: AddrKey>(
     txn: &WriteTransaction,
     ip: IpAddr,
@@ -874,8 +875,8 @@ fn next_expired_in<K: AddrKey>(
     Ok(Txn::Commit(Some(ip)))
 }
 
-/// Allocate the address after the highest one in `range` (or the first free
-/// one when the range is empty), honouring `exclusions`.
+/// Allocate the address after the highest one in `range`, or the lowest free one
+/// when the range is empty or its last address is taken, honouring `exclusions`.
 fn insert_max_in_range_in<K: AddrKey>(
     txn: &WriteTransaction,
     range: RangeInclusive<IpAddr>,
@@ -894,9 +895,17 @@ fn insert_max_in_range_in<K: AddrKey>(
             None => None,
         }
     };
-    let candidate = match max {
-        Some(max) => inc_ip(max, end, exclusions),
-        None => first_available(start, end, exclusions),
+    let candidate = match max.and_then(|max| inc_ip(max, end, exclusions)) {
+        Some(ip) => Some(ip),
+        None => {
+            let mut gap = GapFinder::new(start, end, exclusions);
+            for item in table.range::<K::SelfType<'static>>(K::key_of(start)..=K::key_of(end))? {
+                if gap.taken(K::ip_of(item?.0.value())) {
+                    break;
+                }
+            }
+            gap.candidate()
+        }
     };
     let Some(ip) = candidate else {
         return Ok(Txn::Abort(None));
