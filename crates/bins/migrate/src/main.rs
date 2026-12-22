@@ -17,17 +17,15 @@ use dora_core::{
 use ip_manager::postgres::PostgresDb;
 
 fn main() -> Result<()> {
-    // Load `.env` BEFORE clap parses: the `env` attributes read the process
-    // environment at parse time, and dotenvy never overrides a variable that is
-    // already set, so an explicit environment still wins (#64). The outcome is
-    // logged once tracing is up.
-    let dotenv = dotenv::dotenv();
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
     // not `config`: the database URL in it may hold a password
     debug!(?trace_config);
     match dotenv {
-        Ok(path) => debug!(?path, ".env loaded"),
+        Ok(()) => info!("loaded .env from the current directory"),
         Err(err) => debug!(?err, ".env file not loaded"),
     }
 

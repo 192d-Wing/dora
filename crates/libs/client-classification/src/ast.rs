@@ -116,7 +116,10 @@ pub const MAX_OPERATORS: usize = 1024;
 /// a few kilobytes of `(` overflow the stack, which ends the process.
 pub fn parse<S: AsRef<str>>(expr: S) -> ParseResult<Expr> {
     check_complexity(expr.as_ref())?;
-    build_ast(PredicateParser::parse(Rule::expr, expr.as_ref())?)
+    // `predicate` matches the whole input: a typo must not silently cut off the
+    // rest of a condition
+    let mut pairs = PredicateParser::parse(Rule::predicate, expr.as_ref())?;
+    build_ast(pairs.next().map(Pairs::single).unwrap_or(pairs))
 }
 
 fn check_complexity(expr: &str) -> ParseResult<()> {

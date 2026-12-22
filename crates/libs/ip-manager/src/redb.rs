@@ -1800,16 +1800,48 @@ impl Storage for RedbDb {
         .await
     }
 
-    async fn list_config_candidates(&self) -> Result<Vec<ConfigCandidateRecord>> {
-        self.with_read(|txn| {
-            let mut out = all_candidates(txn)?;
+    async fn list_config_candidates(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize)> {
+        self.with_read(move |txn| {
+            let mut out = Vec::new();
+            for item in txn.open_table(CONFIG_CANDIDATES)?.iter()? {
+                let (k, v) = item?;
+                let mut rec: CandidateRec = decode("config_candidates", v.value())?;
+                rec.document = String::new();
+                out.push(rec.into_record(k.value().to_owned()));
+            }
             // `ORDER BY created_at DESC`, with the id as a deterministic tie-break
             out.sort_by(|a, b| {
                 b.created_at
                     .cmp(&a.created_at)
                     .then_with(|| b.candidate_id.cmp(&a.candidate_id))
             });
-            Ok(out)
+            let total = out.len();
+            Ok((out.into_iter().skip(offset).take(limit).collect(), total))
+        })
+        .await
+    }
+
+    async fn prune_config_candidates(&self, keep: usize) -> Result<usize> {
+        self.with_write(move |txn| {
+            let mut table = txn.open_table(CONFIG_CANDIDATES)?;
+            let mut unused = Vec::new();
+            for item in table.iter()? {
+                let (k, v) = item?;
+                let rec: CandidateRec = decode("config_candidates", v.value())?;
+                if rec.activated_at.is_none() {
+                    unused.push((rec.created_at, k.value().to_owned()));
+                }
+            }
+            unused.sort_unstable_by(|a, b| b.cmp(a));
+            let old = unused.split_off(keep.min(unused.len()));
+            for (_, id) in &old {
+                table.remove(id.as_str())?;
+            }
+            Ok(Txn::Commit(old.len()))
         })
         .await
     }

@@ -12,4 +12,3 @@ path = "src/main.rs"
 dora-core = { path = "../../dora-core" }
 ip-manager = { path = "../../libs/ip-manager" }
 anyhow = { workspace = true }
-dotenv = { package = "dotenvy", version = "0.15.7" }

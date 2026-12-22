@@ -1227,6 +1227,14 @@ components:
         completed_at:
           type: string
           format: date-time
+        actor:
+          type: string
+          description: How the caller authenticated.
+          enum: [mtls, bearer, unauthenticated]
+        input:
+          type: object
+          description: What was asked for.
+          additionalProperties: true
         result:
           type: object
           additionalProperties: true
@@ -1667,6 +1675,12 @@ components:
     Cfg_v4:
       description: DHCPv4 configuration
       properties:
+        allowed_relays:
+          description: relay agents to answer, as CIDR subnets matched against `giaddr`; messages forwarded
+            by others are dropped (default - all are answered)
+          items:
+            type: string
+          type: array
         bootp_enable:
           description: enable BOOTP support, RFC 1497 only (default false)
           type: boolean

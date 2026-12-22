@@ -143,6 +143,25 @@ where
             .and_then(|cache| cache.threshold(id, addr.into()))
     }
 
+    /// The time left of the lease the renew cache remembers, if `id` still has
+    /// it: it may have ended through another server or the management API since.
+    async fn cached_lease(&self, id: &[u8], addr: Ipv4Addr) -> Result<Option<Duration>> {
+        let Some(cached) = self.cache_threshold(id, addr) else {
+            return Ok(None);
+        };
+        let stored = match self.ip_mgr.get(addr.into()).await? {
+            Some(State::Leased(info)) if info.id() == Some(id) => {
+                info.expires_at().duration_since(SystemTime::now()).ok()
+            }
+            _ => None,
+        };
+        if stored.is_none() {
+            self.cache_remove(id);
+        }
+        // expiry times are stored in whole seconds, rounded down
+        Ok(stored.map(|stored| cached.min(stored + Duration::from_secs(1))))
+    }
+
     pub fn cache_remove(&self, id: &[u8]) {
         self.renew_cache
             .as_ref()
@@ -715,7 +734,7 @@ where
         // (client_id, ip) so it only fires when the client re-requests the exact
         // address it was granted -- otherwise a client with any valid cache
         // entry could be ACKed an in-pool address it doesn't own.
-        if let Some(remaining) = self.cache_threshold(client_id, ip) {
+        if let Some(remaining) = self.cached_lease(client_id, ip).await? {
             metrics::RENEW_CACHE_HIT.inc();
             let lease = (
                 remaining,
@@ -934,6 +953,47 @@ mod tests {
                 .opts()
                 .has_msg_type(v4::MessageType::Nak)
         );
+        Ok(())
+    }
+
+    /// The renew cache of one server must not confirm a lease that has been
+    /// released, or given to another client, through another one.
+    #[tokio::test]
+    async fn renew_cache_does_not_outlive_the_lease() -> Result<()> {
+        let cfg = Arc::new(DhcpConfig::parse_str(SAMPLE_YAML)?);
+        assert!(cfg.v4().cache_threshold().is_some());
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let leases = Leases::new(cfg, mgr.clone());
+        let ip = Ipv4Addr::new(192, 168, 0, 100);
+        let network = leases.cfg.v4().network(ip).context("network")?;
+        let hour = Duration::from_secs(3600);
+
+        // cached, but in no way stored
+        leases.cache_insert(b"a", ip, hour);
+        assert_eq!(leases.cached_lease(b"a", ip).await?, None);
+        assert_eq!(leases.cache_threshold(b"a", ip), None, "forgotten");
+
+        // stored as well, with less time left
+        mgr.try_lease(ip.into(), b"a", SystemTime::now() + hour / 2, network)
+            .await?;
+        leases.cache_insert(b"a", ip, hour);
+        let left = leases.cached_lease(b"a", ip).await?.context("cached")?;
+        assert!(left <= hour / 2 + Duration::from_secs(1), "{left:?}");
+        assert!(left > hour / 3, "{left:?}");
+
+        // storing the lease in whole seconds doesn't shorten it
+        leases.cache_insert(b"a", ip, hour / 2);
+        let left = leases.cached_lease(b"a", ip).await?.context("cached")?;
+        let later = leases.cache_threshold(b"a", ip).context("cached")?;
+        assert!(left >= later, "{left:?} < {later:?}");
+
+        // someone else's
+        leases.cache_insert(b"b", ip, hour);
+        assert_eq!(leases.cached_lease(b"b", ip).await?, None);
+
+        // released
+        mgr.release_ip(ip.into(), b"a").await?;
+        assert_eq!(leases.cached_lease(b"a", ip).await?, None);
         Ok(())
     }
 

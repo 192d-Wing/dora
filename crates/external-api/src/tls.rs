@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::{Mutex, RwLock};
-use tokio::{net::TcpListener, time::Instant};
+use tokio::{net::TcpListener, sync::watch, time::Instant};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -99,6 +99,8 @@ pub struct TlsState {
     fingerprint: RwLock<Fingerprint>,
     tls: TlsConfig,
     provider: Arc<CryptoProvider>,
+    /// notified when the client trust anchors change
+    client_ca_changed: watch::Sender<()>,
 }
 
 impl fmt::Debug for TlsState {
@@ -125,6 +127,7 @@ impl TlsState {
             fingerprint: RwLock::new(fingerprint),
             tls,
             provider,
+            client_ca_changed: watch::Sender::new(()),
         }))
     }
 
@@ -142,7 +145,10 @@ impl TlsState {
         }
         let (config, fingerprint) = build_config(&self.tls, fingerprint, &self.provider)?;
         *self.config.write() = config;
-        *self.fingerprint.write() = fingerprint;
+        let old = std::mem::replace(&mut *self.fingerprint.write(), fingerprint);
+        if old.client_ca != self.fingerprint.read().client_ca {
+            self.client_ca_changed.send_replace(());
+        }
         Ok(true)
     }
 
@@ -237,17 +243,22 @@ pub async fn serve(
             continue;
         };
 
-        let acceptor = tls.as_ref().map(|tls| TlsAcceptor::from(tls.current()));
+        // subscribed before the config is read, so that no change is missed
+        let acceptor = tls.as_ref().map(|tls| {
+            let client_ca_changed = tls.client_ca_changed.subscribe();
+            (TlsAcceptor::from(tls.current()), client_ca_changed)
+        });
         let app = app.clone();
         let conn_shutdown = shutdown.clone();
         conns.spawn(async move {
             let _held = (permit, per_ip_slot); // for the connection's lifetime
-            let Some(acceptor) = acceptor else {
+            let expired = tokio::time::sleep(MAX_CONNECTION_AGE);
+            let Some((acceptor, mut client_ca_changed)) = acceptor else {
                 let conn_data = ConnData {
                     addr,
                     mtls_authenticated: false,
                 };
-                return serve_connection(stream, conn_data, app, conn_shutdown).await;
+                return serve_connection(stream, conn_data, app, conn_shutdown, expired).await;
             };
             let tls_stream =
                 match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
@@ -270,7 +281,14 @@ pub async fn serve(
                 addr,
                 mtls_authenticated,
             };
-            serve_connection(tls_stream, conn_data, app, conn_shutdown).await;
+            // whoever issued the certificate may no longer be trusted
+            let expired = async move {
+                tokio::select! {
+                    _ = expired => {}
+                    Ok(()) = client_ca_changed.changed(), if mtls_authenticated => {}
+                }
+            };
+            serve_connection(tls_stream, conn_data, app, conn_shutdown, expired).await;
         });
 
         // reap finished connections so the JoinSet doesn't grow unbounded
@@ -372,13 +390,19 @@ async fn idle(activity: &Mutex<Activity>, timeout: Duration) {
 /// also before the first byte, when hyper has no timeout yet.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Close any connection after this long. A client certificate is only checked
+/// when a connection is made, and may expire.
+const MAX_CONNECTION_AGE: Duration = Duration::from_secs(60 * 60);
+
 /// Serve HTTP on one connection: stamp `conn_data` onto every request, then run
-/// it through the shared `Router`.
+/// it through the shared `Router`. Once `expired` completes, no new requests are
+/// taken.
 async fn serve_connection<IO>(
     io: IO,
     conn_data: ConnData,
     app: axum::Router,
     shutdown: tokio_util::sync::CancellationToken,
+    expired: impl Future<Output = ()>,
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -431,6 +455,12 @@ async fn serve_connection<IO>(
             debug!(%addr, "closing idle connection");
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn).await;
+        }
+        _ = expired => {
+            debug!(%addr, "closing connection: too old, or its client CA was replaced");
+            conn.as_mut().graceful_shutdown();
+            // for the requests in progress
+            let _ = tokio::time::timeout(IDLE_TIMEOUT, conn).await;
         }
         _ = shutdown.cancelled() => {
             // begin a graceful shutdown of this connection, then finish
@@ -612,6 +642,7 @@ mod tests {
                 conn_data,
                 app.clone(),
                 tokio_util::sync::CancellationToken::new(),
+                tokio::time::sleep(MAX_CONNECTION_AGE),
             ));
             client
         };
@@ -636,6 +667,21 @@ mod tests {
             assert!(open < SLOW + 2 * IDLE_TIMEOUT, "{request:?} open {open:?}");
             assert!(String::from_utf8_lossy(&received).ends_with(expected) || expected.is_empty());
         }
+
+        // one that is never idle is closed in the end
+        let mut client = connect();
+        let start = Instant::now();
+        let mut buf = [0; 1024];
+        loop {
+            // fails once the server has closed the connection
+            let sent = client.write_all(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
+            if sent.is_err() || !matches!(client.read(&mut buf).await, Ok(1..)) {
+                break;
+            }
+            tokio::time::sleep(IDLE_TIMEOUT / 2).await;
+        }
+        let open = start.elapsed();
+        assert!(open >= MAX_CONNECTION_AGE && open < MAX_CONNECTION_AGE + IDLE_TIMEOUT);
     }
     use tokio_rustls::{
         TlsConnector,

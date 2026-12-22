@@ -3,10 +3,12 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
     str::FromStr,
-    time::SystemTime,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::{Instant, SystemTime},
 };
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use sqlx::{
@@ -23,12 +25,91 @@ use crate::{
 #[derive(Debug)]
 pub struct PostgresDb {
     inner: PgPool,
+    clock: Arc<DbClock>,
+}
+
+/// How far the database's clock is ahead of ours, in seconds.
+///
+/// Every server decides on its own when a lease has expired. By its own clock,
+/// one that runs fast would give away leases other servers consider valid, so
+/// expiry times are stored and compared in the database's time.
+#[derive(Debug)]
+struct DbClock {
+    offset: AtomicI64,
+    epoch: Instant,
+    /// when to compare the clocks next, in seconds since `epoch`
+    next_check: AtomicU64,
+}
+
+impl DbClock {
+    const CHECK_INTERVAL: u64 = 60;
+    /// Timestamps have a resolution of a second, so clocks that agree can
+    /// still seem to be one apart.
+    const TOLERANCE: i64 = 1;
+
+    fn new() -> Self {
+        Self {
+            offset: AtomicI64::new(0),
+            epoch: Instant::now(),
+            next_check: AtomicU64::new(0),
+        }
+    }
+
+    fn set(&self, offset: i64) {
+        let offset = if offset.abs() <= Self::TOLERANCE {
+            0
+        } else {
+            offset
+        };
+        let old = self.offset.swap(offset, Ordering::Relaxed);
+        if offset != 0 && old.abs_diff(offset) > Self::TOLERANCE as u64 {
+            tracing::warn!(
+                seconds = -offset,
+                "the clock of this host is ahead of the database's by this much (behind if \
+                 negative); using the database's for leases"
+            );
+        }
+    }
+
+    /// Compare the clocks if that is due. Keeps the last offset on failure.
+    async fn check(&self, pool: &PgPool) {
+        let elapsed = self.epoch.elapsed().as_secs();
+        let due = self.next_check.load(Ordering::Relaxed);
+        if elapsed < due
+            || self
+                .next_check
+                .compare_exchange(
+                    due,
+                    elapsed + Self::CHECK_INTERVAL,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let before = util::systime_epoch(SystemTime::now());
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT floor(extract(epoch FROM clock_timestamp()))::BIGINT",
+        )
+        .fetch_one(pool)
+        .await
+        {
+            Ok(theirs) => {
+                let after = util::systime_epoch(SystemTime::now());
+                // the answer is from some time in between
+                self.set(theirs - theirs.clamp(before.min(after), after));
+            }
+            Err(err) => debug!(?err, "failed to read the database's clock"),
+        }
+    }
 }
 
 impl Clone for PostgresDb {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            clock: self.clock.clone(),
         }
     }
 }
@@ -70,8 +151,7 @@ impl PostgresDb {
             );
         }
 
-        let inner = PgPool::connect_with(opts).await?;
-        Ok(Self { inner })
+        Ok(Self::from_pool(PgPool::connect_with(opts).await?).await)
     }
 
     /// Connect a pool to `uri` and run the embedded migrations against it.
@@ -128,7 +208,42 @@ impl PostgresDb {
             PgConnectOptions::from_str(&test_url)?.log_statements(tracing::log::LevelFilter::Trace);
         let inner = PgPool::connect_with(opts).await?;
         sqlx::migrate!("../../../migrations").run(&inner).await?;
-        Ok(Self { inner })
+        Ok(Self::from_pool(inner).await)
+    }
+
+    async fn from_pool(inner: PgPool) -> Self {
+        let clock = Arc::new(DbClock::new());
+        clock.check(&inner).await;
+        Self { inner, clock }
+    }
+
+    /// The current time by the database's clock.
+    async fn now(&self) -> i64 {
+        self.clock.check(&self.inner).await;
+        self.stored(SystemTime::now())
+    }
+
+    /// A time of ours as stored in the lease tables.
+    fn stored(&self, time: SystemTime) -> i64 {
+        util::systime_epoch(time).saturating_add(self.clock.offset.load(Ordering::Relaxed))
+    }
+
+    /// The reverse of [`PostgresDb::stored`], for an entry read from there.
+    fn local_info(&self, mut info: ClientInfo) -> ClientInfo {
+        let offset = self.clock.offset.load(Ordering::Relaxed);
+        if offset != 0 {
+            let expires_at = util::systime_epoch(info.expires_at).saturating_sub(offset);
+            info.expires_at = util::to_systime(expires_at.max(0));
+        }
+        info
+    }
+
+    fn local(&self, state: State) -> State {
+        match state {
+            State::Reserved(info) => State::Reserved(self.local_info(info)),
+            State::Leased(info) => State::Leased(self.local_info(info)),
+            State::Probated(info) => State::Probated(self.local_info(info)),
+        }
     }
 }
 
@@ -235,7 +350,7 @@ impl Storage for PostgresDb {
             (IpAddr::V4(start), IpAddr::V4(end), IpAddr::V4(_network)) => {
                 let start_ip = u32::from(start) as i64;
                 let end_ip = u32::from(end) as i64;
-                let now = util::systime_epoch(SystemTime::now());
+                let now = self.now().await;
                 let (leased, _probate) = state.unwrap_or(IpState::Reserve).into();
 
                 Ok(util::update_next_expired(
@@ -245,13 +360,13 @@ impl Storage for PostgresDb {
                     start_ip,
                     end_ip,
                     &excluded.map(|ip| util::to_i64(*ip)).collect::<Vec<_>>(),
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     leased,
                 )
                 .await?)
             }
             (IpAddr::V6(start), IpAddr::V6(end), IpAddr::V6(_network)) => {
-                let now = util::systime_epoch(SystemTime::now());
+                let now = self.now().await;
                 let (leased, _probate) = state.unwrap_or(IpState::Reserve).into();
                 Ok(util_v6::update_next_expired(
                     &self.inner,
@@ -265,7 +380,7 @@ impl Storage for PostgresDb {
                             IpAddr::V4(_) => None,
                         })
                         .collect::<Vec<_>>(),
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     leased,
                 )
                 .await?)
@@ -297,6 +412,7 @@ impl Storage for PostgresDb {
                 debug!("no expired entries, finding start of range");
                 // TRANSACTION START
                 let mut conn = self.inner.begin().await?;
+                util::lock_allocation(&mut conn, start_ip).await?;
                 // we only use this IP to find what the next available should be
                 let ip = match util::max_in_range(&mut *conn, start_ip, end_ip).await? {
                     Some(State::Leased(cur) | State::Reserved(cur) | State::Probated(cur)) => {
@@ -323,7 +439,7 @@ impl Storage for PostgresDb {
                         u32::from(v4_ip) as i64,
                         u32::from(network) as i64,
                         &id,
-                        util::systime_epoch(expires_at),
+                        self.stored(expires_at),
                         state.map(|s| s.into()),
                     )
                     .await?;
@@ -341,6 +457,8 @@ impl Storage for PostgresDb {
                 let id = id.to_vec();
                 debug!("no expired v6 entries, finding start of range");
                 let mut conn = self.inner.begin().await?;
+                let key = u128::from(start);
+                util::lock_allocation(&mut conn, (key ^ (key >> 64)) as i64).await?;
                 // find the highest allocated address in the range, then step to the
                 // next available one; if the range is empty, use its start
                 let ip = match util_v6::max_in_range(
@@ -366,7 +484,7 @@ impl Storage for PostgresDb {
                         &util_v6::to_bytes(v6_ip),
                         &util_v6::to_bytes(network),
                         &id,
-                        util::systime_epoch(expires_at),
+                        self.stored(expires_at),
                         state.map(|s| s.into()),
                     )
                     .await?;
@@ -395,8 +513,8 @@ impl Storage for PostgresDb {
                 &self.inner,
                 u32::from(ip) as i64,
                 id,
-                util::systime_epoch(expires_at),
-                util::systime_epoch(SystemTime::now()),
+                self.stored(expires_at),
+                self.now().await,
                 lease,
                 probation,
             )
@@ -406,8 +524,8 @@ impl Storage for PostgresDb {
                 &self.inner,
                 &util_v6::to_bytes(ip),
                 id,
-                util::systime_epoch(expires_at),
-                util::systime_epoch(SystemTime::now()),
+                self.stored(expires_at),
+                self.now().await,
                 lease,
                 probation,
             )
@@ -431,8 +549,8 @@ impl Storage for PostgresDb {
                     &self.inner,
                     u32::from(ip) as i64,
                     id,
-                    util::systime_epoch(expires_at),
-                    util::systime_epoch(SystemTime::now()),
+                    self.stored(expires_at),
+                    self.now().await,
                     lease,
                     probation,
                     new_id,
@@ -444,8 +562,8 @@ impl Storage for PostgresDb {
                     &self.inner,
                     &util_v6::to_bytes(ip),
                     id,
-                    util::systime_epoch(expires_at),
-                    util::systime_epoch(SystemTime::now()),
+                    self.stored(expires_at),
+                    self.now().await,
                     lease,
                     probation,
                     new_id,
@@ -463,30 +581,31 @@ impl Storage for PostgresDb {
         expires_at: SystemTime,
     ) -> Result<Option<State>, Self::Error> {
         let (lease, probation) = state.into();
-        match ip {
+        let state = match ip {
             IpAddr::V4(ip) => {
                 util::update_ip(
                     &self.inner,
                     u32::from(ip) as i64,
                     id,
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     lease,
                     probation,
                 )
-                .await
+                .await?
             }
             IpAddr::V6(ip) => {
                 util_v6::update_ip(
                     &self.inner,
                     &util_v6::to_bytes(ip),
                     id,
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     lease,
                     probation,
                 )
-                .await
+                .await?
             }
-        }
+        };
+        Ok(state.map(|state| self.local(state)))
     }
 
     async fn insert(
@@ -501,7 +620,7 @@ impl Storage for PostgresDb {
             (IpAddr::V4(ip), IpAddr::V4(network)) => {
                 let ip = u32::from(ip) as i64;
                 let network = u32::from(network) as i64;
-                let expires_at = util::systime_epoch(expires_at);
+                let expires_at = self.stored(expires_at);
                 let state = state.map(|s| s.into());
                 util::insert(&self.inner, ip, network, id, expires_at, state).await
             }
@@ -511,7 +630,7 @@ impl Storage for PostgresDb {
                     &util_v6::to_bytes(ip),
                     &util_v6::to_bytes(network),
                     id,
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     state.map(|s| s.into()),
                 )
                 .await
@@ -521,27 +640,31 @@ impl Storage for PostgresDb {
     }
 
     async fn get(&self, ip: IpAddr) -> Result<Option<State>, Self::Error> {
-        match ip {
+        let state = match ip {
             IpAddr::V4(ip) => {
                 let ip = u32::from(ip) as i64;
-                util::find(&self.inner, ip).await
+                util::find(&self.inner, ip).await?
             }
-            IpAddr::V6(ip) => util_v6::find(&self.inner, &util_v6::to_bytes(ip)).await,
-        }
+            IpAddr::V6(ip) => util_v6::find(&self.inner, &util_v6::to_bytes(ip)).await?,
+        };
+        Ok(state.map(|state| self.local(state)))
     }
 
     async fn get_id(&self, id: &[u8]) -> Result<Option<IpAddr>, Self::Error> {
-        util::find_by_id(&self.inner, id, util::systime_epoch(SystemTime::now())).await
+        util::find_by_id(&self.inner, id, self.now().await).await
     }
 
     async fn get_id_v6(&self, id: &[u8]) -> Result<Option<IpAddr>, Self::Error> {
-        util_v6::find_by_id(&self.inner, id, util::systime_epoch(SystemTime::now())).await
+        util_v6::find_by_id(&self.inner, id, self.now().await).await
     }
 
     async fn get_pd(&self, prefix: IpAddr, prefix_len: u8) -> Result<Option<State>, Self::Error> {
         match prefix {
             IpAddr::V6(ip) => {
-                util_v6::find_pd(&self.inner, &util_v6::to_bytes(ip), prefix_len as i64).await
+                let state =
+                    util_v6::find_pd(&self.inner, &util_v6::to_bytes(ip), prefix_len as i64)
+                        .await?;
+                Ok(state.map(|state| self.local(state)))
             }
             IpAddr::V4(_) => Ok(None),
         }
@@ -564,7 +687,7 @@ impl Storage for PostgresDb {
                     prefix_len as i64,
                     &util_v6::to_bytes(net),
                     id,
-                    util::systime_epoch(expires_at),
+                    self.stored(expires_at),
                     state.map(|s| s.into()),
                 )
                 .await
@@ -592,8 +715,8 @@ impl Storage for PostgresDb {
                     prefix_len as i64,
                     &util_v6::to_bytes(net),
                     id,
-                    util::systime_epoch(expires_at),
-                    util::systime_epoch(SystemTime::now()),
+                    self.stored(expires_at),
+                    self.now().await,
                     state.map(|s| s.into()),
                 )
                 .await
@@ -619,7 +742,7 @@ impl Storage for PostgresDb {
         .bind(prefix_len as i64)
         .bind(util_v6::to_bytes(*range.start()).to_vec())
         .bind(util_v6::to_bytes(*range.end()).to_vec())
-        .bind(util::systime_epoch(SystemTime::now()))
+        .bind(self.now().await)
         .bind(id)
         .bind(limit as i64)
         .fetch_all(&self.inner)
@@ -634,7 +757,7 @@ impl Storage for PostgresDb {
     }
 
     async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error> {
-        util_v6::find_by_id_pd(&self.inner, id, util::systime_epoch(SystemTime::now())).await
+        util_v6::find_by_id_pd(&self.inner, id, self.now().await).await
     }
 
     async fn renew_pd(
@@ -651,8 +774,8 @@ impl Storage for PostgresDb {
                     &util_v6::to_bytes(ip),
                     prefix_len as i64,
                     id,
-                    util::systime_epoch(expires_at),
-                    util::systime_epoch(SystemTime::now()),
+                    self.stored(expires_at),
+                    self.now().await,
                 )
                 .await
             }
@@ -668,21 +791,24 @@ impl Storage for PostgresDb {
     ) -> Result<Option<ClientInfo>, Self::Error> {
         match prefix {
             IpAddr::V6(ip) => {
-                util_v6::release_pd(&self.inner, &util_v6::to_bytes(ip), prefix_len as i64, id)
-                    .await
+                let info =
+                    util_v6::release_pd(&self.inner, &util_v6::to_bytes(ip), prefix_len as i64, id)
+                        .await?;
+                Ok(info.map(|info| self.local_info(info)))
             }
             IpAddr::V4(_) => Ok(None),
         }
     }
 
     async fn release_ip(&self, ip: IpAddr, id: &[u8]) -> Result<Option<ClientInfo>, Self::Error> {
-        match ip {
+        let info = match ip {
             IpAddr::V4(ip) => {
                 let ip = u32::from(ip) as i64;
-                util::release_ip(&self.inner, ip, id).await
+                util::release_ip(&self.inner, ip, id).await?
             }
-            IpAddr::V6(ip) => util_v6::release_ip(&self.inner, &util_v6::to_bytes(ip), id).await,
-        }
+            IpAddr::V6(ip) => util_v6::release_ip(&self.inner, &util_v6::to_bytes(ip), id).await?,
+        };
+        Ok(info.map(|info| self.local_info(info)))
     }
 
     async fn delete(&self, ip: IpAddr) -> Result<(), Self::Error> {
@@ -708,14 +834,15 @@ impl Storage for PostgresDb {
         range: RangeInclusive<Ipv4Addr>,
         id: &[u8],
     ) -> Result<Vec<State>, Self::Error> {
-        util::held_in_range(
+        let held = util::held_in_range(
             &self.inner,
             u32::from(*range.start()) as i64,
             u32::from(*range.end()) as i64,
             id,
-            util::systime_epoch(SystemTime::now()),
+            self.now().await,
         )
-        .await
+        .await?;
+        Ok(held.into_iter().map(|state| self.local(state)).collect())
     }
 
     async fn release_others(
@@ -734,7 +861,7 @@ impl Storage for PostgresDb {
             id,
             u32::from(keep) as i64,
             leases,
-            util::systime_epoch(SystemTime::now()),
+            self.now().await,
         )
         .await
     }
@@ -751,17 +878,12 @@ impl Storage for PostgresDb {
         &self,
         limit: usize,
     ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, Self::Error> {
-        util::take_stale_dns_records(
-            &self.inner,
-            limit as i64,
-            util::systime_epoch(SystemTime::now()),
-        )
-        .await
+        util::take_stale_dns_records(&self.inner, limit as i64, self.now().await).await
     }
 
     async fn count(&self, state: IpState) -> Result<usize, Self::Error> {
         let (lease, probation) = state.into();
-        let now = util::systime_epoch(SystemTime::now());
+        let now = self.now().await;
         // count both v4 and v6 bindings
         let v4 = util::count(&self.inner, lease, probation, now).await?;
         let v6 = util_v6::count(&self.inner, lease, probation, now).await?;
@@ -771,7 +893,7 @@ impl Storage for PostgresDb {
     async fn select_all(&self) -> Result<Vec<State>, Self::Error> {
         let mut all = util::select_all(&self.inner).await?;
         all.extend(util_v6::select_all(&self.inner).await?);
-        Ok(all)
+        Ok(all.into_iter().map(|state| self.local(state)).collect())
     }
 
     async fn insert_operation(&self, op: &OperationRecord) -> Result<(), Self::Error> {
@@ -1029,28 +1151,60 @@ impl Storage for PostgresDb {
         }))
     }
 
-    async fn list_config_candidates(&self) -> Result<Vec<ConfigCandidateRecord>, Self::Error> {
-        let rows = sqlx::query!(
-            r#"SELECT candidate_id AS "candidate_id!", status AS "status!",
-                      document AS "document!", message AS "message?",
-                      validation AS "validation?", created_at AS "created_at!",
-                      activated_at AS "activated_at?"
-               FROM config_candidates ORDER BY created_at DESC"#
+    async fn list_config_candidates(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize), Self::Error> {
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<i64>,
+        );
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config_candidates")
+            .fetch_one(&self.inner)
+            .await?;
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT candidate_id, status, message, validation, created_at, activated_at \
+             FROM config_candidates ORDER BY created_at DESC, candidate_id DESC \
+             LIMIT $1 OFFSET $2",
         )
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
         .fetch_all(&self.inner)
         .await?;
-        Ok(rows
+        let page = rows
             .into_iter()
-            .map(|r| ConfigCandidateRecord {
-                candidate_id: r.candidate_id,
-                status: r.status,
-                document: r.document,
-                message: r.message,
-                validation: r.validation,
-                created_at: util::to_systime(r.created_at),
-                activated_at: r.activated_at.map(util::to_systime),
-            })
-            .collect())
+            .map(
+                |(candidate_id, status, message, validation, created_at, activated_at)| {
+                    ConfigCandidateRecord {
+                        candidate_id,
+                        status,
+                        document: String::new(),
+                        message,
+                        validation,
+                        created_at: util::to_systime(created_at),
+                        activated_at: activated_at.map(util::to_systime),
+                    }
+                },
+            )
+            .collect();
+        Ok((page, total as usize))
+    }
+
+    async fn prune_config_candidates(&self, keep: usize) -> Result<usize, Self::Error> {
+        let deleted = sqlx::query(
+            "DELETE FROM config_candidates WHERE candidate_id IN ( \
+                 SELECT candidate_id FROM config_candidates WHERE activated_at IS NULL \
+                 ORDER BY created_at DESC, candidate_id DESC OFFSET $1)",
+        )
+        .bind(i64::try_from(keep).unwrap_or(i64::MAX))
+        .execute(&self.inner)
+        .await?;
+        Ok(deleted.rows_affected() as usize)
     }
 
     async fn active_config_candidate(&self) -> Result<Option<ConfigCandidateRecord>, Self::Error> {
@@ -1134,6 +1288,21 @@ mod util {
             IpAddr::V4(ip) => u32::from(ip) as i64,
             IpAddr::V6(_) => panic!("v6 address in the v4 lease table"),
         }
+    }
+
+    /// Wait for other allocations of new addresses from the range identified by
+    /// `key` to be committed. Without this they all find the same next address
+    /// and all but one fail. Released at the end of the transaction. Ranges that
+    /// share a key only wait for each other needlessly.
+    pub async fn lock_allocation(
+        conn: &mut sqlx::PgConnection,
+        key: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key)
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 
     /// Rows read per query while looking for a gap in a range.
@@ -2287,6 +2456,70 @@ mod conformance {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn clocks_a_second_apart_agree() {
+        let clock = DbClock::new();
+        for (measured, used) in [(0, 0), (1, 0), (-1, 0), (90, 90), (-90, -90), (1, 0)] {
+            clock.set(measured);
+            assert_eq!(clock.offset.load(Ordering::Relaxed), used, "{measured}");
+        }
+    }
+
+    /// Two servers whose clocks differ by ten minutes agree on what has expired.
+    #[tokio::test]
+    async fn leases_expire_by_the_clock_of_the_database() -> Result<(), sqlx::Error> {
+        let db = PostgresDb::new_test().await?;
+        let (ip, net) = ("10.0.0.5".parse().unwrap(), "10.0.0.0".parse().unwrap());
+        let in_five_minutes = util::to_systime(util::systime_epoch(SystemTime::now()) + 300);
+        db.insert(ip, net, b"a", in_five_minutes, Some(IpState::Lease))
+            .await?;
+
+        // our clock is behind the database's: the lease has expired by then
+        db.clock.set(600);
+        assert_eq!(db.get_id(b"a").await?, None);
+        // and what is written now is in the time of the database
+        assert!(
+            db.update_expired(ip, Some(IpState::Lease), b"b", in_five_minutes)
+                .await?
+        );
+        assert_eq!(db.get_id(b"b").await?, Some(ip));
+        let read = db.get(ip).await?.unwrap();
+        assert_eq!(read.as_ref().expires_at(), in_five_minutes);
+        let stored: i64 = sqlx::query_scalar("SELECT expires_at FROM leases")
+            .fetch_one(&db.inner)
+            .await?;
+        assert_eq!(stored, util::systime_epoch(in_five_minutes) + 600);
+        Ok(())
+    }
+
+    /// Clients that need a new address at the same moment all get one at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_allocations_need_no_retries() -> Result<(), sqlx::Error> {
+        let db = PostgresDb::new_test().await?;
+        for (start, end, net) in [
+            ("10.0.0.1", "10.0.0.254", "10.0.0.0"),
+            ("2001:db8::1", "2001:db8::ff", "2001:db8::"),
+        ] {
+            let range: RangeInclusive<IpAddr> = start.parse().unwrap()..=end.parse().unwrap();
+            let net = net.parse().unwrap();
+            let expires_at = SystemTime::now() + std::time::Duration::from_secs(60);
+            let mut tasks = tokio::task::JoinSet::new();
+            for id in 0u8..40 {
+                let (db, range) = (db.clone(), range.clone());
+                tasks.spawn(async move {
+                    db.insert_max_in_range(range, &HashSet::new(), net, &[id], expires_at, None)
+                        .await
+                });
+            }
+            let mut seen = HashSet::new();
+            while let Some(ip) = tasks.join_next().await {
+                assert!(seen.insert(ip.unwrap()?.unwrap()));
+            }
+            assert_eq!(seen.len(), 40);
+        }
+        Ok(())
+    }
 
     #[test]
     fn remote_plaintext_links_are_recognized() {

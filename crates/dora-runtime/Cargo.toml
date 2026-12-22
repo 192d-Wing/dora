@@ -21,4 +21,3 @@ ip-manager = { path = "../libs/ip-manager", default-features = false }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-dotenv = { package = "dotenvy", version = "0.15.7" }

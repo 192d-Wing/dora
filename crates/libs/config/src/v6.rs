@@ -442,6 +442,28 @@ impl PdPool {
     }
 }
 
+/// Delegations are told apart by address and length, so pools that overlap must
+/// use the same length: otherwise a prefix could be delegated to one client and
+/// a part of it to another.
+fn check_pd_pools(networks: &HashMap<Ipv6Net, Network>) -> Result<()> {
+    let pools: Vec<_> = networks.values().flat_map(Network::pd_pools).collect();
+    for (i, a) in pools.iter().enumerate() {
+        for b in &pools[i + 1..] {
+            let overlap = a.prefix.contains(&b.prefix) || b.prefix.contains(&a.prefix);
+            if overlap && a.delegated_len != b.delegated_len {
+                bail!(
+                    "pd_pools {} and {} overlap but have different delegated_len ({} and {})",
+                    a.prefix,
+                    b.prefix,
+                    a.delegated_len,
+                    b.delegated_len
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A preferred lifetime greater than the valid lifetime produces a wire-invalid
 /// IAADDR/IAPREFIX that clients MUST discard (RFC 8415 §21.6). Reject it in config.
 fn check_lifetimes(what: &str, preferred: LeaseTime, valid: LeaseTime) -> Result<()> {
@@ -733,6 +755,8 @@ impl TryFrom<wire::v6::Config> for Config {
             })
             .collect::<Result<_, anyhow::Error>>()?;
 
+        check_pd_pools(&networks)?;
+
         let client_classes = if cfg.client_classes.is_empty() {
             None
         } else {
@@ -947,6 +971,34 @@ v6:
             format!("{err:#}").contains("delegated_len"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// overlapping pools could delegate a prefix and a part of it
+    #[test]
+    fn overlapping_pd_pools_need_the_same_delegated_len() {
+        let parse = |other: &str, len: u8| {
+            Config::new(format!(
+                r#"
+v4:
+  networks: {{}}
+v6:
+  server_id: {{ type: UUID, identifier: "451c810bf191a92abf3768dd1ed61f3a", persist: false }}
+  networks:
+    2001:db8:1::/64:
+      config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 1800 }} }}
+      pd_pools:
+        - {{ prefix: 2001:db8:8000::/40, delegated_len: 56 }}
+    2001:db8:2::/64:
+      config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 1800 }} }}
+      pd_pools:
+        - {{ prefix: "{other}", delegated_len: {len} }}
+"#
+            ))
+        };
+        parse("2001:db8:8000::/48", 56).unwrap();
+        parse("2001:db8:9000::/48", 64).unwrap();
+        let err = parse("2001:db8:8000::/48", 64).unwrap_err();
+        assert!(format!("{err:#}").contains("overlap"), "{err:#}");
     }
 
     /// a pd_pool delegating full /128 prefixes must be rejected (collides with IA_NA)

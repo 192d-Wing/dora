@@ -3,4 +3,7 @@
 # default features and enables only PostgreSQL, so `rsa` is not present in the
 # resolved build graph (`cargo tree -i rsa` is empty). Remove this exception
 # when SQLx stops locking the optional driver or the upstream advisory is fixed.
-ignore = ["RUSTSEC-2023-0071"]
+#
+# RUSTSEC-2026-0459 is the same for SQLx's optional SQLite driver
+# (`libsqlite3-sys`): `cargo tree -i libsqlite3-sys` is empty.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"]

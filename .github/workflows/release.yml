@@ -125,6 +125,12 @@ jobs:
     name: Publish multi-arch manifest (${{ matrix.service }})
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # to sign the attestation
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -171,4 +177,16 @@ jobs:
             $(printf '${{ env.IMAGE_PREFIX }}-${{ matrix.service }}@sha256:%s ' *)
 
       - name: Inspect published image
-        run: docker buildx imagetools inspect ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ steps.meta.outputs.version }}
+        id: inspect
+        run: |
+          image="${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ steps.meta.outputs.version }}"
+          docker buildx imagetools inspect "$image"
+          digest=$(docker buildx imagetools inspect "$image" --format '{{ .Manifest.Digest }}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # who built the image from which commit; see docs/docker.md
+      - name: Attest provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}
+          subject-digest: ${{ steps.inspect.outputs.digest }}

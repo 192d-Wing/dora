@@ -15,11 +15,11 @@ app.kubernetes.io/name: {{ .name }}
 {{- end -}}
 
 {{- define "dora.image" -}}
-{{ .root.Values.image.registry }}/{{ .image }}:{{ .root.Values.image.tag }}
+{{ .root.Values.image.registry }}/{{ .image }}:{{ .root.Values.image.tag | default .root.Chart.AppVersion }}
 {{- end -}}
 
 {{- define "dora.migrateImage" -}}
-{{ .Values.image.registry }}/{{ .Values.image.migrate }}:{{ .Values.image.tag }}
+{{ .Values.image.registry }}/{{ .Values.image.migrate }}:{{ .Values.image.tag | default .Chart.AppVersion }}
 {{- end -}}
 
 {{/* The DHCP servers stay root for the port below 1024 and raw sockets, but

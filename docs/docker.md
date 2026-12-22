@@ -59,6 +59,17 @@ docker run -it --rm --init --net=host \
 For a quick local Postgres you can run one in a container first, e.g.
 `docker run --rm -e POSTGRES_USER=dora -e POSTGRES_PASSWORD=dora -e POSTGRES_DB=dora -p 5432:5432 postgres:16`.
 
+## Verifying published images
+
+The images on `ghcr.io/192d-wing` have a signed statement of the commit and
+workflow they were built from. To check it:
+
+```sh
+gh attestation verify oci://ghcr.io/192d-wing/usg-dora-v4:<version> --repo 192d-Wing/dora
+```
+
+This works for images published after 0.8.2.
+
 ## The embedded image
 
 `usg-dora-embedded` needs no Postgres and no migrate step: it keeps its lease

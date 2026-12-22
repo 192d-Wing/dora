@@ -24,7 +24,7 @@ use dora_core::{
     tokio::{self, task::JoinHandle},
     tracing::*,
 };
-use dora_runtime::{Shared, bootstrap_with, build_runtime, flatten, shutdown_signal};
+use dora_runtime::{Shared, bootstrap_with, build_runtime, flatten, run, shutdown_signal};
 use external_api::{ExternalApi, Health};
 use ip_manager::{
     redb::{RedbDb, RedbOptions, SyncMode},
@@ -71,30 +71,20 @@ impl EmbeddedCli {
 }
 
 fn main() -> Result<()> {
-    // Load `.env` BEFORE clap parses: the `env` attributes read the process
-    // environment at parse time, and dotenvy never overrides a variable that is
-    // already set, so an explicit environment still wins (#64). The outcome is
-    // logged once tracing is up.
-    let dotenv = dotenv::dotenv();
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let cli = EmbeddedCli::parse_embedded();
     let trace_config = trace::Config::parse(&cli.base.dora_log)?;
     // not `cli`: the database URL in it may hold a password
     debug!(?trace_config);
     match dotenv {
-        Ok(path) => debug!(?path, ".env loaded"),
+        Ok(()) => info!("loaded .env from the current directory"),
         Err(err) => debug!(?err, ".env file not loaded"),
     }
 
     let rt = build_runtime(&cli.base)?;
-    rt.block_on(async move {
-        match tokio::spawn(async move { start(cli).await }).await {
-            Err(err) => error!(?err, "failed to start server"),
-            Ok(Err(err)) => error!(?err, "exited with error"),
-            Ok(_) => debug!("exiting..."),
-        }
-    });
-
-    Ok(())
+    rt.block_on(run(start(cli)))
 }
 
 async fn start(cli: EmbeddedCli) -> Result<()> {
@@ -218,8 +208,5 @@ async fn start(cli: EmbeddedCli) -> Result<()> {
     for handle in servers {
         flatten(handle).await?;
     }
-    if let Err(err) = api_guard.await {
-        error!(?err, "error waiting for web server API");
-    }
-    Ok(())
+    flatten(api_guard).await
 }

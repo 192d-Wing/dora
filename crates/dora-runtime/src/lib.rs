@@ -11,10 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use config::{
-    DhcpConfig,
-    reservations::{RuntimeReservation, RuntimeReservations},
-};
+use config::{DhcpConfig, reservations::RuntimeReservations};
 use dora_core::{
     config::cli,
     mode::{ServerMode, SharedMode},
@@ -124,7 +121,9 @@ pub async fn bootstrap_with<S: Storage>(config: &cli::Config, store: S) -> Resul
     // (and persists them) and the DHCP datapath reads them, overriding config
     // reservations and the pool. Warm the in-memory store from the database.
     let reservations = RuntimeReservations::new();
-    load_reservations(&ip_mgr, &reservations).await;
+    if let Err(err) = ip_mgr.load_reservations(&reservations).await {
+        error!(?err, "failed to load runtime reservations from database");
+    }
 
     Ok(Shared {
         dhcp_cfg,
@@ -135,49 +134,13 @@ pub async fn bootstrap_with<S: Storage>(config: &cli::Config, store: S) -> Resul
     })
 }
 
-/// How often the DHCP servers re-read the API-managed state (mode + runtime
+/// How often the services re-read the API-managed state (mode + runtime
 /// reservations) from the database into their in-memory handles.
 const STATE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Reload the runtime reservations from the database into the in-memory store,
-/// replacing its contents. Best-effort: a database error is logged and the
-/// previous contents are kept.
-async fn load_reservations<S: Storage>(ip_mgr: &IpManager<S>, reservations: &RuntimeReservations) {
-    match ip_mgr.list_reservations().await {
-        Ok(records) => {
-            let loaded: Vec<_> = records
-                .iter()
-                .filter_map(|r| {
-                    match RuntimeReservation::from_parts(
-                        &r.family,
-                        &r.ip,
-                        r.prefix.as_deref(),
-                        r.network.clone(),
-                        &r.match_json,
-                        r.options_json.as_deref(),
-                        r.class.clone(),
-                        // out-of-range (negative / >u32) degrades to the default
-                        // lease rather than a wrapped value
-                        r.lease_time.and_then(|l| u32::try_from(l).ok()),
-                    ) {
-                        Ok(res) => Some(res),
-                        Err(err) => {
-                            warn!(?err, ip = %r.ip, "skipping malformed runtime reservation");
-                            None
-                        }
-                    }
-                })
-                .collect();
-            debug!(count = loaded.len(), "loaded runtime reservations");
-            reservations.load(loaded);
-        }
-        Err(err) => error!(?err, "failed to load runtime reservations from database"),
-    }
-}
-
-/// Spawn a background task that keeps a DHCP server's in-memory state converged
-/// with the database, so changes made through the (separate-process) management
-/// API take effect without a restart. Every [`STATE_REFRESH_INTERVAL`] it
+/// Spawn a background task that keeps a service's in-memory state converged with
+/// the database, so changes made through the management API (a separate process,
+/// possibly with several replicas) take effect without a restart. Every [`STATE_REFRESH_INTERVAL`] it
 /// re-reads the server mode and the runtime reservations. Stops when the shared
 /// token is cancelled.
 pub fn spawn_state_refresher<S: Storage>(shared: &Shared<S>) -> JoinHandle<()> {
@@ -188,20 +151,45 @@ pub fn spawn_state_refresher<S: Storage>(shared: &Shared<S>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(STATE_REFRESH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut stored = mode.get();
         loop {
             tokio::select! {
                 _ = token.cancelled() => break,
                 _ = ticker.tick() => {
                     match ip_mgr.get_server_mode().await {
-                        Ok(Some(s)) => mode.set(ServerMode::from_db_str(&s)),
+                        // a shutdown of this process is final and only known here
+                        // (the database says "drain"), see the API's `shutdown`
+                        Ok(Some(_)) if mode.get() == ServerMode::ShuttingDown
+                            && stored != ServerMode::ShuttingDown => {}
+                        Ok(Some(s)) => {
+                            stored = ServerMode::from_db_str(&s);
+                            mode.set(stored);
+                        }
                         Ok(None) => {}
                         Err(err) => warn!(?err, "server mode refresh failed"),
                     }
-                    load_reservations(&ip_mgr, &reservations).await;
+                    if let Err(err) = ip_mgr.load_reservations(&reservations).await {
+                        error!(?err, "failed to load runtime reservations from database");
+                    }
                 }
             }
         }
     })
+}
+
+/// Run a service to its end on a worker thread, logging why it stopped. An error
+/// must reach the caller of `main`: a supervisor such as systemd only restarts a
+/// service that failed.
+pub async fn run<F>(service: F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let result = flatten(tokio::spawn(service)).await;
+    match &result {
+        Ok(()) => debug!("exiting..."),
+        Err(err) => error!(?err, "exited with error"),
+    }
+    result
 }
 
 /// Resolve on either Ctrl-C or a cancellation of the shared token (e.g. another

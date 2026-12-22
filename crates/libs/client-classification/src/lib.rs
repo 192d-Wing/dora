@@ -709,6 +709,22 @@ mod tests {
     use std::{collections::HashMap, net::Ipv4Addr};
 
     #[test]
+    fn trailing_text_is_an_error() {
+        for ok in ["1 == 1", " 1 == 1 ", "pkt4.mac == 0x010203040506"] {
+            assert!(ast::parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "1 == 1 &&& 2 == 3",
+            "1 == 1 2 == 3",
+            "1 == 1 && 2 == 3",
+            "member('a') andd member('b')",
+        ] {
+            assert!(ast::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn test_text_foo() {
         let args = Args {
             chaddr: "001122334455".as_bytes(),
