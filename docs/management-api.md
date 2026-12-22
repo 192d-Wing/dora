@@ -42,7 +42,10 @@ provides the client-CA bundle.
 | `--external-api-tls-reload-secs` / `EXTERNAL_API_TLS_RELOAD_SECS` | how often to re-read the files (default 30) |
 
 - TLS is enabled when **both** cert and key are set; otherwise the API serves
-  plaintext (the default for local/dev, intended behind a terminating proxy).
+  plaintext (the default for local/dev, intended behind a terminating proxy) and
+  logs a warning if the address is not a loopback one.
+- The listener accepts up to 1024 connections at once, with or without TLS, and
+  requests are authenticated before their body is read.
 - **Key exchange.** ML-KEM-1024 is preferred (SecP384r1MLKEM1024, then
   MLKEM1024). Clients without it negotiate P-384, X25519 or P-256;
   X25519MLKEM768 is not accepted.

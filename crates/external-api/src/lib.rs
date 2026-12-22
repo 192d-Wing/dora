@@ -255,15 +255,19 @@ impl<S: Storage> ExternalApi<S> {
                 let state = tls::TlsState::load(tls_cfg)?;
                 tokio::spawn(tls::reload_task(state.clone(), token.clone()));
                 tracing::debug!(%addr, "external API listening (TLS)");
-                tls::serve(tcp, state, service, token).await?;
+                tls::serve(tcp, Some(state), service, token).await?;
             }
             None => {
                 tracing::debug!(%addr, "external API listening (plaintext)");
-                axum::serve(tcp, service)
-                    .with_graceful_shutdown(async move {
-                        token.cancelled().await;
-                    })
-                    .await?;
+                if !addr.ip().is_loopback() {
+                    tracing::warn!(
+                        %addr,
+                        "management API serves plaintext HTTP on a non-loopback address: \
+                         bearer tokens can be read on the network. Set \
+                         --external-api-tls-cert and --external-api-tls-key"
+                    );
+                }
+                tls::serve(tcp, None, service, token).await?;
             }
         }
         Ok(())
@@ -323,7 +327,8 @@ fn api_router<S: Storage>(
     // Bytes extractors cannot be used to force unbounded request buffering.
     const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
-    Router::new()
+    // no authentication: these take no body and expose nothing sensitive
+    let public = Router::new()
         .route("/health", routing::get(handlers::health))
         .route("/ready", routing::get(handlers::ready))
         .route("/openapi.json", routing::get(handlers::openapi_json))
@@ -335,7 +340,9 @@ fn api_router<S: Storage>(
         .route(
             "/docs/swagger-ui.css",
             routing::get(handlers::swagger_ui_css),
-        )
+        );
+
+    let protected = Router::new()
         .route("/v1/server", routing::get(handlers::server_info))
         .route(
             "/v1/metrics/summary",
@@ -417,6 +424,24 @@ fn api_router<S: Storage>(
             "/v1/actions/trigger-ddns-update",
             routing::post(handlers::trigger_ddns::<S>),
         )
+        // The handlers authorize too (some require mTLS), but only once their
+        // extractors have run: without this, anyone could have request bodies
+        // buffered in memory.
+        .route_layer(axum::middleware::from_fn({
+            let auth = auth.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let authorized = handlers::authorize(request.headers(), &auth);
+                async move {
+                    match authorized {
+                        Ok(()) => next.run(request).await,
+                        Err(err) => axum::response::IntoResponse::into_response(err),
+                    }
+                }
+            }
+        }));
+
+    public
+        .merge(protected)
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
@@ -4920,11 +4945,58 @@ v4:
         let tls_state = crate::tls::TlsState::load(tls)?;
         let sd = token.clone();
         tokio::spawn(async move {
-            if let Err(err) = crate::tls::serve(listener, tls_state, app, sd).await {
+            if let Err(err) = crate::tls::serve(listener, Some(tls_state), app, sd).await {
                 tracing::error!(?err, "test TLS API returned error");
             }
         });
         Ok((addr, token))
+    }
+
+    /// An unauthenticated request is refused from its head alone: the server
+    /// must not wait for (and buffer) the body first.
+    #[tokio::test]
+    async fn test_unauthorized_request_is_refused_before_its_body() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = api_router::<TestStore>(
+            models::blank_health(),
+            ApiState {
+                started_at: SystemTime::now(),
+            },
+            ApiAuth::bearer("secret"),
+            Arc::new(DhcpConfig::default()),
+            Arc::new(IpManager::new(new_test_store().await?)?),
+            SharedMode::default(),
+            RuntimeReservations::new(),
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let token = CancellationToken::new();
+        let server = tokio::spawn(crate::tls::serve(listener, None, app, token.clone()));
+
+        for path in [
+            "/v1/actions/create-reservation",
+            "/v1/actions/release-lease",
+        ] {
+            let mut conn = tokio::net::TcpStream::connect(addr).await?;
+            // the announced body is never sent
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+                 content-length: 1000000\r\n\r\n"
+            );
+            conn.write_all(head.as_bytes()).await?;
+            let mut buf = [0; 12];
+            tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf)).await??;
+            assert_eq!(&buf, b"HTTP/1.1 401", "{path}");
+        }
+
+        // the public routes stay public over the same listener
+        let resp = reqwest::get(format!("http://{addr}/openapi.json")).await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(15), server).await???;
+        Ok(())
     }
 
     // TLS termination: the API is reachable over HTTPS with the server cert.
