@@ -83,3 +83,20 @@ docker run -it --rm --init --net=host \
 
 The data dir must be on persistent storage: it *is* the lease database. See
 [embedded.md](./embedded.md).
+
+## Privileges
+
+Started without flags, a server runs as the owner of the data dir instead of
+root, and keeps only these capabilities, if the container has them:
+
+| Capability | For | Granted by default |
+| --- | --- | --- |
+| `NET_BIND_SERVICE` | UDP ports 67 and 547 | Docker, Podman |
+| `NET_RAW` | probing addresses before offering them (some hosts) | Docker |
+| `NET_ADMIN` | replying to clients on the local network that have no address yet | no |
+
+It keeps running as root, with a warning, if that user can't read `config.yaml`
+or the runtime doesn't let it switch. `-e DORA_RUN_AS_ROOT=1` turns this off, for
+example for a TLS key that only root can read. Started with flags, the server
+runs as the container's user, so restrict it there (`--cap-drop=ALL --cap-add=…`),
+as the Helm chart does.

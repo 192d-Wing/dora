@@ -22,7 +22,34 @@ app.kubernetes.io/name: {{ .name }}
 {{ .Values.image.registry }}/{{ .Values.image.migrate }}:{{ .Values.image.tag }}
 {{- end -}}
 
+{{/* The DHCP servers stay root for the port below 1024 and raw sockets, but
+     with nothing else that root can do */}}
+{{- define "dora.dhcpSecurityContext" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+    add: [NET_BIND_SERVICE, NET_RAW]
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+
+{{- define "dora.unprivilegedSecurityContext" -}}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+
 {{- define "dora.databaseUrl" -}}
+{{- if or (not .Values.db.password) (eq (toString .Values.db.password) "CHANGE_ME") -}}
+{{- fail "set db.password to a strong password" -}}
+{{- end -}}
 postgres://{{ .Values.db.user }}:{{ .Values.db.password | urlquery }}@usg-dora-db:5432/{{ .Values.db.name }}
 {{- if .Values.db.tls.secretName -}}
 ?sslmode=verify-full&sslrootcert=/etc/dora-db-tls/ca.crt
@@ -64,6 +91,7 @@ postgres://{{ .Values.db.user }}:{{ .Values.db.password | urlquery }}@usg-dora-d
 {{- define "dora.initMigrate" -}}
 - name: migrate
   image: {{ include "dora.migrateImage" . }}
+  {{- include "dora.unprivilegedSecurityContext" . | nindent 2 }}
   args: ["--dora-log", "info"]
   env:
     - name: DATABASE_URL

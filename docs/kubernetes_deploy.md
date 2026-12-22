@@ -65,8 +65,12 @@ db:
   password: "<a strong password>"
 ```
 
-The chart builds `DATABASE_URL` automatically from `db.user`, `db.password`, and
-`db.name`.
+The chart refuses to render without one. It builds `DATABASE_URL` automatically
+from `db.user`, `db.password`, and `db.name`. A `NetworkPolicy` lets only the dora
+pods connect to the database.
+
+> PostgreSQL sets the password when it creates its data directory. To change it
+> later, also run `ALTER USER dora PASSWORD '…'` in the database.
 
 Create a Secret with a certificate for PostgreSQL, valid for the DNS name
 `usg-dora-db`, together with its CA (cert-manager produces this layout):
@@ -221,13 +225,22 @@ VIP, in a Secret with `tls.crt` and `tls.key`:
 api:
   tls:
     secretName: dora-api-tls
-    clientCa: true   # optional: accept client certificates issued by ca.crt
+    clientCa: true   # optional: accept client certificates issued by ca.crt,
+                     # and require one for every change
 ```
 
 For production prefer **mTLS** by adding the client CA as `ca.crt` to the Secret
 and setting `clientCa` (see [management-api.md](./management-api.md)). The chart
 refuses to render without a certificate unless you set `api.allowPlaintext: true`,
 which exposes the bearer token on the network.
+
+## Pod privileges
+
+The API and migration pods run as an unprivileged user without capabilities. The
+DHCP servers run as root for ports 67 and 547, with only `NET_BIND_SERVICE` and
+`NET_RAW`. In a namespace that enforces Pod Security Standards they need the
+`privileged` level because of `NET_RAW`. The DHCP config is stored in a `Secret`
+(`dora-config`), since it contains the TSIG keys.
 
 ## Upgrading
 

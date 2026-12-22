@@ -26,7 +26,9 @@ bgp:
   advertiseLabel: ""
 
 db:
-  password: "CHANGE_ME"
+  # -- Required. Better passed with `--set-file` or from an encrypted values file
+  # than committed.
+  password: ""
   user: dora
   name: dora
   storageClass: ""
@@ -47,6 +49,7 @@ api:
     # (and `ca.crt` when `clientCa` is set). Renewals are picked up while running.
     secretName: ""
     # -- Also accept client certificates (mTLS) issued by the Secret's `ca.crt`.
+    # Every change then requires one; the bearer token only reads.
     clientCa: false
   # -- Serve the management API over plain HTTP. Bearer tokens can then be read
   # on the network between the clients and the VIP.
