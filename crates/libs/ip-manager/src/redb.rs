@@ -837,13 +837,14 @@ fn delete_in<K: AddrKey>(txn: &WriteTransaction, ip: IpAddr) -> Result<Txn<()>> 
     Ok(Txn::Commit(()))
 }
 
-/// Lowest address in `range` that is expired or already owned by `id`; the
+/// Lowest non-excluded address in `range` that is expired or owned by `id`; the
 /// id match is range-bounded on purpose so a client's binding in another range
 /// is left alone. `probation` is always cleared (Postgres parity); `network`
 /// is left untouched.
 fn next_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     range: RangeInclusive<IpAddr>,
+    exclusions: &HashSet<IpAddr>,
     id: &[u8],
     expires_at: SystemTime,
     state: Option<IpState>,
@@ -856,9 +857,13 @@ fn next_expired_in<K: AddrKey>(
         let mut found = None;
         for item in table.range::<K::SelfType<'static>>(start..=end)? {
             let (k, v) = item?;
+            let ip = K::ip_of(k.value());
+            if exclusions.contains(&ip) {
+                continue;
+            }
             let rec: LeaseRec = decode("leases", v.value())?;
             if rec.is_expired(now) || rec.owned_by(id) {
-                found = Some((K::ip_of(k.value()), rec));
+                found = Some((ip, rec));
                 break;
             }
         }
@@ -1156,6 +1161,39 @@ impl Storage for RedbDb {
         .await
     }
 
+    async fn taken_pds(
+        &self,
+        range: RangeInclusive<Ipv6Addr>,
+        prefix_len: u8,
+        id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Ipv6Addr>> {
+        let id = id.to_vec();
+        self.with_read(move |txn| {
+            let table = txn.open_table(LEASES_PD)?;
+            let now = now_epoch();
+            let mut taken = Vec::new();
+            for item in
+                table.range((range.start().octets(), 0)..=(range.end().octets(), u8::MAX))?
+            {
+                let (k, v) = item?;
+                let (addr, len) = k.value();
+                if len != prefix_len {
+                    continue;
+                }
+                let rec: LeaseRec = decode("leases_v6_pd", v.value())?;
+                if !(rec.is_expired(now) || rec.owned_by(&id)) {
+                    taken.push(Ipv6Addr::from(addr));
+                    if taken.len() == limit {
+                        break;
+                    }
+                }
+            }
+            Ok(taken)
+        })
+        .await
+    }
+
     async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>> {
         let id = id.to_vec();
         self.with_read(move |txn| {
@@ -1256,6 +1294,7 @@ impl Storage for RedbDb {
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
+        exclusions: &HashSet<IpAddr>,
         _network: IpAddr,
         id: &[u8],
         expires_at: SystemTime,
@@ -1267,10 +1306,16 @@ impl Storage for RedbDb {
             "next_expired: range bounds must be the same family"
         );
         let id = id.to_vec();
+        let exclusions = exclusions.clone();
         self.with_write(move |txn| {
             let start = *range.start();
             by_family!(start, |K| next_expired_in::<K>(
-                txn, range, &id, expires_at, state
+                txn,
+                range,
+                &exclusions,
+                &id,
+                expires_at,
+                state
             ))
         })
         .await
@@ -1706,7 +1751,7 @@ mod redb_tests {
             handles.push(tokio::spawn(async move {
                 let id = i.to_be_bytes();
                 if let Some(ip) = db
-                    .next_expired(range.clone(), net, &id, exp, Some(IpState::Reserve))
+                    .next_expired(range.clone(), &excl, net, &id, exp, Some(IpState::Reserve))
                     .await?
                 {
                     return Ok::<_, RedbError>(ip);

@@ -15,6 +15,7 @@ register_derive = { path = "../../libs/register_derive" }
 # dev-dependency below (`ip_manager::testing`).
 ip-manager = { path = "../../libs/ip-manager", default-features = false }
 
+ipnet = { workspace = true }
 # needed directly because `#[instrument]` expands to absolute `::tracing::` paths
 tracing = { workspace = true }
 

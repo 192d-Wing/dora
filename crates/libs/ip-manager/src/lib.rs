@@ -15,6 +15,7 @@
 use icmp_ping::{Icmpv4, Icmpv6, Listener, NeighborSolicitor, PingReply};
 
 use async_trait::async_trait;
+use ipnet::Ipv6Net;
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
 
@@ -40,7 +41,7 @@ pub use pool::{NetworkParams, Pool};
 
 use core::fmt;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, Ipv6Addr},
     ops::RangeInclusive,
     sync::{
@@ -152,6 +153,15 @@ pub trait Storage: Send + Sync + 'static {
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<bool, Self::Error>;
+    /// Up to `limit` prefixes of length `prefix_len` based in `range` that are
+    /// unexpired and held by a client other than `id`, in ascending order.
+    async fn taken_pds(
+        &self,
+        range: RangeInclusive<Ipv6Addr>,
+        prefix_len: u8,
+        id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Ipv6Addr>, Self::Error>;
     /// look up a client's delegated prefix (base + length) by DUID+IAID identity
     async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error>;
     /// extend an unexpired delegated prefix if the id matches
@@ -173,9 +183,13 @@ pub trait Storage: Send + Sync + 'static {
     async fn release_ip(&self, ip: IpAddr, id: &[u8]) -> Result<Option<ClientInfo>, Self::Error>;
     async fn delete(&self, ip: IpAddr) -> Result<(), Self::Error>;
 
+    /// Atomically take over the lowest address in `range` that is expired or
+    /// already owned by `id`, skipping `exclusions`: an address excluded (or
+    /// reserved) after it was leased must not be handed out again.
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
+        exclusions: &HashSet<IpAddr>,
         network: IpAddr,
         id: &[u8],
         expires_at: SystemTime,
@@ -599,10 +613,28 @@ where
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<IpAddr, IpError<T::Error>> {
+        self.reserve_first_except(range, network, id, expires_at, state, HashSet::new())
+            .await
+    }
+
+    /// [`reserve_first`], also skipping the addresses in `reserved` (held for
+    /// other clients by runtime reservations, which the range doesn't know of).
+    ///
+    /// [`reserve_first`]: IpManager::reserve_first
+    pub async fn reserve_first_except<P: Pool + fmt::Debug, N: NetworkParams>(
+        &self,
+        range: &P,
+        network: &N,
+        id: &[u8],
+        expires_at: SystemTime,
+        state: Option<IpState>,
+        reserved: HashSet<IpAddr>,
+    ) -> Result<IpAddr, IpError<T::Error>> {
         const MAX_ATTEMPTS: usize = 2;
         let subnet = network.subnet();
         // family-neutral exclusion set for the storage layer
-        let exclusions: HashSet<IpAddr> = range.exclusions();
+        let mut exclusions: HashSet<IpAddr> = range.exclusions();
+        exclusions.extend(reserved);
         // allocation can lose a race under high contention (two clients picking
         // the same candidate address), so we make a few attempts to get an address.
         let mut attempts = 0;
@@ -617,7 +649,7 @@ where
             // find the min expired IP or where id matches
             let ip = match self
                 .store
-                .next_expired(ip_range.clone(), subnet, id, expires_at, state)
+                .next_expired(ip_range.clone(), &exclusions, subnet, id, expires_at, state)
                 .await
             {
                 Ok(Some(ip)) => ip,
@@ -889,12 +921,14 @@ where
     }
 
     /// Delegate a prefix from `pool` for this binding id (IA_PD). Reuses the
-    /// client's existing delegation if it has one, otherwise scans the pool for
-    /// the first prefix that is free, expired, or already ours. `network` is the
-    /// subnet recorded against the binding.
+    /// client's existing delegation if it has one, otherwise takes the first
+    /// prefix that is free, expired, or already ours. `network` is the subnet
+    /// recorded against the binding; `reserved` prefixes are held for other
+    /// clients and never delegated.
     ///
     /// The scan is bounded (`MAX_PD_SCAN`); a pool wider than that will only
-    /// allocate from its first `MAX_PD_SCAN` prefixes.
+    /// allocate from its first `MAX_PD_SCAN` prefixes. Taken prefixes are read in
+    /// pages, so a full pool costs a statement per page, not per prefix.
     pub async fn allocate_pd(
         &self,
         pool: &config::v6::PdPool,
@@ -902,9 +936,17 @@ where
         id: &[u8],
         expires_at: SystemTime,
         state: IpState,
+        reserved: &[Ipv6Net],
     ) -> Result<Option<(Ipv6Addr, u8)>, IpError<T::Error>> {
         const MAX_PD_SCAN: usize = 65_536;
+        const PAGE: usize = 1_000;
+        // claims lost to concurrent clients before giving up
+        const MAX_LOST: usize = 64;
         let dlen = pool.delegated_len();
+        let is_reserved = |base: Ipv6Addr| {
+            Ipv6Net::new(base, dlen)
+                .is_ok_and(|net| reserved.iter().any(|r| r.contains(&net) || net.contains(r)))
+        };
 
         // reuse an existing delegation for this client, but only if it belongs to
         // this pool (the client may have roamed to a network with different
@@ -912,24 +954,46 @@ where
         if let Some((IpAddr::V6(base), len)) = self.store.get_id_pd(id).await?
             && len == dlen
             && pool.prefix().contains(&base)
+            && !is_reserved(base)
+            && self
+                .store
+                .claim_pd(IpAddr::V6(base), len, network, id, expires_at, Some(state))
+                .await?
         {
-            self.store
-                .upsert_pd(IpAddr::V6(base), len, network, id, expires_at, Some(state))
-                .await?;
             return Ok(Some((base, len)));
         }
 
+        let end = pool.prefix().broadcast();
+        let mut taken = VecDeque::new();
+        let mut last_page = false;
+        let mut lost = 0;
         for base in pool.iter_prefixes().take(MAX_PD_SCAN) {
-            // Atomic claim: succeeds only if `base` is free, expired, or already
-            // ours. This replaces a get_pd (check) + upsert_pd (write) pair whose
-            // two separate awaits let two concurrent clients both see `base` free
-            // and both write it -- handing the same prefix out twice.
+            while taken.front().is_some_and(|t| *t < base) {
+                taken.pop_front();
+            }
+            if taken.is_empty() && !last_page {
+                taken = self
+                    .store
+                    .taken_pds(base..=end, dlen, id, PAGE)
+                    .await?
+                    .into();
+                last_page = taken.len() < PAGE;
+            }
+            if taken.front() == Some(&base) || is_reserved(base) {
+                continue;
+            }
+            // Atomic claim: succeeds only if `base` is still free, expired, or
+            // ours, so two concurrent clients can't both be handed it.
             if self
                 .store
                 .claim_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
                 .await?
             {
                 return Ok(Some((base, dlen)));
+            }
+            lost += 1;
+            if lost == MAX_LOST {
+                break;
             }
         }
         Ok(None)

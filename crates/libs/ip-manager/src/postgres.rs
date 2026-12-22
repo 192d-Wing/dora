@@ -33,6 +33,21 @@ impl Clone for PostgresDb {
     }
 }
 
+/// Whether traffic to the server stays on this host or is protected by TLS with
+/// a verified server name. The default (`prefer`) silently falls back to
+/// plaintext, and `require` accepts any certificate.
+fn link_is_protected(opts: &PgConnectOptions) -> bool {
+    let host = opts.get_host();
+    matches!(opts.get_ssl_mode(), sqlx::postgres::PgSslMode::VerifyFull)
+        || opts.get_socket().is_some()
+        || host.starts_with('/')
+        || host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl PostgresDb {
     /// Connect a pool to `uri` **without** running migrations.
     ///
@@ -46,6 +61,14 @@ impl PostgresDb {
         // (sqlx 0.7+: ConnectOptions setters consume and return Self)
         let opts = PgConnectOptions::from_str(uri.as_ref())?
             .log_statements(tracing::log::LevelFilter::Trace);
+        if !link_is_protected(&opts) {
+            tracing::warn!(
+                host = opts.get_host(),
+                "the connection to PostgreSQL is not authenticated: the password and lease \
+                 data can be read or changed on the network. Set \
+                 `?sslmode=verify-full&sslrootcert=/path/to/ca.crt` in DATABASE_URL"
+            );
+        }
 
         let inner = PgPool::connect_with(opts).await?;
         Ok(Self { inner })
@@ -201,11 +224,13 @@ impl Storage for PostgresDb {
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
+        exclusions: &HashSet<IpAddr>,
         network: IpAddr,
         id: &[u8],
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<Option<IpAddr>, Self::Error> {
+        let excluded = exclusions.iter().filter(|ip| range.contains(*ip));
         match (*range.start(), *range.end(), network) {
             (IpAddr::V4(start), IpAddr::V4(end), IpAddr::V4(_network)) => {
                 let start_ip = u32::from(start) as i64;
@@ -219,6 +244,7 @@ impl Storage for PostgresDb {
                     id,
                     start_ip,
                     end_ip,
+                    &excluded.map(|ip| util::to_i64(*ip)).collect::<Vec<_>>(),
                     util::systime_epoch(expires_at),
                     leased,
                 )
@@ -233,6 +259,12 @@ impl Storage for PostgresDb {
                     id,
                     &util_v6::to_bytes(start),
                     &util_v6::to_bytes(end),
+                    &excluded
+                        .filter_map(|ip| match ip {
+                            IpAddr::V6(ip) => Some(util_v6::to_bytes(*ip).to_vec()),
+                            IpAddr::V4(_) => None,
+                        })
+                        .collect::<Vec<_>>(),
                     util::systime_epoch(expires_at),
                     leased,
                 )
@@ -569,6 +601,36 @@ impl Storage for PostgresDb {
             // IA_PD is v6-only; a mismatched family can never be claimed
             _ => Ok(false),
         }
+    }
+
+    async fn taken_pds(
+        &self,
+        range: RangeInclusive<Ipv6Addr>,
+        prefix_len: u8,
+        id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Ipv6Addr>, Self::Error> {
+        let addrs: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT addr FROM leases_v6 \
+             WHERE prefix_len = $1 AND addr >= $2 AND addr <= $3 \
+               AND expires_at >= $4 AND client_id IS DISTINCT FROM $5 \
+             ORDER BY addr LIMIT $6",
+        )
+        .bind(prefix_len as i64)
+        .bind(util_v6::to_bytes(*range.start()).to_vec())
+        .bind(util_v6::to_bytes(*range.end()).to_vec())
+        .bind(util::systime_epoch(SystemTime::now()))
+        .bind(id)
+        .bind(limit as i64)
+        .fetch_all(&self.inner)
+        .await?;
+        Ok(addrs
+            .iter()
+            .filter_map(|addr| match util_v6::from_bytes(addr) {
+                IpAddr::V6(ip) => Some(ip),
+                IpAddr::V4(_) => None,
+            })
+            .collect())
     }
 
     async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error> {
@@ -1013,6 +1075,14 @@ mod util {
         GapFinder, first_available, inc_ip, into_clientinfo, systime_epoch, to_systime,
     };
 
+    /// An IPv4 address as stored in the `leases` table.
+    pub fn to_i64(ip: IpAddr) -> i64 {
+        match ip {
+            IpAddr::V4(ip) => u32::from(ip) as i64,
+            IpAddr::V6(_) => panic!("v6 address in the v4 lease table"),
+        }
+    }
+
     /// Rows read per query while looking for a gap in a range.
     pub const GAP_PAGE: i64 = 1_000;
 
@@ -1186,6 +1256,7 @@ mod util {
         id: &[u8],
         start_ip: i64,
         end_ip: i64,
+        excluded: &[i64],
         // update
         expires_at: i64,
         leased: bool,
@@ -1202,6 +1273,10 @@ mod util {
         // mutated, and returned here -- the caller would then see it out of range
         // and release it, destroying the client's other binding.
         //
+        // The subselect locks the row it picks and skips rows another allocation
+        // holds: without the lock, two concurrent callers pick the same row, and
+        // the second overwrites the first's fresh binding.
+        //
         // Runtime query (not the `query!` macro) so no offline sqlx cache entry
         // is needed for this modified SQL; matches the pattern used elsewhere in
         // this file.
@@ -1210,14 +1285,16 @@ mod util {
             UPDATE leases
             SET
                 client_id = $4, leased = $5, expires_at = $6, probation = FALSE
-            WHERE ip in
+            WHERE ip =
                (
                    SELECT ip
                     FROM leases
                     WHERE
-                        ((expires_at < $1) AND (ip >= $2 AND ip <= $3))
-                        OR (client_id = $4 AND ip >= $2 AND ip <= $3)
+                        ip >= $2 AND ip <= $3
+                        AND (expires_at < $1 OR client_id = $4)
+                        AND ip <> ALL($7)
                     ORDER BY ip LIMIT 1
+                    FOR UPDATE SKIP LOCKED
                 )
             RETURNING ip
             "#,
@@ -1228,6 +1305,7 @@ mod util {
         .bind(id)
         .bind(leased)
         .bind(expires_at)
+        .bind(excluded)
         .fetch_optional(conn)
         .await?;
         Ok(ip.map(|ip| IpAddr::V4(Ipv4Addr::from(ip as u32))))
@@ -1247,32 +1325,25 @@ mod util {
     where
         E: sqlx::Executor<'a, Database = Postgres>,
     {
-        Ok(sqlx::query!(
-            r#"
-            UPDATE leases
-            SET
-                leased = $4, expires_at = $5, probation = $6, client_id = $7
-            WHERE ip in
-               (
-                    SELECT ip
-                    FROM leases
-                    WHERE
-                        ((expires_at > $1) AND (client_id = $2) AND (ip = $3))
-                    ORDER BY ip LIMIT 1
-                )
-            RETURNING ip
-            "#,
-            now,
-            client_id,
-            ip,
-            leased,
-            expires_at,
-            probation,
-            new_id
+        // The conditions sit on the UPDATE itself, not in a subselect: a statement
+        // that waited for a concurrent one re-checks only its own WHERE, so with a
+        // subselect both callers would take the same row.
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE leases \
+             SET leased = $4, expires_at = $5, probation = $6, client_id = $7 \
+             WHERE ip = $3 AND expires_at > $1 AND client_id = $2 \
+             RETURNING ip",
         )
+        .bind(now)
+        .bind(client_id)
+        .bind(ip)
+        .bind(leased)
+        .bind(expires_at)
+        .bind(probation)
+        .bind(new_id)
         .fetch_optional(conn)
-        .await?
-        .map(|cur| IpAddr::V4(Ipv4Addr::from(cur.ip as u32))))
+        .await?;
+        Ok(updated.map(|ip| IpAddr::V4(Ipv4Addr::from(ip as u32))))
     }
 
     /// updates an entry if the ip & id match
@@ -1289,32 +1360,24 @@ mod util {
     where
         E: sqlx::Executor<'a, Database = Postgres>,
     {
-        Ok(sqlx::query!(
-            r#"
-            UPDATE leases
-            SET
-                client_id = $2, leased = $4, expires_at = $5, probation = $6
-            WHERE ip in
-               (
-                    SELECT ip
-                    FROM leases
-                    WHERE
-                        ((client_id = $2 AND ip = $3)
-                            OR (expires_at < $1 AND ip = $3))
-                    ORDER BY ip LIMIT 1
-                )
-            RETURNING ip
-            "#,
-            now,
-            client_id,
-            ip,
-            leased,
-            expires_at,
-            probation
+        // The conditions sit on the UPDATE itself, not in a subselect: a statement
+        // that waited for a concurrent one re-checks only its own WHERE, so with a
+        // subselect both callers would take the same row.
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE leases \
+             SET client_id = $2, leased = $4, expires_at = $5, probation = $6 \
+             WHERE ip = $3 AND (expires_at < $1 OR client_id = $2) \
+             RETURNING ip",
         )
+        .bind(now)
+        .bind(client_id)
+        .bind(ip)
+        .bind(leased)
+        .bind(expires_at)
+        .bind(probation)
         .fetch_optional(conn)
-        .await?
-        .map(|cur| IpAddr::V4(Ipv4Addr::from(cur.ip as u32))))
+        .await?;
+        Ok(updated.map(|ip| IpAddr::V4(Ipv4Addr::from(ip as u32))))
     }
 
     /// The lowest address in the range with no row and no exclusion. Reads the
@@ -1325,10 +1388,6 @@ mod util {
         end: IpAddr,
         exclusions: &HashSet<IpAddr>,
     ) -> Result<Option<IpAddr>, sqlx::Error> {
-        let to_i64 = |ip| match ip {
-            IpAddr::V4(ip) => u32::from(ip) as i64,
-            IpAddr::V6(_) => unreachable!("v4 range"),
-        };
         let mut gap = GapFinder::new(start, end, exclusions);
         while let Some(from) = gap.candidate() {
             let taken: Vec<i64> = sqlx::query_scalar(
@@ -1644,6 +1703,7 @@ mod util_v6 {
         id: &[u8],
         start: &[u8],
         end: &[u8],
+        excluded: &[Vec<u8>],
         expires_at: i64,
         leased: bool,
     ) -> Result<Option<IpAddr>, sqlx::Error>
@@ -1652,19 +1712,22 @@ mod util_v6 {
     {
         // The id-match branch is range-bounded (`addr >= $2 AND addr <= $3`)
         // like the expired branch, so a client's binding in another range can't
-        // be matched/mutated/returned and then released by the caller. Runtime
+        // be matched/mutated/returned and then released by the caller. The row
+        // lock makes the pick exclusive (see the v4 `update_next_expired`). Runtime
         // query (not `query!`) so the modified SQL needs no offline sqlx cache.
         let addr: Option<Vec<u8>> = sqlx::query_scalar(
             r#"
             UPDATE leases_v6
             SET client_id = $4, leased = $5, expires_at = $6, probation = FALSE
-            WHERE prefix_len = 128 AND addr IN
+            WHERE prefix_len = 128 AND addr =
                (
                    SELECT addr FROM leases_v6
                    WHERE prefix_len = 128
-                     AND (((expires_at < $1) AND (addr >= $2 AND addr <= $3))
-                          OR (client_id = $4 AND addr >= $2 AND addr <= $3))
+                     AND addr >= $2 AND addr <= $3
+                     AND (expires_at < $1 OR client_id = $4)
+                     AND addr <> ALL($7)
                    ORDER BY addr LIMIT 1
+                   FOR UPDATE SKIP LOCKED
                )
             RETURNING addr
             "#,
@@ -1675,6 +1738,7 @@ mod util_v6 {
         .bind(id)
         .bind(leased)
         .bind(expires_at)
+        .bind(excluded)
         .fetch_optional(conn)
         .await?;
         Ok(addr.map(|addr| from_bytes(&addr)))
@@ -1695,30 +1759,25 @@ mod util_v6 {
     where
         E: sqlx::Executor<'a, Database = Postgres>,
     {
-        Ok(sqlx::query!(
-            r#"
-            UPDATE leases_v6
-            SET leased = $4, expires_at = $5, probation = $6, client_id = $7
-            WHERE prefix_len = 128 AND addr IN
-               (
-                    SELECT addr FROM leases_v6
-                    WHERE prefix_len = 128
-                      AND ((expires_at > $1) AND (client_id = $2) AND (addr = $3))
-                    ORDER BY addr LIMIT 1
-               )
-            RETURNING addr
-            "#,
-            now,
-            client_id,
-            addr,
-            leased,
-            expires_at,
-            probation,
-            new_id
+        // The conditions sit on the UPDATE itself, not in a subselect: a statement
+        // that waited for a concurrent one re-checks only its own WHERE, so with a
+        // subselect both callers would take the same row.
+        let updated: Option<Vec<u8>> = sqlx::query_scalar(
+            "UPDATE leases_v6 \
+             SET leased = $4, expires_at = $5, probation = $6, client_id = $7 \
+             WHERE addr = $3 AND prefix_len = 128 AND expires_at > $1 AND client_id = $2 \
+             RETURNING addr",
         )
+        .bind(now)
+        .bind(client_id)
+        .bind(addr)
+        .bind(leased)
+        .bind(expires_at)
+        .bind(probation)
+        .bind(new_id)
         .fetch_optional(conn)
-        .await?
-        .map(|cur| from_bytes(&cur.addr)))
+        .await?;
+        Ok(updated.map(|addr| from_bytes(&addr)))
     }
 
     /// updates an entry if the addr & id match, or if expired and addr matches
@@ -1734,29 +1793,24 @@ mod util_v6 {
     where
         E: sqlx::Executor<'a, Database = Postgres>,
     {
-        Ok(sqlx::query!(
-            r#"
-            UPDATE leases_v6
-            SET client_id = $2, leased = $4, expires_at = $5, probation = $6
-            WHERE prefix_len = 128 AND addr IN
-               (
-                    SELECT addr FROM leases_v6
-                    WHERE prefix_len = 128
-                      AND ((client_id = $2 AND addr = $3) OR (expires_at < $1 AND addr = $3))
-                    ORDER BY addr LIMIT 1
-               )
-            RETURNING addr
-            "#,
-            now,
-            client_id,
-            addr,
-            leased,
-            expires_at,
-            probation
+        // The conditions sit on the UPDATE itself, not in a subselect: a statement
+        // that waited for a concurrent one re-checks only its own WHERE, so with a
+        // subselect both callers would take the same row.
+        let updated: Option<Vec<u8>> = sqlx::query_scalar(
+            "UPDATE leases_v6 \
+             SET client_id = $2, leased = $4, expires_at = $5, probation = $6 \
+             WHERE addr = $3 AND prefix_len = 128 AND (expires_at < $1 OR client_id = $2) \
+             RETURNING addr",
         )
+        .bind(now)
+        .bind(client_id)
+        .bind(addr)
+        .bind(leased)
+        .bind(expires_at)
+        .bind(probation)
         .fetch_optional(conn)
-        .await?
-        .map(|cur| from_bytes(&cur.addr)))
+        .await?;
+        Ok(updated.map(|addr| from_bytes(&addr)))
     }
 
     pub async fn update_ip<'a, E>(
@@ -2025,4 +2079,24 @@ mod util_v6 {
 #[cfg(test)]
 mod conformance {
     storage_conformance_tests!(crate::postgres::PostgresDb::new_test());
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn remote_plaintext_links_are_recognized() {
+        for (url, protected) in [
+            ("postgres://u:p@db/d", false),
+            ("postgres://u:p@db/d?sslmode=require", false),
+            ("postgres://u:p@db/d?sslmode=verify-full", true),
+            ("postgres://u:p@localhost/d", true),
+            ("postgres://u:p@127.0.0.1/d", true),
+            ("postgres://u:p@10.0.0.1/d", false),
+        ] {
+            let opts = PgConnectOptions::from_str(url).unwrap();
+            assert_eq!(link_is_protected(&opts), protected, "{url}");
+        }
+    }
 }

@@ -716,20 +716,20 @@ macro_rules! storage_conformance_tests {
 
         // sequential clients get consecutive /64s from the pool start
         let (p1, len) = mgr
-            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease)
+            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease, &[])
             .await?
             .unwrap();
         assert_eq!(len, 64);
         assert_eq!(p1, "2001:db8:100::".parse::<Ipv6Addr>()?);
         let (p2, _) = mgr
-            .allocate_pd(pool, subnet, &[2, 2, 2], exp, IpState::Lease)
+            .allocate_pd(pool, subnet, &[2, 2, 2], exp, IpState::Lease, &[])
             .await?
             .unwrap();
         assert_eq!(p2, "2001:db8:100:1::".parse::<Ipv6Addr>()?);
 
         // same client reuses its delegation
         let (p1b, _) = mgr
-            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease)
+            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease, &[])
             .await?
             .unwrap();
         assert_eq!(p1b, p1);
@@ -838,6 +838,7 @@ macro_rules! storage_conformance_tests {
         if let Some(ip) = db
             .next_expired(
                 range.clone(),
+                excl,
                 network,
                 id,
                 expires_at,
@@ -1088,7 +1089,7 @@ macro_rules! storage_conformance_tests {
         // and it is immediately reclaimable
         let range = v4("10.4.0.1")..=v4("10.4.0.10");
         assert_eq!(
-            db.next_expired(range, net, &[7], secs_from_now(60), Some(IpState::Lease)).await?,
+            db.next_expired(range, &HashSet::new(), net, &[7], secs_from_now(60), Some(IpState::Lease)).await?,
             Some(ip)
         );
         Ok(())
@@ -1104,7 +1105,7 @@ macro_rules! storage_conformance_tests {
         db.insert(c, net, &[0xcc], secs_from_now(-10), Some(IpState::Lease)).await?; // expired
         let range = v4("10.5.0.100")..=v4("10.5.0.110");
         let got = db
-            .next_expired(range, net, &[1], secs_from_now(60), Some(IpState::Lease))
+            .next_expired(range, &HashSet::new(), net, &[1], secs_from_now(60), Some(IpState::Lease))
             .await?;
         assert_eq!(got, Some(a), "the lowest expired address wins over our own live row");
         match db.get(a).await? {
@@ -1123,7 +1124,7 @@ macro_rules! storage_conformance_tests {
         db.insert(v4("10.6.0.5"), net, &[1], secs_from_now(60), Some(IpState::Lease)).await?;
         let other_range = v4("192.168.1.100")..=v4("192.168.1.110");
         assert_eq!(
-            db.next_expired(other_range, net, &[1], secs_from_now(60), Some(IpState::Lease)).await?,
+            db.next_expired(other_range, &HashSet::new(), net, &[1], secs_from_now(60), Some(IpState::Lease)).await?,
             None,
             "a binding outside the range must not be reused"
         );
@@ -1400,6 +1401,87 @@ macro_rules! storage_conformance_tests {
                 .await?;
             assert_eq!(got, Some(ip(1100)));
         }
+        Ok(())
+    }
+
+    /// An address excluded (or reserved) after it was leased stays out of
+    /// rotation, and doesn't block the expired addresses above it.
+    #[tokio::test]
+    async fn next_expired_skips_exclusions() -> TestResult {
+        let db = $new.await?;
+        for (net, a, b) in [
+            (v4("10.12.0.0"), v4("10.12.0.1"), v4("10.12.0.2")),
+            (v6("2001:db8:c::"), v6("2001:db8:c::1"), v6("2001:db8:c::2")),
+        ] {
+            for ip in [a, b] {
+                db.insert(ip, net, &[1], secs_from_now(-10), Some(IpState::Lease)).await?;
+            }
+            let excl: HashSet<IpAddr> = [a].into_iter().collect();
+            let exp = secs_from_now(60);
+            // neither as an expired row nor as the client's own
+            assert_eq!(db.next_expired(a..=b, &excl, net, &[1], exp, None).await?, Some(b));
+            assert_eq!(db.next_expired(a..=b, &excl, net, &[2], exp, None).await?, None);
+        }
+        Ok(())
+    }
+
+    /// Several clients (tasks or replicas) race for one expired address: exactly
+    /// one may get it, through either way of claiming it.
+    #[tokio::test]
+    async fn concurrent_claims_of_expired_address_have_one_winner() -> TestResult {
+        const CLIENTS: u8 = 8;
+        let db = std::sync::Arc::new($new.await?);
+        for round in 0..20u8 {
+            for (net, ip) in [
+                (v4("10.13.0.0"), v4(&format!("10.13.0.{}", round + 1))),
+                (v6("2001:db8:d::"), v6(&format!("2001:db8:d::{:x}", round + 1))),
+            ] {
+                for by_range in [false, true] {
+                    db.delete(ip).await?;
+                    db.insert(ip, net, &[0xff], secs_from_now(-10), Some(IpState::Lease)).await?;
+                    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(CLIENTS as usize));
+                    let mut tasks = Vec::new();
+                    for client in 0..CLIENTS {
+                        let (db, barrier) = (std::sync::Arc::clone(&db), std::sync::Arc::clone(&barrier));
+                        tasks.push(tokio::spawn(async move {
+                            let (exp, lease) = (secs_from_now(60), Some(IpState::Lease));
+                            barrier.wait().await;
+                            if by_range {
+                                db.next_expired(ip..=ip, &HashSet::new(), net, &[client], exp, lease)
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                            } else {
+                                db.update_expired(ip, lease, &[client], exp).await.unwrap()
+                            }
+                        }));
+                    }
+                    let mut winners = 0;
+                    for task in tasks {
+                        winners += task.await? as u8;
+                    }
+                    assert_eq!(winners, 1, "{ip} claimed by {winners} clients (by_range: {by_range})");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn taken_pds_lists_only_live_prefixes_of_others() -> TestResult {
+        let db = $new.await?;
+        let net = v6("2001:db8:e::");
+        let p = |n: u8| v6(&format!("2001:db8:e:{n:x}::"));
+        for (n, len, id, ttl) in [(1, 64, 1, 60), (2, 64, 2, 60), (3, 64, 1, -10), (4, 60, 1, 60), (5, 64, 1, 60)] {
+            db.upsert_pd(p(n), len, net, &[id], secs_from_now(ttl), None).await?;
+        }
+        let ip6 = |ip: IpAddr| match ip {
+            IpAddr::V6(ip) => ip,
+            IpAddr::V4(_) => unreachable!(),
+        };
+        let range = ip6(p(1))..=ip6(p(9));
+        assert_eq!(db.taken_pds(range.clone(), 64, &[2], 10).await?, [ip6(p(1)), ip6(p(5))]);
+        assert_eq!(db.taken_pds(range, 64, &[9], 2).await?, [ip6(p(1)), ip6(p(2))]);
         Ok(())
     }
 

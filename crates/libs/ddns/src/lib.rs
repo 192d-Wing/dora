@@ -1,7 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::time::Duration;
-use std::{net::Ipv4Addr, str::FromStr};
+use std::{net::Ipv4Addr, str::FromStr, sync::OnceLock, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use config::v4::{Ddns, NetRange};
@@ -16,6 +15,7 @@ use dora_core::{
     },
     hickory_proto::{dnssec::DnsSecError, rr::TSigner},
     prelude::MsgContext,
+    tokio::{self, sync::mpsc},
     tracing::{debug, error, info, trace, warn},
 };
 
@@ -25,8 +25,34 @@ pub mod update;
 use crate::dhcid::DhcId;
 use crate::update::Updater;
 
+/// Sends the DNS updates for leases in the background, so that a slow or
+/// unreachable DNS server never delays the DHCP reply.
 #[derive(Debug, Default)]
-pub struct DdnsUpdate;
+pub struct DdnsUpdate {
+    /// started on first use, which is inside the runtime
+    workers: OnceLock<Vec<mpsc::Sender<Job>>>,
+}
+
+/// Updates in flight at once. Updates for one address share a worker, so they
+/// reach the DNS server in the order of the leases.
+const WORKERS: usize = 8;
+/// Updates waiting per worker; beyond that they are dropped.
+const QUEUE_LEN: usize = 128;
+
+#[derive(Debug)]
+struct Job {
+    cfg: Ddns,
+    duid: DhcId,
+    leased: Ipv4Addr,
+    lease_length: u32,
+    domain: Name,
+    forward: bool,
+    reverse: bool,
+}
+
+/// Host names clients look up to find infrastructure (proxies, tunnels, mail
+/// settings); a DHCP client must not be able to answer for them.
+const RESERVED_HOSTS: &[&str] = &["wpad", "isatap", "autodiscover", "autoconfig", "localhost"];
 
 #[derive(thiserror::Error, Debug)]
 pub enum DdnsError {
@@ -42,6 +68,8 @@ pub enum DdnsError {
     UpdateError(#[from] crate::update::UpdateError),
     #[error("tsig error {0:?}")]
     TsigError(#[from] TsigError),
+    #[error("too many DNS updates are waiting, dropped the one for {0}")]
+    QueueFull(Ipv4Addr),
 }
 
 pub enum Action<'a> {
@@ -52,9 +80,35 @@ pub enum Action<'a> {
 
 impl DdnsUpdate {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
-    pub async fn update(
+
+    /// Hand an update to its worker without waiting for it.
+    fn enqueue(&self, job: Job) -> Result<(), DdnsError> {
+        let workers = self.workers.get_or_init(|| {
+            (0..WORKERS)
+                .map(|_| {
+                    let (tx, mut rx) = mpsc::channel::<Job>(QUEUE_LEN);
+                    tokio::spawn(async move {
+                        while let Some(job) = rx.recv().await {
+                            if let Err(err) = send_dns(job).await {
+                                error!(?err, "error during ddns update");
+                            }
+                        }
+                    });
+                    tx
+                })
+                .collect()
+        });
+        let leased = job.leased;
+        workers[u32::from(leased) as usize % WORKERS]
+            .try_send(job)
+            .map_err(|_| DdnsError::QueueFull(leased))
+    }
+
+    /// Add the FQDN option to the response and queue the DNS updates for the
+    /// lease. Returns before they are sent.
+    pub fn update(
         &self,
         ctx: &mut MsgContext<v4::Message>,
         duid: DhcId,
@@ -82,12 +136,26 @@ impl DdnsUpdate {
                 let domain = resp_fqdn.domain().clone();
                 ctx.resp_msg_mut()
                     .map(|msg| msg.opts_mut().insert(DhcpOption::ClientFQDN(resp_fqdn)));
-                self.send_dns(cfg, duid, leased, lease_length, domain, forward, reverse)
-                    .await?;
+                self.enqueue(Job {
+                    cfg: cfg.clone(),
+                    duid,
+                    leased,
+                    lease_length,
+                    domain,
+                    forward,
+                    reverse,
+                })?;
             }
             Ok(Action::UpdateHostname((domain, forward, reverse, cfg))) => {
-                self.send_dns(cfg, duid, leased, lease_length, domain, forward, reverse)
-                    .await?;
+                self.enqueue(Job {
+                    cfg: cfg.clone(),
+                    duid,
+                    leased,
+                    lease_length,
+                    domain,
+                    forward,
+                    reverse,
+                })?;
             }
             Ok(Action::DontUpdateFQDN(mut resp_fqdn)) => {
                 resp_fqdn.set_flags(resp_fqdn.flags().set_n(true));
@@ -108,6 +176,12 @@ impl DdnsUpdate {
         let req = ctx.msg();
         let fqdn = req.opts().get(OptionCode::ClientFQDN);
         let hostname = req.opts().get(OptionCode::Hostname);
+        let network_domain = match server_opts.opts().get(OptionCode::DomainName) {
+            Some(DhcpOption::DomainName(domain)) => {
+                Some(Name::from_str(&String::from_utf8_lossy(domain))?)
+            }
+            _ => None,
+        };
         // will process fqdn first if available, if not then hostname
         match (fqdn, hostname) {
             (Some(DhcpOption::ClientFQDN(fqdn)), _) => {
@@ -128,6 +202,14 @@ impl DdnsUpdate {
                     error!(?domain, "client FQDN domain was empty. No update performed");
                     return Ok(Action::DontUpdateFQDN(resp_fqdn));
                 }
+                let Some(domain) = client_fqdn(domain, network_domain.as_ref()) else {
+                    warn!(
+                        ?domain,
+                        "client FQDN is not allowed here. No update performed"
+                    );
+                    return Ok(Action::DontUpdateFQDN(resp_fqdn));
+                };
+                resp_fqdn = ClientFQDN::new(resp_flags, domain);
                 let Some((resp_flags, forward, reverse)) =
                     handle_flags(fqdn.flags(), cfg, resp_flags)
                 else {
@@ -143,9 +225,7 @@ impl DdnsUpdate {
                     info!("got hostname but DDNS updates are disabled. No update performed");
                     return Err(DdnsError::NoUpdate);
                 }
-                let Some(DhcpOption::DomainName(domain)) =
-                    server_opts.opts().get(OptionCode::DomainName)
-                else {
+                let Some(domain) = network_domain else {
                     error!(
                         ?hostname,
                         "got hostname option but no domain name found, no update"
@@ -154,12 +234,10 @@ impl DdnsUpdate {
                 };
                 // got hostname & domain name config from server, combining with opt 15 to create FQDN.
                 // usg-dhcproto 0.17 returns these text options as raw bytes.
-                let hostname = format!(
-                    "{}.{}",
-                    String::from_utf8_lossy(hostname),
-                    String::from_utf8_lossy(domain)
-                );
-                let resp_hostname = Name::from_str(&hostname)?;
+                let Some(resp_hostname) = client_hostname(hostname, &domain) else {
+                    warn!(hostname = ?String::from_utf8_lossy(hostname), "client hostname is not allowed. No update performed");
+                    return Err(DdnsError::NoUpdate);
+                };
                 Ok(Action::UpdateHostname((resp_hostname, true, true, cfg)))
             }
             (_, _) => {
@@ -172,73 +250,146 @@ impl DdnsUpdate {
             }
         }
     }
+}
 
-    #[tracing::instrument(skip_all, fields(domain = %domain, duid = ?duid, leased_ip = %leased))]
-    async fn send_dns(
-        &self,
-        cfg: &Ddns,
-        duid: DhcId,
-        leased: Ipv4Addr,
-        lease_length: u32,
-        domain: Name,
-        forward: bool,
-        reverse: bool,
-    ) -> Result<(), DdnsError> {
-        if forward && let Some(srv) = cfg.match_longest_forward(&domain) {
+/// Whether a client may register `label` as its host name: letters, digits and
+/// hyphens (RFC 1123 §2.1), which rules out wildcards and service labels, and
+/// not a [`RESERVED_HOSTS`] name.
+fn is_host_label(label: &[u8]) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && !label.starts_with(b"-")
+        && !label.ends_with(b"-")
+        && !RESERVED_HOSTS
+            .iter()
+            .any(|host| label.eq_ignore_ascii_case(host.as_bytes()))
+}
+
+fn same_labels<'a>(
+    a: impl ExactSizeIterator<Item = &'a [u8]>,
+    b: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> bool {
+    a.len() == b.len() && a.zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// The name to register for a Client FQDN option (RFC 4702), or `None` if the
+/// client may not have it. When the network has a domain name (option 15) the
+/// client's name must be directly below it, and a bare host name is completed
+/// with it; otherwise any well-formed host name goes.
+fn client_fqdn(name: &Name, network_domain: Option<&Name>) -> Option<Name> {
+    let mut labels = name.iter();
+    if !is_host_label(labels.next()?) {
+        return None;
+    }
+    let in_domain = match network_domain {
+        // a bare host name, completed below
+        Some(_) if labels.len() == 0 => false,
+        Some(domain) => {
+            if !same_labels(labels, domain.iter()) {
+                return None;
+            }
+            true
+        }
+        None => {
+            if !labels.all(|label| {
+                label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
+            }) {
+                return None;
+            }
+            true
+        }
+    };
+    let mut full = name.clone();
+    if !in_domain {
+        full.set_fqdn(false);
+        full = full.append_domain(network_domain?).ok()?;
+    }
+    full.set_fqdn(true);
+    Some(full)
+}
+
+/// The name to register for a Host Name option (12): one label, which may be
+/// qualified with the network's own domain (RFC 2132 §3.14).
+fn client_hostname(hostname: &[u8], domain: &Name) -> Option<Name> {
+    let hostname = std::str::from_utf8(hostname).ok()?.trim_end_matches('\0');
+    // refuse escapes before parsing, where they could merge or split labels
+    if hostname.contains('\\') {
+        return None;
+    }
+    client_fqdn(&Name::from_str(hostname).ok()?, Some(domain))
+}
+
+#[tracing::instrument(skip_all, fields(domain = %job.domain, duid = ?job.duid, leased_ip = %job.leased))]
+async fn send_dns(job: Job) -> Result<(), DdnsError> {
+    let Job {
+        cfg,
+        duid,
+        leased,
+        lease_length,
+        domain,
+        forward,
+        reverse,
+    } = job;
+    let cfg = &cfg;
+    if forward && let Some(srv) = cfg.match_longest_forward(&domain) {
+        let tsig = if let Some(key_name) = &srv.key {
+            trace!(?key_name, "using signing key");
+            Some(tsigner(key_name, cfg)?)
+        } else {
+            warn!("no signing key found for domain");
+            None
+        };
+        let zone = srv.name.clone();
+        // todo: likely re-creating the same client for each update
+        // should cache this in parent type
+        let mut client = Updater::new(srv.ip, tsig).await?;
+
+        // todo: zone origin same as domain?
+        match client
+            .forward(zone, domain.clone(), duid.clone(), leased, lease_length)
+            .await
+        {
+            Ok(_) => {
+                debug!("updated DNS");
+            }
+            Err(err) => {
+                error!(?err, "failed to update DNS");
+            }
+        }
+    }
+    if reverse {
+        let rev_ip = crate::update::reverse_ip(leased);
+        let arpa_name = Name::from_str(&rev_ip).unwrap();
+        if let Some(srv) = cfg.match_longest_reverse(&arpa_name) {
             let tsig = if let Some(key_name) = &srv.key {
-                trace!(?key_name, "using signing key");
                 Some(tsigner(key_name, cfg)?)
             } else {
-                warn!("no signing key found for domain");
                 None
             };
             let zone = srv.name.clone();
-            // todo: likely re-creating the same client for each update
-            // should cache this in parent type
+            // todo: should cache this in parent type
             let mut client = Updater::new(srv.ip, tsig).await?;
 
-            // todo: zone origin same as domain?
             match client
-                .forward(zone, domain.clone(), duid.clone(), leased, lease_length)
+                .reverse(zone, domain.clone(), duid.clone(), leased, lease_length)
                 .await
             {
                 Ok(_) => {
-                    debug!("updated DNS");
+                    debug!("successfully updated DNS");
                 }
                 Err(err) => {
                     error!(?err, "failed to update DNS");
                 }
             }
         }
-        if reverse {
-            let rev_ip = crate::update::reverse_ip(leased);
-            let arpa_name = Name::from_str(&rev_ip).unwrap();
-            if let Some(srv) = cfg.match_longest_reverse(&arpa_name) {
-                let tsig = if let Some(key_name) = &srv.key {
-                    Some(tsigner(key_name, cfg)?)
-                } else {
-                    None
-                };
-                let zone = srv.name.clone();
-                // todo: should cache this in parent type
-                let mut client = Updater::new(srv.ip, tsig).await?;
-
-                match client
-                    .reverse(zone, domain.clone(), duid.clone(), leased, lease_length)
-                    .await
-                {
-                    Ok(_) => {
-                        debug!("successfully updated DNS");
-                    }
-                    Err(err) => {
-                        error!(?err, "failed to update DNS");
-                    }
-                }
-            }
-        }
-
-        Ok(())
     }
+
+    Ok(())
 }
 
 /// Perform a DDNS update (add) or cleanup (remove) for a lease *outside* the DHCP
@@ -402,7 +553,7 @@ mod tests {
     use config::wire::v4::ddns::{self, DdnsServer};
     use dora_core::{
         hickory_proto::{self, op},
-        tokio::{self, net::UdpSocket},
+        tokio::net::UdpSocket,
     };
 
     use super::*;
@@ -582,26 +733,118 @@ mod tests {
             ..Default::default()
         };
 
-        let updater = DdnsUpdate::new();
         let duid = DhcId::duid(b"test-duid");
         let leased_ip = Ipv4Addr::new(192, 168, 1, 10);
         let lease_length = 3600;
         let domain = Name::from_str("myhost.example.com.").unwrap();
 
-        let result = updater
-            .send_dns(
-                &ddns_config,
-                duid,
-                leased_ip,
-                lease_length,
-                domain,
-                true,
-                true,
-            )
-            .await;
+        let result = send_dns(Job {
+            cfg: ddns_config,
+            duid,
+            leased: leased_ip,
+            lease_length,
+            domain,
+            forward: true,
+            reverse: true,
+        })
+        .await;
 
         assert!(result.is_ok());
 
         server_handle.abort();
+    }
+
+    /// A DNS server that never answers costs the DHCP path nothing, and the
+    /// backlog is bounded.
+    #[tokio::test]
+    async fn unresponsive_dns_server_does_not_block() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let updater = DdnsUpdate::new();
+        let job = || Job {
+            cfg: Ddns {
+                forward: vec![DdnsServer {
+                    name: Name::from_str("example.com.").unwrap(),
+                    key: None,
+                    ip: silent.local_addr().unwrap(),
+                }],
+                ..Default::default()
+            },
+            duid: DhcId::duid(b"test-duid"),
+            leased: Ipv4Addr::new(192, 168, 1, 10),
+            lease_length: 3600,
+            domain: Name::from_str("myhost.example.com.").unwrap(),
+            forward: true,
+            reverse: false,
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..QUEUE_LEN {
+            updater.enqueue(job()).unwrap();
+        }
+        assert!(matches!(
+            updater.enqueue(job()),
+            Err(DdnsError::QueueFull(_))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // and the update is still sent
+        let mut buf = [0; 512];
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn client_names_are_restricted() {
+        let name = |s: &str| Name::from_str(s).unwrap();
+        let domain = name("corp.example.com.");
+        let fqdn = |s: &str| client_fqdn(&name(s), Some(&domain));
+
+        assert_eq!(
+            fqdn("pc-1.corp.example.com."),
+            Some(name("pc-1.corp.example.com."))
+        );
+        assert_eq!(
+            fqdn("PC1.Corp.Example.COM."),
+            Some(name("pc1.corp.example.com."))
+        );
+        // a bare name is completed
+        assert_eq!(fqdn("pc1"), Some(name("pc1.corp.example.com.")));
+        for bad in [
+            "*.corp.example.com.",
+            "wpad.corp.example.com.",
+            "WPAD",
+            "isatap",
+            "_ldap.corp.example.com.",
+            "pc1.hr.example.com.",
+            "pc1.sub.corp.example.com.",
+            "corp.example.com.",
+            "pc1.example.com.",
+            ".",
+        ] {
+            assert_eq!(fqdn(bad), None, "{bad}");
+        }
+        // without a network domain the zone can't be checked, the host still is
+        assert!(client_fqdn(&name("pc1.any.example.com."), None).is_some());
+        assert!(client_fqdn(&name("*.any.example.com."), None).is_none());
+        assert!(client_fqdn(&name("pc1.*.example.com."), None).is_none());
+
+        let host = |s: &str| client_hostname(s.as_bytes(), &domain);
+        assert_eq!(host("pc1"), Some(name("pc1.corp.example.com.")));
+        assert_eq!(
+            host("pc1.corp.example.com"),
+            Some(name("pc1.corp.example.com."))
+        );
+        for bad in [
+            "",
+            "*",
+            "wpad",
+            "a.b",
+            "pc1\\",
+            "a\\.b",
+            "pc 1",
+            "pc1.other.com",
+        ] {
+            assert_eq!(host(bad), None, "{bad:?}");
+        }
     }
 }

@@ -1665,7 +1665,7 @@ components:
       description: DHCPv4 configuration
       properties:
         bootp_enable:
-          description: enable BOOTP support, RFC 1497 only (default true)
+          description: enable BOOTP support, RFC 1497 only (default false)
           type: boolean
         cache_threshold:
           description: percent (0-100) of lease time during which a renew returns the existing lease rather

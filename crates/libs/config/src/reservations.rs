@@ -13,9 +13,10 @@
 //! plus an optional IA_PD prefix.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::RangeInclusive,
     str::FromStr,
     sync::Arc,
 };
@@ -25,6 +26,7 @@ use dora_core::{
     dhcproto::v4::{DhcpOption, DhcpOptions, OptionCode},
     pnet::util::MacAddr,
 };
+use ipnet::Ipv6Net;
 use parking_lot::RwLock;
 
 use crate::{
@@ -335,6 +337,35 @@ impl RuntimeReservations {
             .read()
             .entries
             .contains_key(&(family.to_string(), ip))
+    }
+
+    /// The reserved addresses within `range`, which the dynamic pool must skip.
+    pub fn reserved_in(&self, range: RangeInclusive<IpAddr>) -> HashSet<IpAddr> {
+        let (start, end) = range.into_inner();
+        let family = if start.is_ipv4() { "v4" } else { "v6" };
+        self.inner
+            .read()
+            .entries
+            .range((family.to_string(), start)..=(family.to_string(), end))
+            .map(|((_, ip), _)| *ip)
+            .collect()
+    }
+
+    /// Whether `ip` is reserved for a v6 client other than `duid`.
+    pub fn is_reserved_for_other_v6(&self, ip: Ipv6Addr, duid: &[u8]) -> bool {
+        self.contains("v6", IpAddr::V6(ip)) && self.lookup_v6(duid).is_none_or(|res| res.ip != ip)
+    }
+
+    /// The delegated prefixes reserved for v6 clients other than `duid`.
+    pub fn prefixes_reserved_for_others(&self, duid: &[u8]) -> Vec<Ipv6Net> {
+        self.inner
+            .read()
+            .v6_duids
+            .iter()
+            .filter(|(owner, _)| *owner != duid)
+            .filter_map(|(_, res)| res.prefix)
+            .filter_map(|(base, len)| Ipv6Net::new(base, len).ok())
+            .collect()
     }
 
     /// All reservations, ordered by (family, ip).

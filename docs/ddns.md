@@ -37,6 +37,16 @@ ddns:
 
 If a hostname option is received, it is concatenated with a configured option 15 (domain name) to produce a fqdn, this fqdn is used for the DNS update. Not included in this draft is any other manipulation of the hostname option.
 
+Clients choose these names, so dora only registers a name if:
+
+- the host part consists of letters, digits and hyphens. Wildcards, underscores and escapes are refused;
+- the host part is not one that other machines look up to find infrastructure: `wpad`, `isatap`, `autodiscover`, `autoconfig` or `localhost`;
+- it is directly below the network's domain name (option 15), when one is configured. A client FQDN that is a bare host name is completed with that domain. Without option 15, any domain with a matching `forward` server is accepted.
+
+A refused client FQDN is answered with the "no update" flag, and a warning is logged. The lease is granted either way.
+
+Updates are sent in the background after the lease is committed, so a slow DNS server does not delay DHCP. Updates for one address are sent in order. If the DNS server falls too far behind, further updates are dropped with an error in the log until it catches up; the next lease or renewal sends them again.
+
 There are a few config values that can change the behavior of the update. These options are similar to what is available in kea:
 
 `enable_updates`: should we process the client FQDN option? true/false

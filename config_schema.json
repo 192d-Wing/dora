@@ -653,7 +653,7 @@
                     "type": "boolean"
                 },
                 "bootp_enable": {
-                    "description": "enable BOOTP support, RFC 1497 only (default true)",
+                    "description": "enable BOOTP support, RFC 1497 only (default false)",
                     "type": "boolean"
                 },
                 "rapid_commit": {
