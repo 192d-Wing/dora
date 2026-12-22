@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+This release tightens many defaults. Before upgrading:
+
+- Back up the database. The upgrade changes its schema, and earlier versions can't
+  open an upgraded `dora-embedded` file.
+- Read the entries marked **Breaking**. Check the config with
+  `dora-cfg -p <config> -f internal`, which finds client class expressions and
+  `pd_pools` that are no longer accepted.
+- Helm: set `db.password`, `db.tls.secretName` and `api.tls.secretName` (or allow
+  plaintext explicitly). A database that already exists keeps its password, so set
+  `db.password` to the current one.
+- Set `bootp_enable: true` if you have BOOTP clients.
+
 ### Security
 
 - **Breaking: BOOTP is off by default.** Set `bootp_enable: true` if you have
@@ -104,7 +118,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ML-KEM-1024 key exchange (SecP384r1MLKEM1024, then MLKEM1024); clients without
   it still connect with P-384, X25519 or P-256. X25519MLKEM768 is not accepted.
   Building from source needs a C compiler. `rustls` moves to 0.23.49.
-
 - **Breaking: the services exit with a non-zero status when they fail**, so that a
   supervisor can tell. They used to log the error and exit with 0.
 - **Breaking: overlapping `pd_pools` must have the same `delegated_len`.**
@@ -396,7 +409,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/192d-Wing/dora/compare/v0.8.2...v0.9.0
 [0.5.0]: https://github.com/192d-Wing/dora/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/192d-Wing/dora/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/192d-Wing/dora/compare/v0.2.0...v0.3.0

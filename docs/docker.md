@@ -68,7 +68,7 @@ workflow they were built from. To check it:
 gh attestation verify oci://ghcr.io/192d-wing/usg-dora-v4:<version> --repo 192d-Wing/dora
 ```
 
-This works for images published after 0.8.2.
+This works for 0.9.0 and later.
 
 ## The embedded image
 
