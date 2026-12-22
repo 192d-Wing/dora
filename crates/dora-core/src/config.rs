@@ -57,11 +57,19 @@ pub mod cli {
     pub use clap::{CommandFactory, FromArgMatches, Parser};
     use dhcproto::{v4, v6};
 
+    /// Load `.env` from the current directory into the environment, without
+    /// overriding variables that are already set.
+    ///
+    /// Parent directories are not searched: the file can switch off the
+    /// management API's authentication, and a parent (`/tmp`, say) may be
+    /// writable by others.
+    pub fn load_dotenv() -> Result<(), dotenvy::Error> {
+        dotenvy::from_path(".env")
+    }
+
     #[derive(Parser, Debug, Clone, PartialEq, Eq)]
     #[clap(author, name = "dora", bin_name = "dora", about, long_about = None)]
-    /// parses from cli & environment var. Each binary loads a `.env` file (found
-    /// from the current directory upwards) into the environment before parsing,
-    /// without overriding variables that are already set.
+    /// parses from cli & environment var. Each binary calls [`load_dotenv`] first.
     pub struct Config {
         /// path to dora's config
         #[clap(

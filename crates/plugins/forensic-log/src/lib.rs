@@ -23,6 +23,17 @@ fn format_mac(chaddr: &[u8]) -> String {
     s
 }
 
+/// The hardware address, or what is wrong with it: a message dropped for its
+/// `hlen` is logged too, and `Message::chaddr` panics on it.
+fn chaddr(msg: &v4::Message) -> String {
+    let hlen = msg.hlen();
+    if hlen > 16 {
+        format!("invalid (hlen {hlen})")
+    } else {
+        format_mac(msg.chaddr())
+    }
+}
+
 fn format_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -44,7 +55,7 @@ impl PostResponse<v4::Message> for ForensicLog {
             .map(|t| format!("{t:?}"))
             .unwrap_or_default();
 
-        let chaddr = format_mac(ctx.msg().chaddr());
+        let chaddr = chaddr(ctx.msg());
 
         let client_id = ctx
             .msg()
@@ -252,5 +263,25 @@ impl PostResponse<v6::Message> for ForensicLog {
             interface,
             matched_classes,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dora_core::dhcproto::{Decodable, Encodable};
+
+    use super::*;
+
+    /// A message with a longer `hlen` than the field is dropped, which is logged.
+    #[test]
+    fn invalid_hlen_is_logged() {
+        let mut msg = v4::Message::default();
+        msg.set_chaddr(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(chaddr(&msg), format_mac(&[1, 2, 3, 4, 5, 6]));
+
+        let mut bytes = msg.to_vec().unwrap();
+        bytes[2] = 255; // hlen
+        let msg = v4::Message::decode(&mut v4::Decoder::new(&bytes)).unwrap();
+        assert_eq!(chaddr(&msg), "invalid (hlen 255)");
     }
 }

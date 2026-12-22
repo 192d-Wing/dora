@@ -1313,13 +1313,14 @@ macro_rules! storage_conformance_tests {
         let db = $new.await?;
         db.upsert_config_candidate(&candidate("c-old", "valid", secs_from_now(-300))).await?;
         db.upsert_config_candidate(&candidate("c-new", "valid", secs_from_now(-100))).await?;
-        let ids: Vec<String> = db
-            .list_config_candidates()
-            .await?
-            .into_iter()
-            .map(|c| c.candidate_id)
-            .collect();
+        let (page, total) = db.list_config_candidates(0, 10).await?;
+        assert!(page.iter().all(|c| c.document.is_empty()), "documents are omitted");
+        let ids: Vec<String> = page.into_iter().map(|c| c.candidate_id).collect();
         assert_eq!(ids, vec!["c-new".to_owned(), "c-old".to_owned()], "created_at DESC");
+        assert_eq!(total, 2);
+        let (page, total) = db.list_config_candidates(1, 1).await?;
+        assert_eq!((page[0].candidate_id.as_str(), page.len(), total), ("c-old", 1, 2));
+        assert_eq!(db.list_config_candidates(2, 10).await?, (Vec::new(), 2));
         assert!(db.active_config_candidate().await?.is_none());
 
         // capture the timestamps once: `secs_from_now` re-reads the clock and a
@@ -1333,6 +1334,24 @@ macro_rules! storage_conformance_tests {
         assert_eq!(active.activated_at, Some(act_new));
         let old = db.get_config_candidate("c-old").await?.expect("exists");
         assert_eq!(old.status, "superseded", "activation supersedes in the same txn");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_the_newest_and_the_activated_candidates() -> TestResult {
+        let db = $new.await?;
+        for (id, age) in [("c-1", 500), ("c-2", 400), ("c-3", 300), ("c-4", 200), ("c-5", 100)] {
+            db.upsert_config_candidate(&candidate(id, "valid", secs_from_now(-age))).await?;
+        }
+        // one superseded, one active
+        db.activate_config_candidate("c-1", secs_from_now(-50)).await?;
+        db.activate_config_candidate("c-2", secs_from_now(-10)).await?;
+        assert_eq!(db.prune_config_candidates(3).await?, 0);
+        assert_eq!(db.prune_config_candidates(1).await?, 2);
+        let (page, _) = db.list_config_candidates(0, 10).await?;
+        let ids: Vec<_> = page.iter().map(|c| c.candidate_id.as_str()).collect();
+        assert_eq!(ids, vec!["c-5", "c-2", "c-1"]);
+        assert!(!db.get_config_candidate("c-2").await?.unwrap().document.is_empty());
         Ok(())
     }
 
@@ -1589,7 +1608,7 @@ macro_rules! storage_conformance_tests {
 
     /// Concurrent DISCOVERs must never be handed the same address. Mirrors the
     /// two-step allocation of `IpManager::reserve_first`, retrying on a storage
-    /// error (Postgres may report a key conflict under a race).
+    /// error.
     #[tokio::test]
     async fn concurrent_alloc_unique() -> TestResult {
         let db = std::sync::Arc::new($new.await?);
@@ -1601,9 +1620,6 @@ macro_rules! storage_conformance_tests {
             let (db, range) = (std::sync::Arc::clone(&db), range.clone());
             handles.push(tokio::spawn(async move {
                 let id = i.to_be_bytes();
-                // Postgres resolves a race with a key conflict for every loser,
-                // so one round of contention settles one task; under coverage
-                // instrumentation it can take many rounds. Back off a little.
                 let excl = HashSet::new();
                 for attempt in 0..200u64 {
                     // the Box<dyn Error> is dropped before the await below (it is

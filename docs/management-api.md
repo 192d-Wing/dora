@@ -60,6 +60,9 @@ provides the client-CA bundle.
 - **Key exchange.** ML-KEM-1024 is preferred (SecP384r1MLKEM1024, then
   MLKEM1024). Clients without it negotiate P-384, X25519 or P-256;
   X25519MLKEM768 is not accepted.
+- **Replacing the client CA** takes effect when the files are next read:
+  connections that authenticated with a certificate are closed, and clients need
+  one that the new CA issued. Any connection is closed after an hour.
 - **Optional vs mandatory mTLS.** With a client-CA **and** a bearer token
   configured, mTLS is *optional* — a client may present a cert, or use the bearer
   to read.
@@ -117,5 +120,10 @@ operations, and prefer running the API over mTLS in production.
 - **`trigger-ddns-update`**: performs DNS updates/deletes against the configured
   DDNS servers (v4).
 
-Mutating actions record an audit row retrievable via
-`GET /v1/operations/{operation_id}` (actor, input summary, status, timestamps).
+Every change is recorded before it is made, whether it succeeds or not, and
+retrievable via `GET /v1/operations/{operation_id}`: how the caller authenticated
+(`actor`), what was asked for, status and timestamps. If the record can't be
+written, the change is refused. Requests refused for lack of authorization are
+logged with the address they came from.
+
+Never-activated config candidates are deleted once there are 100 newer ones.

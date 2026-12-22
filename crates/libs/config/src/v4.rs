@@ -13,6 +13,7 @@ use dora_core::{
         self,
         v4::{DhcpOption, DhcpOptions, Message, OptionCode},
     },
+    hickory_proto::rr::rdata::tsig::TsigAlgorithm,
     pnet::{
         datalink::NetworkInterface,
         ipnetwork::{IpNetwork, Ipv4Network},
@@ -20,7 +21,7 @@ use dora_core::{
     },
 };
 use ipnet::{Ipv4AddrRange, Ipv4Net};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     LeaseTime,
@@ -42,6 +43,7 @@ pub struct Config {
     chaddr_only: bool,
     bootp_enable: bool,
     rapid_commit: bool,
+    allowed_relays: Option<Vec<Ipv4Net>>,
     flood_threshold: Option<FloodThreshold>,
     cache_threshold: Option<u32>,
     /// used to make a selection on which network or subnet to use
@@ -64,6 +66,18 @@ impl TryFrom<wire::Config> for Config {
         let interfaces = crate::v4_find_interfaces(v4.interfaces.as_deref())?;
 
         debug!(?interfaces, "using v4 interfaces");
+        for (name, key) in v4.ddns.iter().flat_map(|ddns| &ddns.tsig_keys) {
+            if matches!(
+                key.algorithm,
+                TsigAlgorithm::HmacMd5 | TsigAlgorithm::HmacSha1
+            ) {
+                warn!(
+                    key = name,
+                    "dora can't sign with this TSIG key: hmac-md5 and hmac-sha1 are not \
+                     supported, so DNS updates that use it fail. Use hmac-sha256 or stronger"
+                );
+            }
+        }
         // resolve global options and named policies once so they can be folded
         // into every network/range/reservation below.
         let global_opts = v4.options.clone().map(|o| o.get()).unwrap_or_default();
@@ -88,6 +102,7 @@ impl TryFrom<wire::Config> for Config {
             chaddr_only: v4.chaddr_only,
             bootp_enable: v4.bootp_enable,
             rapid_commit: v4.rapid_commit,
+            allowed_relays: v4.allowed_relays,
             flood_threshold: v4.flood_protection_threshold.map(|f| FloodThreshold {
                 packets: f.packets.get(),
                 period: Duration::from_secs(f.secs.get() as u64),
@@ -124,6 +139,13 @@ impl TryFrom<wire::Config> for Config {
 impl Config {
     pub fn ddns(&self) -> Option<&Ddns> {
         self.ddns.as_ref()
+    }
+    /// Whether to answer messages forwarded by the relay agent at `giaddr`: the
+    /// answer goes to that address, whoever sent the message.
+    pub fn is_relay_allowed(&self, giaddr: Ipv4Addr) -> bool {
+        self.allowed_relays
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|net| net.contains(&giaddr)))
     }
     /// global DHCPv4 options. Already merged into every range/reservation's
     /// options; exposed for response paths that have no range to draw from.

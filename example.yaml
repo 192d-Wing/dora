@@ -35,6 +35,14 @@ v4:
     #
     # rapid_commit: false
     #
+    # (default: any) The relay agents to answer, as subnets that `giaddr` must be in.
+    # Replies to a relayed message go to `giaddr`, which the sender can choose freely,
+    # so list your relays if others can reach the server.
+    #
+    # allowed_relays:
+    #     - 10.0.0.1/32
+    #     - 10.1.0.0/24
+    #
     # (default off) The DHCP flood attack protection enables the DHCP device to detect DHCP
     # flood attacks according to the DHCP packet rate threshold on a per-MAC basis.
     # By default this section is not enabled.
@@ -384,7 +392,7 @@ v4:
         # map of tsig keys. DNS servers reference these by name
         tsig_keys:
             key_foo:
-              algorithm: "hmac-sha1"
+              algorithm: "hmac-sha256"
               # b64 key data
               data: "<keydata>"
 

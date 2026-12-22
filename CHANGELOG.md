@@ -50,7 +50,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TSIG keys are kept out of the debug log. The database file of `dora-embedded`
   and config files written by the management API are readable only by their owner
   from the start.
-- GitHub Actions are pinned to commits.
+- GitHub Actions, the builder image and the PostgreSQL image are pinned, CI runs
+  `cargo audit`, and published images have a signed build provenance. See
+  `docs/docker.md`.
+- **Breaking: text after a complete client class expression is an error.** It
+  used to be ignored, so a mistyped condition could match more than intended.
+- **Breaking: `.env` is only read from the working directory**, no longer from
+  its parents.
+- New `v4.allowed_relays` setting: the relay agents (`giaddr`) to answer.
+- The management API records a change before making it, also when it fails, with
+  how the caller authenticated and what was asked for (`actor` and `input` of an
+  operation). It logs refused requests with their address.
+- Replacing the client CA of the management API ends the connections it let in,
+  and no connection lasts longer than an hour.
+- Errors about an invalid config no longer quote the values in it.
+- Config candidates that were never activated are deleted once there are 100
+  newer ones. At most two lease listings run at the same time.
+- With `cache_threshold`, a renewal is only confirmed from the cache while the
+  lease still exists in the database.
+- A DHCPv4 message with an invalid hardware address length no longer causes a
+  panic when the forensic log is enabled.
 - An option requested repeatedly by a DHCPv6 client is returned once.
 - At most 8 IA_NA and 8 IA_PD options are processed per DHCPv6 message (was 64),
   and at most 8 addresses or prefixes in each.
@@ -86,8 +105,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it still connect with P-384, X25519 or P-256. X25519MLKEM768 is not accepted.
   Building from source needs a C compiler. `rustls` moves to 0.23.49.
 
+- **Breaking: the services exit with a non-zero status when they fail**, so that a
+  supervisor can tell. They used to log the error and exit with 0.
+- **Breaking: overlapping `pd_pools` must have the same `delegated_len`.**
+- The Helm chart deploys the version of dora it was released with instead of
+  `latest`.
+- On PostgreSQL, leases expire by the database's clock, so servers whose clocks
+  differ agree.
+- A TSIG key with `hmac-md5` or `hmac-sha1`, which dora can't sign with, is
+  reported when the config is loaded. The examples use `hmac-sha256`.
+
 ### Fixed
 
+- On PostgreSQL, clients that ask for a new address at the same moment no longer
+  have to retry.
+- If activating a config fails, the previous config file is restored.
+- `dora-api` sees reservations and mode changes made through other replicas.
 - On PostgreSQL, an expired address can no longer be given to two clients that
   ask for it at the same moment.
 - A repeated DHCPDISCOVER no longer turns a client's lease into a short offer.

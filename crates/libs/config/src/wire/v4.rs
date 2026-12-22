@@ -77,6 +77,9 @@ pub struct Config {
     pub bootp_enable: bool,
     #[serde(default = "default_rapid_commit")]
     pub rapid_commit: bool,
+    /// relay agents (`giaddr`) to answer; any if absent
+    #[serde(default)]
+    pub allowed_relays: Option<Vec<Ipv4Net>>,
     /// global DHCPv4 options: applied to every network/range/reservation unless
     /// a more specific level sets the same option code.
     #[serde(default)]
@@ -100,6 +103,7 @@ impl Default for Config {
             cache_threshold: default_cache_threshold(),
             bootp_enable: default_bootp_enable(),
             rapid_commit: default_rapid_commit(),
+            allowed_relays: None,
             options: None,
             policies: HashMap::new(),
             networks: HashMap::new(),

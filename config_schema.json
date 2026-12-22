@@ -660,6 +660,11 @@
                     "description": "enable v4 rapid commit, RFC 4039 (default false)",
                     "type": "boolean"
                 },
+                "allowed_relays": {
+                    "description": "relay agents to answer, as CIDR subnets matched against `giaddr`; messages forwarded by others are dropped (default: all are answered)",
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
                 "cache_threshold": {
                     "description": "percent (0-100) of lease time during which a renew returns the existing lease rather than extending it (default 0)",
                     "type": "integer",

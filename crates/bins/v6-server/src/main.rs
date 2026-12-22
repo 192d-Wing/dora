@@ -18,7 +18,7 @@ use dora_core::{
     tracing::*,
 };
 use dora_runtime::{
-    Shared, bootstrap, build_runtime, flatten, shutdown_signal, spawn_state_refresher,
+    Shared, bootstrap, build_runtime, flatten, run, shutdown_signal, spawn_state_refresher,
 };
 use leases_v6::LeasesV6;
 use message_type::MsgType;
@@ -31,30 +31,20 @@ use jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() -> Result<()> {
-    // Load `.env` BEFORE clap parses: the `env` attributes read the process
-    // environment at parse time, and dotenvy never overrides a variable that is
-    // already set, so an explicit environment still wins (#64). The outcome is
-    // logged once tracing is up.
-    let dotenv = dotenv::dotenv();
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
     // not `config`: the database URL in it may hold a password
     debug!(?trace_config);
     match dotenv {
-        Ok(path) => debug!(?path, ".env loaded"),
+        Ok(()) => info!("loaded .env from the current directory"),
         Err(err) => debug!(?err, ".env file not loaded"),
     }
 
     let rt = build_runtime(&config)?;
-    rt.block_on(async move {
-        match tokio::spawn(async move { start(config).await }).await {
-            Err(err) => error!(?err, "failed to start server"),
-            Ok(Err(err)) => error!(?err, "exited with error"),
-            Ok(_) => debug!("exiting..."),
-        }
-    });
-
-    Ok(())
+    rt.block_on(run(start(config)))
 }
 
 async fn start(config: cli::Config) -> Result<()> {

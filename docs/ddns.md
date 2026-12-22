@@ -31,7 +31,7 @@ ddns:
     # map of tsig keys. DNS servers reference these by name
     tsig_keys:
         key_foo:
-          algorithm: "hmac-sha1"
+          algorithm: "hmac-sha256"
           data: "<keydata>"
 ```
 

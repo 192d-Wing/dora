@@ -101,6 +101,12 @@ impl Plugin<Message> for MsgType {
             req = %ctx.msg(),
         );
 
+        let giaddr = req.giaddr();
+        if !giaddr.is_unspecified() && !self.cfg.v4().is_relay_allowed(giaddr) {
+            debug!(%giaddr, "relay agent is not in `allowed_relays`; dropping");
+            return Ok(Action::NoResponse);
+        }
+
         // Honor the server mode before doing any work. Drain / maintenance /
         // shutting-down suppress new lease acquisition; maintenance additionally
         // suppresses renewals, taking the server fully out of service. New
@@ -694,6 +700,37 @@ mod tests {
                 .opts()
                 .has_msg_type(v4::MessageType::Ack)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_allowed_relays_are_answered() -> Result<()> {
+        for (allowed, giaddr, answered) in [
+            ("", "192.168.0.1", true),
+            ("[192.168.0.0/30]", "192.168.0.1", true),
+            ("[192.168.0.0/30]", "192.168.0.9", false),
+            ("[]", "192.168.0.1", false),
+            // not relayed
+            ("[]", "0.0.0.0", true),
+        ] {
+            let mut yaml = SAMPLE_YAML.to_owned();
+            if !allowed.is_empty() {
+                yaml = yaml.replacen("v4:\n", &format!("v4:\n    allowed_relays: {allowed}\n"), 1);
+            }
+            let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(yaml)?))?;
+            let mut ctx = util::blank_ctx(
+                "192.168.0.1:67".parse()?,
+                "192.168.0.1".parse()?,
+                giaddr.parse()?,
+                v4::MessageType::Discover,
+            )?;
+            let action = plugin.handle(&mut ctx).await?;
+            assert_eq!(
+                action != Action::NoResponse,
+                answered,
+                "{allowed:?} {giaddr}"
+            );
+        }
         Ok(())
     }
 

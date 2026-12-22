@@ -15,6 +15,7 @@
 use icmp_ping::{Icmpv4, Icmpv6, Listener, NeighborSolicitor, PingReply};
 
 use async_trait::async_trait;
+use config::reservations::{RuntimeReservation, RuntimeReservations};
 use ipnet::Ipv6Net;
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
@@ -298,8 +299,17 @@ pub trait Storage: Send + Sync + 'static {
         &self,
         candidate_id: &str,
     ) -> Result<Option<ConfigCandidateRecord>, Self::Error>;
-    /// list config candidates, newest first
-    async fn list_config_candidates(&self) -> Result<Vec<ConfigCandidateRecord>, Self::Error>;
+    /// Up to `limit` config candidates after the first `offset`, newest first,
+    /// and how many there are in total. Their `document` is left empty: each may
+    /// be large.
+    async fn list_config_candidates(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize), Self::Error>;
+    /// Delete all but the newest `keep` of the candidates that were never
+    /// activated. Returns how many were deleted.
+    async fn prune_config_candidates(&self, keep: usize) -> Result<usize, Self::Error>;
     /// the currently active candidate (status `activated`), if any
     async fn active_config_candidate(&self) -> Result<Option<ConfigCandidateRecord>, Self::Error>;
     /// atomically supersede the current active candidate and mark `candidate_id`
@@ -858,6 +868,39 @@ where
         Ok(self.store.list_reservations().await?)
     }
 
+    /// Replace the contents of the in-memory `reservations` with what is stored.
+    /// They are kept if that can't be read.
+    pub async fn load_reservations(
+        &self,
+        reservations: &RuntimeReservations,
+    ) -> Result<(), IpError<T::Error>> {
+        let records = self.list_reservations().await?;
+        let loaded: Vec<_> = records
+            .iter()
+            .filter_map(|r| {
+                RuntimeReservation::from_parts(
+                    &r.family,
+                    &r.ip,
+                    r.prefix.as_deref(),
+                    r.network.clone(),
+                    &r.match_json,
+                    r.options_json.as_deref(),
+                    r.class.clone(),
+                    // out-of-range (negative / >u32) degrades to the default
+                    // lease rather than a wrapped value
+                    r.lease_time.and_then(|l| u32::try_from(l).ok()),
+                )
+                .inspect_err(
+                    |err| warn!(?err, ip = %r.ip, "skipping malformed runtime reservation"),
+                )
+                .ok()
+            })
+            .collect();
+        debug!(count = loaded.len(), "loaded runtime reservations");
+        reservations.load(loaded);
+        Ok(())
+    }
+
     /// read the persisted cluster server mode (`None` if unset)
     pub async fn get_server_mode(&self) -> Result<Option<String>, IpError<T::Error>> {
         Ok(self.store.get_server_mode().await?)
@@ -884,11 +927,19 @@ where
         Ok(self.store.get_config_candidate(candidate_id).await?)
     }
 
-    /// list config candidates, newest first
+    /// a page of config candidates without their documents, newest first, and
+    /// the total number
     pub async fn list_config_candidates(
         &self,
-    ) -> Result<Vec<ConfigCandidateRecord>, IpError<T::Error>> {
-        Ok(self.store.list_config_candidates().await?)
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize), IpError<T::Error>> {
+        Ok(self.store.list_config_candidates(offset, limit).await?)
+    }
+
+    /// delete all but the newest `keep` candidates that were never activated
+    pub async fn prune_config_candidates(&self, keep: usize) -> Result<usize, IpError<T::Error>> {
+        Ok(self.store.prune_config_candidates(keep).await?)
     }
 
     /// the currently active config candidate, if any
