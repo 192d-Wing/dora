@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Semver-compatible dependency refresh clearing 19 `cargo audit` findings:
+  `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `rustls` 0.23.47
+  (RUSTSEC-2026-0346 to -0349), `rustls-webpki` 0.103.17 (RUSTSEC-2026-0382),
+  `webpki-roots` / `webpki-root-certs` 1.0.12 (RUSTSEC-2026-0381, -0383),
+  `url` 2.5.9 (RUSTSEC-2026-0592), and `quinn-proto` / `quinn-udp`, which are
+  locked but not built on Linux. Also clears the `tokio` (RUSTSEC-2026-0386)
+  and `rustix` (RUSTSEC-2026-0486) soundness warnings and four yanked crates.
+
+### Fixed
+
+- `register_derive_impl` declares the `syn` `extra-traits` feature it uses,
+  instead of relying on another crate in the build to enable it.
+
 ## [0.8.2] - 2026-10-11
 
 ### Security
