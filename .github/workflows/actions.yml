@@ -95,7 +95,7 @@ jobs:
     # committed sqlx-data.json; only the running tests need this service.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_USER: dora
           POSTGRES_PASSWORD: dora
@@ -182,6 +182,22 @@ jobs:
             echo "::error::sqlx is linked into dora-embedded"; exit 1
           fi
 
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # nextest
+        with:
+          tool: cargo-audit
+
+      # exceptions, with reasons, are in .cargo/audit.toml
+      - name: Run cargo audit
+        run: cargo audit
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
@@ -248,7 +264,7 @@ jobs:
     # same service and DATABASE_URL.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_USER: dora
           POSTGRES_PASSWORD: dora

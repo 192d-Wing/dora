@@ -151,15 +151,16 @@ no ASNs or peer addresses are needed here.
 
 ## Step 6 — (optional) Set the image tag and storage class
 
-- **Image tag** defaults to `latest`. To pin a version:
+- **Image tag** defaults to the version of dora the chart was
+  released with. To use another one:
 
   ```yaml
   # in deploy/chart/sites/<site>/values.yaml
   image:
-    tag: v0.7.0
+    tag: 0.8.2
   ```
 
-  Or pass it on the command line: `--set image.tag=v0.7.0`
+  Or pass it on the command line: `--set image.tag=0.8.2`
 
 - **Storage class** for the Postgres volume defaults to the cluster default. For
   K3s set `db.storageClass: local-path` in your site values.
@@ -244,12 +245,11 @@ DHCP servers run as root for ports 67 and 547, with only `NET_BIND_SERVICE` and
 
 ## Upgrading
 
-Set the new image tag and upgrade the release:
+Check out the new version, whose chart uses its images, and upgrade the release:
 
 ```sh
 helm upgrade dora deploy/chart/ -n dora \
-  -f deploy/chart/sites/<site>/values.yaml \
-  --set image.tag=v0.8.0
+  -f deploy/chart/sites/<site>/values.yaml
 ```
 
 New pods run the embedded migrations on startup, so schema changes apply

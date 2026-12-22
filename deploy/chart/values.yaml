@@ -13,7 +13,8 @@ image:
   v6: usg-dora-v6
   api: usg-dora-api
   migrate: usg-dora-migrate
-  tag: latest
+  # -- Defaults to the version of dora this chart was released with (`appVersion`).
+  tag: ""
 
 # -- LoadBalancer VIPs assigned via Cilium LB-IPAM. Override per site.
 vips:
@@ -33,7 +34,7 @@ db:
   name: dora
   storageClass: ""
   storageSize: 10Gi
-  image: postgres:16
+  image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
   tls:
     # -- Existing Secret with `tls.crt`, `tls.key` and `ca.crt` for PostgreSQL.
     # The certificate must be valid for the DNS name `usg-dora-db`. Restart the
