@@ -73,6 +73,33 @@ impl MsgType {
             .map(|flood| flood.is_allowed(id))
             .unwrap_or(true)
     }
+
+    /// Honor the server mode before doing any work. Drain / maintenance /
+    /// shutting-down suppress new lease acquisition; maintenance additionally
+    /// suppresses renewals, taking the server fully out of service. New
+    /// acquisition is a DISCOVER, a SELECTING / INIT-REBOOT REQUEST or any BOOTP
+    /// request; renewals are RENEWING / REBINDING REQUESTs (classified by
+    /// `request_state`). Other message types (RELEASE, DECLINE, INFORM) are
+    /// always processed.
+    fn is_suppressed(&self, ctx: &MsgContext<Message>, msg_type: Option<MessageType>) -> bool {
+        let mode = self.mode.get();
+        let suppressed = match msg_type {
+            // no message type: BOOTP
+            Some(MessageType::Discover) | None => mode.suppresses_new_leases(),
+            Some(MessageType::Request) => match ctx.request_state() {
+                RequestState::Renewing { .. } | RequestState::Rebinding { .. } => {
+                    mode.suppresses_renewals()
+                }
+                // SELECTING, INIT-REBOOT, and malformed/Unknown
+                _ => mode.suppresses_new_leases(),
+            },
+            _ => false,
+        };
+        if suppressed {
+            debug!(?mode, ?msg_type, "server mode suppresses message; dropping");
+        }
+        suppressed
+    }
 }
 
 #[async_trait]
@@ -107,49 +134,8 @@ impl Plugin<Message> for MsgType {
             return Ok(Action::NoResponse);
         }
 
-        // Honor the server mode before doing any work. Drain / maintenance /
-        // shutting-down suppress new lease acquisition; maintenance additionally
-        // suppresses renewals, taking the server fully out of service. New
-        // acquisition is a DISCOVER or a SELECTING / INIT-REBOOT REQUEST;
-        // renewals are RENEWING / REBINDING REQUESTs (classified by
-        // `request_state`). Other message types (RELEASE, DECLINE, INFORM) are
-        // always processed.
-        let mode = self.mode.get();
-        match msg_type {
-            Some(MessageType::Discover) if mode.suppresses_new_leases() => {
-                debug!(
-                    ?mode,
-                    "server mode suppresses new leases; dropping DISCOVER"
-                );
-                return Ok(Action::NoResponse);
-            }
-            Some(MessageType::Request) => {
-                // RENEWING / REBINDING extend an existing lease; everything else
-                // (SELECTING, INIT-REBOOT, and malformed/Unknown) is treated as a
-                // new acquisition for the purpose of mode enforcement.
-                let is_renewal = matches!(
-                    ctx.request_state(),
-                    RequestState::Renewing { .. } | RequestState::Rebinding { .. }
-                );
-                let suppress = if is_renewal {
-                    mode.suppresses_renewals()
-                } else {
-                    mode.suppresses_new_leases()
-                };
-                if suppress {
-                    debug!(
-                        ?mode,
-                        is_renewal, "server mode suppresses REQUEST; dropping"
-                    );
-                    return Ok(Action::NoResponse);
-                }
-            }
-            // BOOTP: every request is a new acquisition
-            None if mode.suppresses_new_leases() => {
-                debug!(?mode, "server mode suppresses new leases; dropping BOOTP");
-                return Ok(Action::NoResponse);
-            }
-            _ => {}
+        if self.is_suppressed(ctx, msg_type) {
+            return Ok(Action::NoResponse);
         }
 
         let client_id = self.cfg.v4().client_id(req).to_vec(); // to_vec required b/c of borrowck error
