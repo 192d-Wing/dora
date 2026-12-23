@@ -543,6 +543,21 @@ fn check_pd_pools(networks: &BTreeMap<Ipv6Net, Network>) -> Result<()> {
     Ok(())
 }
 
+/// A range must be in its network, and have lifetimes that clients accept.
+/// (`pd_pools` usually are outside: a delegated prefix is for the networks behind
+/// the client.)
+fn check_range(range: &NetRange, subnet: &Ipv6Net) -> Result<()> {
+    let (start, end) = (range.start(), range.end());
+    if !subnet.contains(&start) || !subnet.contains(&end) {
+        bail!("range {start}-{end} is not within its network {subnet}");
+    }
+    check_lifetimes(
+        &format!("range {start}-{end}"),
+        range.preferred(),
+        range.valid(),
+    )
+}
+
 /// A preferred lifetime greater than the valid lifetime produces a wire-invalid
 /// IAADDR/IAPREFIX that clients MUST discard (RFC 8415 §21.6). Reject it in config.
 fn check_lifetimes(what: &str, preferred: LeaseTime, valid: LeaseTime) -> Result<()> {
@@ -796,21 +811,8 @@ impl TryFrom<wire::v6::Config> for Config {
                     .into_iter()
                     .map(|r| NetRange::from_wire(r, &config))
                     .collect();
-                for r in &ranges {
-                    // (`pd_pools` usually are outside: a delegated prefix is for
-                    // the networks behind the client)
-                    if !subnet.contains(&r.start()) || !subnet.contains(&r.end()) {
-                        bail!(
-                            "range {}-{} is not within its network {subnet}",
-                            r.start(),
-                            r.end()
-                        );
-                    }
-                    check_lifetimes(
-                        &format!("range {}-{}", r.start(), r.end()),
-                        r.preferred(),
-                        r.valid(),
-                    )?;
+                for range in &ranges {
+                    check_range(range, &subnet)?;
                 }
                 let pd_pools: Vec<PdPool> = pd_pools
                     .into_iter()
