@@ -113,7 +113,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "api-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "config",
@@ -507,7 +507,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client-classification"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "criterion",
  "hex",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "client-protection"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "config",
  "dashmap",
@@ -559,7 +559,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "config"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -783,7 +783,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "ddns"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "dora-cfg"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "dora-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "dora-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "config",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "embedded"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -995,7 +995,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "env-parser"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
 ]
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "external-api"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1137,7 +1137,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forensic-log"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dora-core",
  "leases",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "icmp-ping"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dora-core",
  "parking_lot 0.13.0",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "integration-tests"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "ip-manager"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "client-protection",
@@ -2009,7 +2009,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leases"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "client-protection",
  "config",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "leases-v6"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "config",
  "dora-core",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "message-type"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "client-protection",
  "config",
@@ -2199,7 +2199,7 @@ checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "migrate"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "dora-core",
@@ -3134,7 +3134,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "register_derive"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dora-core",
  "register_derive_impl",
@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "register_derive_impl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dora-core",
  "proc-macro2",
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "static-addr"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "config",
  "dora-core",
@@ -4083,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "topo_sort"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -4431,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "v4-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "config",
@@ -4447,7 +4447,7 @@ dependencies = [
 
 [[package]]
 name = "v6-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "config",
