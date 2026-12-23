@@ -16,22 +16,46 @@ import Spinner from "@cloudscape-design/components/spinner";
 import Toggle from "@cloudscape-design/components/toggle";
 import TokenGroup from "@cloudscape-design/components/token-group";
 import TextFilter from "@cloudscape-design/components/text-filter";
-import { api, post, ConfigDocument } from "../api";
+import { api, editableConfig, listAll, stageConfig, ConfigDocument } from "../api";
+import {
+  EMPTY_V4_FORM,
+  EMPTY_V6_FORM,
+  IPV4_RE,
+  IPV6_RE,
+  MULTI_VALUE_TYPES,
+  OptionEntry,
+  PoolFormState,
+  PoolRow,
+  V6PoolFormState,
+  V6PoolRow,
+  applyV4Pool,
+  applyV6Pool,
+  countInRange,
+  extractV4Pools,
+  extractV6Pools,
+  removeV4Pool,
+  removeV6Pool,
+  v4RangeCapacity,
+  v6RangeCapacity,
+  validateIpv4,
+  validateIpv4Cidr,
+  validateIpv6,
+  validateIpv6Cidr,
+  validateInNetwork,
+  validateRangeOrder,
+} from "../pools";
 import { useNotifications } from "../components/Notifications";
-
-interface OptionEntry {
-  code: string;
-  type: string;
-  values: string[];
-}
 
 const OPTION_TYPES = [
   { label: "ip", value: "ip" },
   { label: "str", value: "str" },
   { label: "domain", value: "domain" },
+  { label: "bool", value: "bool" },
   { label: "u8", value: "u8" },
   { label: "u16", value: "u16" },
   { label: "u32", value: "u32" },
+  { label: "i8", value: "i8" },
+  { label: "i16", value: "i16" },
   { label: "i32", value: "i32" },
   { label: "b64", value: "b64" },
   { label: "hex", value: "hex" },
@@ -250,41 +274,6 @@ function optionLabel(code: string, family: "v4" | "v6"): string {
   return name ? `${code} (${name})` : code;
 }
 
-const MULTI_VALUE_TYPES = new Set(["ip", "domain"]);
-
-function extractOptions(opts: Record<string, unknown> | undefined): OptionEntry[] {
-  if (!opts) return [];
-  const valuesMap = opts.values as Record<string, Record<string, unknown>> | undefined;
-  if (!valuesMap) return [];
-  return Object.entries(valuesMap).map(([code, opt]) => {
-    let vals: string[];
-    if (Array.isArray(opt.value)) {
-      vals = opt.value.map((v: unknown) =>
-        typeof v === "string" || typeof v === "number" ? String(v) : ""
-      ).filter(Boolean);
-    } else if (typeof opt.value === "string" || typeof opt.value === "number") {
-      vals = [String(opt.value)];
-    } else {
-      vals = [];
-    }
-    return {
-      code,
-      type: typeof opt.type === "string" ? opt.type : "ip",
-      values: vals,
-    };
-  });
-}
-
-function buildOptionsObj(entries: OptionEntry[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const entry of entries) {
-    if (!entry.code) continue;
-    const val = entry.values.length === 1 ? entry.values[0] : entry.values;
-    out[entry.code] = { type: entry.type, value: val };
-  }
-  return { values: out };
-}
-
 function TokenValueInput({
   values,
   onChange,
@@ -347,14 +336,14 @@ function OptionsEditor({
 
   const updateField = (idx: number, field: "code" | "type", val: string) => {
     const updated = options.map((opt, i) =>
-      i === idx ? { ...opt, [field]: val } : opt
+      i === idx ? { ...opt, [field]: val, raw: undefined } : opt
     );
     onChange(updated);
   };
 
   const updateValues = (idx: number, vals: string[]) => {
     const updated = options.map((opt, i) =>
-      i === idx ? { ...opt, values: vals } : opt
+      i === idx ? { ...opt, values: vals, raw: undefined } : opt
     );
     onChange(updated);
   };
@@ -377,6 +366,7 @@ function OptionsEditor({
             <FormField label={idx === 0 ? "Option Code" : undefined}>
               <Input
                 value={opt.code}
+                disabled={opt.readOnly}
                 onChange={({ detail }) => updateField(idx, "code", detail.value)}
                 placeholder="e.g. 6"
               />
@@ -389,7 +379,8 @@ function OptionsEditor({
           </div>
           <FormField label={idx === 0 ? "Type" : undefined}>
             <Select
-              selectedOption={OPTION_TYPES.find((t) => t.value === opt.type) ?? OPTION_TYPES[0]}
+              selectedOption={OPTION_TYPES.find((t) => t.value === opt.type) ?? { label: opt.type, value: opt.type }}
+              disabled={opt.readOnly}
               onChange={({ detail }) =>
                 updateField(idx, "type", detail.selectedOption.value ?? "ip")
               }
@@ -397,7 +388,9 @@ function OptionsEditor({
             />
           </FormField>
           <FormField label={idx === 0 ? "Value(s)" : undefined}>
-            {MULTI_VALUE_TYPES.has(opt.type) ? (
+            {opt.readOnly ? (
+              <Box color="text-status-inactive">Kept as it is. Edit it on the Configuration page.</Box>
+            ) : MULTI_VALUE_TYPES.has(opt.type) || opt.values.length > 1 ? (
               <TokenValueInput
                 values={opt.values}
                 onChange={(vals) => updateValues(idx, vals)}
@@ -423,451 +416,6 @@ function OptionsEditor({
   );
 }
 
-interface PoolRow {
-  name: string;
-  network: string;
-  rangeStart: string;
-  rangeEnd: string;
-  leaseDefault: string;
-  leaseMin: string;
-  leaseMax: string;
-  serverId: string;
-  probationPeriod: string;
-  rangeIndex: number;
-  options: OptionEntry[];
-}
-
-interface PoolFormState {
-  name: string;
-  network: string;
-  rangeStart: string;
-  rangeEnd: string;
-  leaseDefault: string;
-  leaseMin: string;
-  leaseMax: string;
-  serverId: string;
-  probationPeriod: string;
-  pingCheck: boolean;
-  options: OptionEntry[];
-}
-
-const EMPTY_V4_FORM: PoolFormState = {
-  name: "",
-  network: "",
-  rangeStart: "",
-  rangeEnd: "",
-  leaseDefault: "86400",
-  leaseMin: "1200",
-  leaseMax: "604800",
-  serverId: "",
-  probationPeriod: "86400",
-  pingCheck: false,
-  options: [],
-};
-
-interface V6PoolRow {
-  name: string;
-  network: string;
-  type: "range" | "pd_pool";
-  rangeStart: string;
-  rangeEnd: string;
-  prefix: string;
-  delegatedLen: string;
-  leaseDefault: string;
-  preferredDefault: string;
-  rangeIndex: number;
-  options: OptionEntry[];
-}
-
-interface V6PoolFormState {
-  name: string;
-  network: string;
-  type: "range" | "pd_pool";
-  rangeStart: string;
-  rangeEnd: string;
-  prefix: string;
-  delegatedLen: string;
-  leaseDefault: string;
-  preferredDefault: string;
-  options: OptionEntry[];
-}
-
-const EMPTY_V6_FORM: V6PoolFormState = {
-  name: "",
-  network: "",
-  type: "range",
-  rangeStart: "",
-  rangeEnd: "",
-  prefix: "",
-  delegatedLen: "64",
-  leaseDefault: "3600",
-  preferredDefault: "3600",
-  options: [],
-};
-
-function extractV4Pools(doc: Record<string, unknown>): PoolRow[] {
-  const rows: PoolRow[] = [];
-  const v4 = doc.v4 as Record<string, unknown> | undefined;
-  if (!v4) return rows;
-  const networks = v4.networks as Record<string, Record<string, unknown>> | undefined;
-  if (!networks) return rows;
-
-  for (const [network, netCfg] of Object.entries(networks)) {
-    const ranges = netCfg.ranges as Array<Record<string, unknown>> | undefined;
-    const serverId = String(netCfg.server_id ?? "");
-    const probationPeriod = String(netCfg.probation_period ?? "");
-    if (!ranges || ranges.length === 0) {
-      rows.push({
-        name: typeof netCfg.name === "string" ? netCfg.name : "",
-        network,
-        rangeStart: "-",
-        rangeEnd: "-",
-        leaseDefault: "-",
-        leaseMin: "-",
-        leaseMax: "-",
-        serverId,
-        probationPeriod,
-        rangeIndex: -1,
-        options: [],
-      });
-      continue;
-    }
-    ranges.forEach((range, idx) => {
-      const config = range.config as Record<string, unknown> | undefined;
-      const leaseTime = config?.lease_time as Record<string, unknown> | undefined;
-      const opts = range.options as Record<string, unknown> | undefined;
-      rows.push({
-        name: (typeof range.name === "string" && range.name) || (typeof netCfg.name === "string" && netCfg.name) || "",
-        network,
-        rangeStart: String(range.start ?? ""),
-        rangeEnd: String(range.end ?? ""),
-        leaseDefault: String(leaseTime?.default ?? ""),
-        leaseMin: String(leaseTime?.min ?? ""),
-        leaseMax: String(leaseTime?.max ?? ""),
-        serverId,
-        probationPeriod,
-        rangeIndex: idx,
-        options: extractOptions(opts),
-      });
-    });
-  }
-  return rows;
-}
-
-function extractV6Pools(doc: Record<string, unknown>): V6PoolRow[] {
-  const rows: V6PoolRow[] = [];
-  const v6 = doc.v6 as Record<string, unknown> | undefined;
-  if (!v6) return rows;
-  const networks = v6.networks as Record<string, Record<string, unknown>> | undefined;
-  if (!networks) return rows;
-
-  for (const [network, netCfg] of Object.entries(networks)) {
-    const ranges = netCfg.ranges as Array<Record<string, unknown>> | undefined;
-    const pdPools = netCfg.pd_pools as Array<Record<string, unknown>> | undefined;
-
-    if (ranges) {
-      ranges.forEach((range, idx) => {
-        const config = range.config as Record<string, unknown> | undefined;
-        const leaseTime = config?.lease_time as Record<string, unknown> | undefined;
-        const preferredTime = config?.preferred_time as Record<string, unknown> | undefined;
-        const opts = range.options as Record<string, unknown> | undefined;
-        const rangeName = (typeof range.name === "string" && range.name)
-          || (typeof netCfg.name === "string" && netCfg.name) || "";
-        rows.push({
-          name: rangeName,
-          network,
-          type: "range",
-          rangeStart: String(range.start ?? ""),
-          rangeEnd: String(range.end ?? ""),
-          prefix: "",
-          delegatedLen: "",
-          leaseDefault: String(leaseTime?.default ?? ""),
-          preferredDefault: String(preferredTime?.default ?? ""),
-          rangeIndex: idx,
-          options: extractOptions(opts),
-        });
-      });
-    }
-    if (pdPools) {
-      pdPools.forEach((pool, idx) => {
-        const config = pool.config as Record<string, unknown> | undefined;
-        const leaseTime = config?.lease_time as Record<string, unknown> | undefined;
-        const preferredTime = config?.preferred_time as Record<string, unknown> | undefined;
-        const opts = pool.options as Record<string, unknown> | undefined;
-        const poolName = (typeof pool.name === "string" && pool.name)
-          || (typeof netCfg.name === "string" && netCfg.name) || "";
-        rows.push({
-          name: poolName,
-          network,
-          type: "pd_pool",
-          rangeStart: "",
-          rangeEnd: "",
-          prefix: String(pool.prefix ?? ""),
-          delegatedLen: String(pool.delegated_len ?? ""),
-          leaseDefault: String(leaseTime?.default ?? ""),
-          preferredDefault: String(preferredTime?.default ?? ""),
-          rangeIndex: idx,
-          options: extractOptions(opts),
-        });
-      });
-    }
-    if (!ranges?.length && !pdPools?.length) {
-      rows.push({
-        name: typeof netCfg.name === "string" ? netCfg.name : "",
-        network,
-        type: "range",
-        rangeStart: "-",
-        rangeEnd: "-",
-        prefix: "",
-        delegatedLen: "",
-        leaseDefault: "-",
-        preferredDefault: "-",
-        rangeIndex: -1,
-        options: [],
-      });
-    }
-  }
-  return rows;
-}
-
-function applyV4Pool(
-  doc: Record<string, unknown>,
-  form: PoolFormState,
-  editNetwork?: string,
-  editRangeIndex?: number
-): Record<string, unknown> {
-  const clone = JSON.parse(JSON.stringify(doc));
-  if (!clone.v4) clone.v4 = {};
-  if (!(clone.v4 as Record<string, unknown>).networks)
-    (clone.v4 as Record<string, unknown>).networks = {};
-  const networks = (clone.v4 as Record<string, unknown>).networks as Record<
-    string,
-    Record<string, unknown>
-  >;
-
-  const newRange: Record<string, unknown> = {
-    ...(form.name ? { name: form.name } : {}),
-    start: form.rangeStart,
-    end: form.rangeEnd,
-    config: {
-      lease_time: {
-        default: parseInt(form.leaseDefault, 10) || 86400,
-        min: parseInt(form.leaseMin, 10) || 1200,
-        max: parseInt(form.leaseMax, 10) || 604800,
-      },
-    },
-    ...(form.options.length > 0 ? { options: buildOptionsObj(form.options) } : {}),
-  };
-
-  if (editNetwork != null && editRangeIndex != null && editRangeIndex >= 0) {
-    const net = networks[editNetwork];
-    if (net) {
-      if (form.network !== editNetwork) {
-        const ranges = net.ranges as Array<Record<string, unknown>>;
-        ranges.splice(editRangeIndex, 1);
-        if (ranges.length === 0 && !net.reservations) delete networks[editNetwork];
-      }
-
-      if (!networks[form.network]) {
-        networks[form.network] = {
-          probation_period: parseInt(form.probationPeriod, 10) || 86400,
-          ...(form.serverId ? { server_id: form.serverId } : {}),
-          ...(form.pingCheck ? { ping_check: true } : {}),
-          ranges: [],
-        };
-      }
-      const target = networks[form.network];
-      if (!target.ranges) target.ranges = [];
-
-      if (form.network === editNetwork) {
-        (target.ranges as Array<Record<string, unknown>>)[editRangeIndex] = newRange;
-      } else {
-        (target.ranges as Array<Record<string, unknown>>).push(newRange);
-      }
-    }
-  } else {
-    if (!networks[form.network]) {
-      networks[form.network] = {
-        probation_period: parseInt(form.probationPeriod, 10) || 86400,
-        ...(form.serverId ? { server_id: form.serverId } : {}),
-        ...(form.pingCheck ? { ping_check: true } : {}),
-        ranges: [],
-      };
-    }
-    const net = networks[form.network];
-    if (!net.ranges) net.ranges = [];
-    (net.ranges as Array<Record<string, unknown>>).push(newRange);
-  }
-
-  return clone;
-}
-
-function applyV6Pool(
-  doc: Record<string, unknown>,
-  form: V6PoolFormState,
-  editNetwork?: string,
-  editRangeIndex?: number,
-  editType?: "range" | "pd_pool"
-): Record<string, unknown> {
-  const clone = JSON.parse(JSON.stringify(doc));
-  if (!clone.v6) clone.v6 = {};
-  if (!(clone.v6 as Record<string, unknown>).networks)
-    (clone.v6 as Record<string, unknown>).networks = {};
-  const networks = (clone.v6 as Record<string, unknown>).networks as Record<
-    string,
-    Record<string, unknown>
-  >;
-
-  const timeCfg = {
-    config: {
-      lease_time: { default: parseInt(form.leaseDefault, 10) || 3600 },
-      preferred_time: { default: parseInt(form.preferredDefault, 10) || 3600 },
-    },
-  };
-
-  if (editNetwork != null && editRangeIndex != null && editRangeIndex >= 0) {
-    const net = networks[editNetwork];
-    if (net) {
-      const key = editType === "pd_pool" ? "pd_pools" : "ranges";
-      const arr = net[key] as Array<Record<string, unknown>>;
-      if (arr) arr.splice(editRangeIndex, 1);
-    }
-  }
-
-  if (!networks[form.network]) {
-    networks[form.network] = {};
-  }
-  const net = networks[form.network];
-
-  const optsPart = form.options.length > 0 ? { options: buildOptionsObj(form.options) } : {};
-
-  if (form.type === "range") {
-    if (!net.ranges) net.ranges = [];
-    (net.ranges as Array<Record<string, unknown>>).push({
-      ...(form.name ? { name: form.name } : {}),
-      start: form.rangeStart,
-      end: form.rangeEnd,
-      ...timeCfg,
-      ...optsPart,
-    });
-  } else {
-    if (!net.pd_pools) net.pd_pools = [];
-    (net.pd_pools as Array<Record<string, unknown>>).push({
-      ...(form.name ? { name: form.name } : {}),
-      prefix: form.prefix,
-      delegated_len: parseInt(form.delegatedLen, 10) || 64,
-      ...timeCfg,
-      ...optsPart,
-    });
-  }
-
-  return clone;
-}
-
-function removeV4Pool(
-  doc: Record<string, unknown>,
-  network: string,
-  rangeIndex: number
-): Record<string, unknown> {
-  const clone = structuredClone(doc);
-  const networks = (clone.v4 as Record<string, unknown>)?.networks as
-    Record<string, Record<string, unknown>> | undefined;
-  if (!networks?.[network]) return clone;
-  const net = networks[network];
-  const ranges = net.ranges as Array<Record<string, unknown>> | undefined;
-  if (ranges && rangeIndex >= 0) {
-    ranges.splice(rangeIndex, 1);
-    if (ranges.length === 0) delete net.ranges;
-  }
-  if (!net.ranges && !net.reservations) delete networks[network];
-  return clone;
-}
-
-function removeV6Pool(
-  doc: Record<string, unknown>,
-  network: string,
-  rangeIndex: number,
-  poolType: "range" | "pd_pool"
-): Record<string, unknown> {
-  const clone = structuredClone(doc);
-  const networks = (clone.v6 as Record<string, unknown>)?.networks as
-    Record<string, Record<string, unknown>> | undefined;
-  if (!networks?.[network]) return clone;
-  const net = networks[network];
-  const key = poolType === "pd_pool" ? "pd_pools" : "ranges";
-  const arr = net[key] as Array<Record<string, unknown>> | undefined;
-  if (arr && rangeIndex >= 0) {
-    arr.splice(rangeIndex, 1);
-    if (arr.length === 0) delete net[key];
-  }
-  if (!net.ranges && !net.pd_pools && !net.reservations) delete networks[network];
-  return clone;
-}
-
-const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/;
-const IPV4_CIDR_RE = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\/(?:[0-9]|[12]\d|3[0-2])$/;
-const IPV6_RE = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/;
-const IPV6_CIDR_RE = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\/\d{1,3}$/;
-
-function validateIpv4(value: string): string | undefined {
-  if (!value) return "Required";
-  if (!IPV4_RE.test(value)) return "Enter a valid IPv4 address (e.g. 192.168.1.10)";
-  return undefined;
-}
-
-function validateIpv4Cidr(value: string): string | undefined {
-  if (!value) return "Required";
-  if (!IPV4_CIDR_RE.test(value)) return "Enter a valid IPv4 CIDR (e.g. 192.168.1.0/24)";
-  return undefined;
-}
-
-function validateIpv6(value: string): string | undefined {
-  if (!value) return "Required";
-  if (!IPV6_RE.test(value)) return "Enter a valid IPv6 address (e.g. 2001:db8:1::100)";
-  return undefined;
-}
-
-function validateIpv6Cidr(value: string): string | undefined {
-  if (!value) return "Required";
-  if (!IPV6_CIDR_RE.test(value)) return "Enter a valid IPv6 CIDR (e.g. 2001:db8:1::/64)";
-  return undefined;
-}
-
-function validateRangeOrder(start: string, end: string, ipRe: RegExp): string | undefined {
-  if (!ipRe.test(start) || !ipRe.test(end)) return undefined;
-  if (start > end) return "Range end must be greater than or equal to start";
-  return undefined;
-}
-
-function ipv4ToNum(ip: string): number {
-  const parts = ip.split(".").map(Number);
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
-function v4RangeCapacity(start: string, end: string): number {
-  if (!IPV4_RE.test(start) || !IPV4_RE.test(end)) return 0;
-  return ipv4ToNum(end) - ipv4ToNum(start) + 1;
-}
-
-function ipv6ToBigInt(ip: string): bigint {
-  const full = ip.replace(/::/g, () => {
-    const existing = ip.split(":").filter(Boolean).length;
-    return ":" + "0:".repeat(8 - existing);
-  }).replace(/^:|:$/g, "");
-  const parts = full.split(":");
-  let result = 0n;
-  for (const part of parts) {
-    result = (result << 16n) | BigInt(parseInt(part || "0", 16));
-  }
-  return result;
-}
-
-function v6RangeCapacity(start: string, end: string): number {
-  if (!IPV6_RE.test(start) || !IPV6_RE.test(end)) return 0;
-  const diff = ipv6ToBigInt(end) - ipv6ToBigInt(start) + 1n;
-  return diff > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(diff);
-}
-
 function liveErr(value: string, validate: (v: string) => string | undefined, forceShow: boolean): string | undefined {
   if (!value && !forceShow) return undefined;
   return validate(value);
@@ -883,8 +431,8 @@ function V4PoolForm({
   showErrors: boolean;
 }) {
   const networkErr = liveErr(form.network, validateIpv4Cidr, showErrors);
-  const startErr = liveErr(form.rangeStart, validateIpv4, showErrors);
-  const endErr = liveErr(form.rangeEnd, (v) => validateIpv4(v) ?? validateRangeOrder(form.rangeStart, v, IPV4_RE), showErrors);
+  const startErr = liveErr(form.rangeStart, (v) => validateIpv4(v) ?? validateInNetwork(v, form.network), showErrors);
+  const endErr = liveErr(form.rangeEnd, (v) => validateIpv4(v) ?? validateInNetwork(v, form.network) ?? validateRangeOrder(form.rangeStart, v, IPV4_RE), showErrors);
 
   return (
     <SpaceBetween size="m">
@@ -992,9 +540,9 @@ function V6PoolForm({
 }) {
   const isRange = form.type === "range";
   const networkErr = liveErr(form.network, validateIpv6Cidr, showErrors);
-  const startErr = isRange ? liveErr(form.rangeStart, validateIpv6, showErrors) : undefined;
+  const startErr = isRange ? liveErr(form.rangeStart, (v) => validateIpv6(v) ?? validateInNetwork(v, form.network), showErrors) : undefined;
   const endErr = isRange
-    ? liveErr(form.rangeEnd, (v) => validateIpv6(v) ?? validateRangeOrder(form.rangeStart, v, IPV6_RE), showErrors)
+    ? liveErr(form.rangeEnd, (v) => validateIpv6(v) ?? validateInNetwork(v, form.network) ?? validateRangeOrder(form.rangeStart, v, IPV6_RE), showErrors)
     : undefined;
   const prefixErr = !isRange ? liveErr(form.prefix, validateIpv6Cidr, showErrors) : undefined;
 
@@ -1110,11 +658,11 @@ function UtilBar({ used, capacity }: { used: number; capacity: number }) {
 function V4Pools({
   config,
   onSaved,
-  leaseCounts,
+  leased,
 }: {
   config: ConfigDocument;
   onSaved: () => void;
-  leaseCounts: Record<string, number>;
+  leased: string[];
 }) {
   const { notify } = useNotifications();
   const allPools = extractV4Pools(config.document);
@@ -1141,7 +689,7 @@ function V4Pools({
     setError(null);
     try {
       const newDoc = removeV4Pool(config.document, deleteTarget.network, deleteTarget.rangeIndex);
-      await post("/v1/config/candidates", { document: newDoc });
+      await stageConfig(newDoc);
       notify("success", "Pool removal staged. Commit from the top nav.");
       setDeleteTarget(null);
       onSaved();
@@ -1153,6 +701,7 @@ function V4Pools({
   };
 
   const openAdd = () => {
+    setError(null);
     setForm(EMPTY_V4_FORM);
     setEditNetwork(undefined);
     setEditRangeIndex(undefined);
@@ -1161,17 +710,18 @@ function V4Pools({
   };
 
   const openEdit = (row: PoolRow) => {
+    setError(null);
     setForm({
       name: row.name,
       network: row.network,
       rangeStart: row.rangeStart === "-" ? "" : row.rangeStart,
       rangeEnd: row.rangeEnd === "-" ? "" : row.rangeEnd,
       leaseDefault: row.leaseDefault === "-" ? "86400" : row.leaseDefault,
-      leaseMin: row.leaseMin === "-" ? "1200" : row.leaseMin,
-      leaseMax: row.leaseMax === "-" ? "604800" : row.leaseMax,
+      leaseMin: row.leaseMin === "-" ? "" : row.leaseMin,
+      leaseMax: row.leaseMax === "-" ? "" : row.leaseMax,
       serverId: row.serverId,
       probationPeriod: row.probationPeriod || "86400",
-      pingCheck: false,
+      pingCheck: row.pingCheck,
       options: row.options,
     });
     setEditNetwork(row.network);
@@ -1184,6 +734,8 @@ function V4Pools({
     !!validateIpv4Cidr(form.network) ||
     !!validateIpv4(form.rangeStart) ||
     !!validateIpv4(form.rangeEnd) ||
+    !!validateInNetwork(form.rangeStart, form.network) ||
+    !!validateInNetwork(form.rangeEnd, form.network) ||
     !!validateRangeOrder(form.rangeStart, form.rangeEnd, IPV4_RE);
 
   const save = async () => {
@@ -1193,7 +745,7 @@ function V4Pools({
     setError(null);
     try {
       const newDoc = applyV4Pool(config.document, form, editNetwork, editRangeIndex);
-      await post("/v1/config/candidates", { document: newDoc });
+      await stageConfig(newDoc);
       notify("success", "Pool staged. Commit from the top nav.");
       setModalVisible(false);
       onSaved();
@@ -1243,7 +795,7 @@ function V4Pools({
             header: "Usage",
             cell: (r) => {
               const capacity = v4RangeCapacity(r.rangeStart, r.rangeEnd);
-              const used = leaseCounts[r.network] ?? 0;
+              const used = countInRange(leased, r.rangeStart, r.rangeEnd);
               return <UtilBar used={used} capacity={capacity} />;
             },
             width: 140,
@@ -1291,6 +843,7 @@ function V4Pools({
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         <V4PoolForm form={form} onChange={setForm} showErrors={showErrors} />
       </Modal>
       <Modal
@@ -1310,6 +863,7 @@ function V4Pools({
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Are you sure you want to delete the pool range{" "}
         <strong>{deleteTarget?.rangeStart} — {deleteTarget?.rangeEnd}</strong>{" "}
         in network <strong>{deleteTarget?.network}</strong>?
@@ -1322,11 +876,11 @@ function V4Pools({
 function V6Pools({
   config,
   onSaved,
-  leaseCounts,
+  leased,
 }: {
   config: ConfigDocument;
   onSaved: () => void;
-  leaseCounts: Record<string, number>;
+  leased: string[];
 }) {
   const { notify } = useNotifications();
   const allPools = extractV6Pools(config.document);
@@ -1354,7 +908,7 @@ function V6Pools({
     setError(null);
     try {
       const newDoc = removeV6Pool(config.document, deleteTarget.network, deleteTarget.rangeIndex, deleteTarget.type);
-      await post("/v1/config/candidates", { document: newDoc });
+      await stageConfig(newDoc);
       notify("success", "Pool removal staged. Commit from the top nav.");
       setDeleteTarget(null);
       onSaved();
@@ -1366,6 +920,7 @@ function V6Pools({
   };
 
   const openAdd = () => {
+    setError(null);
     setForm(EMPTY_V6_FORM);
     setEditNetwork(undefined);
     setEditRangeIndex(undefined);
@@ -1375,6 +930,7 @@ function V6Pools({
   };
 
   const openEdit = (row: V6PoolRow) => {
+    setError(null);
     setForm({
       name: row.name,
       network: row.network,
@@ -1398,7 +954,9 @@ function V6Pools({
     if (validateIpv6Cidr(form.network)) return true;
     if (form.type === "range") {
       return !!validateIpv6(form.rangeStart) || !!validateIpv6(form.rangeEnd)
-        || !!validateRangeOrder(form.rangeStart, form.rangeEnd, IPV6_RE);
+        || !!validateInNetwork(form.rangeStart, form.network) ||
+    !!validateInNetwork(form.rangeEnd, form.network) ||
+    !!validateRangeOrder(form.rangeStart, form.rangeEnd, IPV6_RE);
     }
     return !!validateIpv6Cidr(form.prefix);
   };
@@ -1410,7 +968,7 @@ function V6Pools({
     setError(null);
     try {
       const newDoc = applyV6Pool(config.document, form, editNetwork, editRangeIndex, editType);
-      await post("/v1/config/candidates", { document: newDoc });
+      await stageConfig(newDoc);
       notify("success", "Pool staged. Commit from the top nav.");
       setModalVisible(false);
       onSaved();
@@ -1479,7 +1037,7 @@ function V6Pools({
             cell: (r) => {
               if (r.type === "pd_pool") return <Box color="text-status-inactive">-</Box>;
               const capacity = v6RangeCapacity(r.rangeStart, r.rangeEnd);
-              const used = leaseCounts[r.network] ?? 0;
+              const used = countInRange(leased, r.rangeStart, r.rangeEnd);
               return <UtilBar used={used} capacity={capacity} />;
             },
             width: 140,
@@ -1527,6 +1085,7 @@ function V6Pools({
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         <V6PoolForm form={form} onChange={setForm} showErrors={showErrors} />
       </Modal>
       <Modal
@@ -1546,6 +1105,7 @@ function V6Pools({
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Are you sure you want to delete the{" "}
         {deleteTarget?.type === "pd_pool" ? "prefix delegation" : "range"}{" "}
         <strong>
@@ -1560,35 +1120,27 @@ function V6Pools({
   );
 }
 
-function buildLeaseCounts(
-  items: { network: string }[]
-): Record<string, number> {
-  const counts: Record<string, number> = {};
-  for (const item of items) {
-    counts[item.network] = (counts[item.network] ?? 0) + 1;
-  }
-  return counts;
-}
-
 export default function Pools() {
   const [config, setConfig] = useState<ConfigDocument | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [v4LeaseCounts, setV4LeaseCounts] = useState<Record<string, number>>({});
-  const [v6LeaseCounts, setV6LeaseCounts] = useState<Record<string, number>>({});
+  const [staged, setStaged] = useState(false);
+  const [v4Leased, setV4Leased] = useState<string[]>([]);
+  const [v6Leased, setV6Leased] = useState<string[]>([]);
 
   const load = () => {
     setLoading(true);
     setError(null);
     Promise.all([
-      api.config(),
-      api.leasesV4({ limit: "10000" }).catch(() => ({ items: [] })),
-      api.leasesV6({ limit: "10000" }).catch(() => ({ items: [] })),
+      editableConfig(),
+      listAll(api.leasesV4, { state: "leased" }),
+      listAll(api.leasesV6, { state: "leased" }),
     ])
-      .then(([cfg, v4, v6]) => {
-        setConfig(cfg);
-        setV4LeaseCounts(buildLeaseCounts(v4.items));
-        setV6LeaseCounts(buildLeaseCounts(v6.items));
+      .then(([current, v4, v6]) => {
+        setConfig(current.config);
+        setStaged(current.staged);
+        setV4Leased(v4.map((lease) => lease.ip));
+        setV6Leased(v6.flatMap((lease) => lease.ip ?? []));
       })
       .catch((err) => setError(String(err)))
       .finally(() => setLoading(false));
@@ -1616,18 +1168,23 @@ export default function Pools() {
     >
       <SpaceBetween size="l">
         {error && <Alert type="error">{error}</Alert>}
+        {staged && (
+          <Alert type="info">
+            These are the pools with the staged changes. dora uses them after the next commit.
+          </Alert>
+        )}
         {config && (
           <Tabs
             tabs={[
               {
                 id: "v4",
                 label: "DHCPv4",
-                content: <V4Pools config={config} onSaved={load} leaseCounts={v4LeaseCounts} />,
+                content: <V4Pools config={config} onSaved={load} leased={v4Leased} />,
               },
               {
                 id: "v6",
                 label: "DHCPv6",
-                content: <V6Pools config={config} onSaved={load} leaseCounts={v6LeaseCounts} />,
+                content: <V6Pools config={config} onSaved={load} leased={v6Leased} />,
               },
             ]}
           />

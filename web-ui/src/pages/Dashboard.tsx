@@ -9,7 +9,7 @@ import ContentLayout from "@cloudscape-design/components/content-layout";
 import Spinner from "@cloudscape-design/components/spinner";
 import Alert from "@cloudscape-design/components/alert";
 import PieChart from "@cloudscape-design/components/pie-chart";
-import { api, MetricsSummary, ReadinessResponse, ServerInfo } from "../api";
+import { api, ApiError, pendingCandidates, MetricsSummary, ReadinessResponse, ServerInfo } from "../api";
 import RefreshControl, { useAutoRefresh } from "../components/RefreshControl";
 
 function formatUptime(seconds: number): string {
@@ -124,8 +124,12 @@ export default function Dashboard() {
   const load = useCallback(() => {
     setLoading(true);
     setError(null);
+    let serverError: unknown;
     Promise.all([
-      api.server().catch(() => null),
+      api.server().catch((err) => {
+        serverError = err;
+        return null;
+      }),
       api.ready().catch(() => null),
       api.metricsSummary().catch(() => null),
       fetchLeaseBreakdown("v4").catch(() => null),
@@ -133,9 +137,7 @@ export default function Dashboard() {
       api.reservationsV4({ limit: "1" }).then((r) => r.meta.total).catch(() => null),
       api.reservationsV6({ limit: "1" }).then((r) => r.meta.total).catch(() => null),
       api.configCandidates({ limit: "100" })
-        .then((r) => r.items.filter((c) =>
-          c.status === "staged" || c.status === "valid" || c.status === "validating"
-        ).length)
+        .then((r) => pendingCandidates(r.items).length)
         .catch(() => null),
     ])
       .then(([srv, rdy, met, v4b, v6b, v4r, v6r, pend]) => {
@@ -147,14 +149,18 @@ export default function Dashboard() {
         setV4ReservationCount(v4r);
         setV6ReservationCount(v6r);
         setPendingCount(pend);
-        if (!srv && !rdy && !met) {
-          setError("Unable to reach the Dora API. Is the server running?");
+        if (!srv) {
+          setError(
+            serverError instanceof ApiError
+              ? String(serverError)
+              : "Unable to reach the dora API. Is the server running?"
+          );
         }
       })
       .finally(() => setLoading(false));
   }, []);
 
-  const refresh = useAutoRefresh(load, 30);
+  const refresh = useAutoRefresh(load, Number(localStorage.getItem("dora_default_refresh") ?? "30"));
 
   useEffect(() => {
     load();
@@ -164,7 +170,8 @@ export default function Dashboard() {
     return <Spinner size="large" />;
   }
 
-  const totalLeases = (v4Breakdown?.total ?? 0) + (v6Breakdown?.total ?? 0);
+  const v4Leased = v4Breakdown?.byState.leased ?? 0;
+  const v6Leased = v6Breakdown?.byState.leased ?? 0;
   const totalReservations = (v4ReservationCount ?? 0) + (v6ReservationCount ?? 0);
 
   return (
@@ -217,7 +224,7 @@ export default function Dashboard() {
               </div>
               <div>
                 <Box variant="awsui-key-label">Uptime</Box>
-                <Box fontSize="heading-s">{metrics ? formatUptime(metrics.uptime_seconds) : "-"}</Box>
+                <Box fontSize="heading-s">{formatUptime((Date.now() - Date.parse(server.started_at)) / 1000)}</Box>
               </div>
               <div>
                 <Box variant="awsui-key-label">API Auth</Box>
@@ -231,13 +238,13 @@ export default function Dashboard() {
         <ColumnLayout columns={4}>
           <StatCard
             title="Active Leases"
-            value={totalLeases.toLocaleString()}
-            description={`v4: ${v4Breakdown?.total ?? 0} / v6: ${v6Breakdown?.total ?? 0}`}
+            value={server ? (v4Leased + v6Leased).toLocaleString() : "-"}
+            description={server ? `v4: ${v4Leased} / v6: ${v6Leased}` : undefined}
           />
           <StatCard
             title="Reservations"
-            value={totalReservations.toLocaleString()}
-            description={`v4: ${v4ReservationCount ?? 0} / v6: ${v6ReservationCount ?? 0}`}
+            value={server ? totalReservations.toLocaleString() : "-"}
+            description={server ? `v4: ${v4ReservationCount ?? 0} / v6: ${v6ReservationCount ?? 0}` : undefined}
           />
           <StatCard
             title="In-Flight"
@@ -246,13 +253,13 @@ export default function Dashboard() {
           />
           <StatCard
             title="Pending Changes"
-            value={pendingCount ?? 0}
-            description={pendingCount ? "Commit from top nav" : "No pending changes"}
+            value={pendingCount ?? "-"}
+            description={pendingCount === null ? undefined : pendingCount ? "Commit from top nav" : "No pending changes"}
           />
         </ColumnLayout>
 
         {/* Lease breakdown charts */}
-        {(v4Breakdown || v6Breakdown) && (
+        {server && (v4Breakdown || v6Breakdown) && (
           <ColumnLayout columns={2}>
             {v4Breakdown && (
               <LeaseBreakdownChart title="DHCPv4 Leases" breakdown={v4Breakdown} />

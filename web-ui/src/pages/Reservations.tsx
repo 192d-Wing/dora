@@ -11,7 +11,7 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import ContentLayout from "@cloudscape-design/components/content-layout";
 import Alert from "@cloudscape-design/components/alert";
-import { api, V4Reservation, V6Reservation } from "../api";
+import { api, listAll, V4Reservation, V6Reservation } from "../api";
 import { useNotifications } from "../components/Notifications";
 import { toCsv, downloadCsv } from "../utils/csv";
 
@@ -20,46 +20,8 @@ const PAGE_SIZE = 50;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/;
 const IPV6_RE = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/;
 
-interface MatchEntry {
-  key: string;
-  value: string;
-}
-
-function MatchEditor({ entries, onChange }: { entries: MatchEntry[]; onChange: (e: MatchEntry[]) => void }) {
-  const add = () => onChange([...entries, { key: "", value: "" }]);
-  const remove = (idx: number) => onChange(entries.filter((_, i) => i !== idx));
-  const update = (idx: number, field: "key" | "value", val: string) =>
-    onChange(entries.map((e, i) => (i === idx ? { ...e, [field]: val } : e)));
-
-  return (
-    <SpaceBetween size="xs">
-      <Box variant="awsui-key-label">Match Criteria</Box>
-      {entries.map((entry, idx) => (
-        <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 2fr auto", gap: "12px" }}>
-          <Input
-            value={entry.key}
-            onChange={({ detail }) => update(idx, "key", detail.value)}
-            placeholder="e.g. chaddr"
-          />
-          <Input
-            value={entry.value}
-            onChange={({ detail }) => update(idx, "value", detail.value)}
-            placeholder="e.g. aa:bb:cc:dd:ee:ff"
-          />
-          <Button variant="icon" iconName="remove" onClick={() => remove(idx)} />
-        </div>
-      ))}
-      <Button variant="normal" iconName="add-plus" onClick={add}>
-        Add match rule
-      </Button>
-      {entries.length === 0 && (
-        <Box fontSize="body-s" color="text-status-inactive">
-          Common keys: chaddr (MAC), client_id, circuit_id, remote_id
-        </Box>
-      )}
-    </SpaceBetween>
-  );
-}
+const MAC_RE = /^[0-9a-f]{2}(?:[:-]?[0-9a-f]{2}){5}$/i;
+const DUID_RE = /^(?:[0-9a-f]{2}[:-]?)+$/i;
 
 function V4ReservationTable() {
   const { notify } = useNotifications();
@@ -74,7 +36,7 @@ function V4ReservationTable() {
 
   const [createVisible, setCreateVisible] = useState(false);
   const [createIp, setCreateIp] = useState("");
-  const [createMatch, setCreateMatch] = useState<MatchEntry[]>([{ key: "chaddr", value: "" }]);
+  const [createMatch, setCreateMatch] = useState("");
   const [creating, setCreating] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
 
@@ -107,24 +69,21 @@ function V4ReservationTable() {
   }, [page]);
 
   const openCreate = () => {
+    setError(null);
     setCreateIp("");
-    setCreateMatch([{ key: "chaddr", value: "" }]);
+    setCreateMatch("");
     setShowErrors(false);
     setCreateVisible(true);
   };
 
   const ipErr = showErrors && !IPV4_RE.test(createIp) ? "Enter a valid IPv4 address" : undefined;
-  const matchErr = showErrors && createMatch.filter((m) => m.key && m.value).length === 0
-    ? "At least one match rule is required" : undefined;
+  const matchErr = showErrors && !MAC_RE.test(createMatch.trim()) ? "Enter a MAC address (e.g. aa:bb:cc:dd:ee:ff)" : undefined;
 
   const submitCreate = async () => {
     setShowErrors(true);
     if (!IPV4_RE.test(createIp)) return;
-    const validMatch = createMatch.filter((m) => m.key && m.value);
-    if (validMatch.length === 0) return;
-
-    const match: Record<string, string> = {};
-    for (const m of validMatch) match[m.key] = m.value;
+    if (!MAC_RE.test(createMatch.trim())) return;
+    const match = { chaddr: createMatch.trim() };
 
     setCreating(true);
     setError(null);
@@ -157,13 +116,14 @@ function V4ReservationTable() {
   };
 
   const exportCsv = async () => {
-    const params: Record<string, string> = { limit: "1000", offset: "0" };
+    const params: Record<string, string> = {};
     if (ipFilter) params.ip = ipFilter;
     if (networkFilter) params.network = networkFilter;
     if (clientIdFilter) params.client_id = clientIdFilter;
-    const res = await api.reservationsV4(params);
+    const items = await listAll(api.reservationsV4, params).catch((err) => setError(String(err)));
+    if (!items) return;
     const headers = ["IP", "Network", "Source", "Match"];
-    const rows = res.items.map((r) => [
+    const rows = items.map((r) => [
       r.ip, r.network ?? "", r.source, formatMatch(r.match),
     ]);
     downloadCsv("dhcpv4-reservations.csv", toCsv(headers, rows));
@@ -294,6 +254,7 @@ function V4ReservationTable() {
         }
       >
         <SpaceBetween size="m">
+          {error && <Alert type="error">{error}</Alert>}
           <FormField label="IP Address" errorText={ipErr}>
             <Input
               value={createIp}
@@ -302,8 +263,14 @@ function V4ReservationTable() {
               invalid={!!ipErr}
             />
           </FormField>
-          {matchErr && <Alert type="error">{matchErr}</Alert>}
-          <MatchEditor entries={createMatch} onChange={setCreateMatch} />
+          <FormField label="MAC Address" description="Reservations by DHCP option need the API or the config file." errorText={matchErr}>
+            <Input
+              value={createMatch}
+              onChange={({ detail }) => setCreateMatch(detail.value)}
+              placeholder="aa:bb:cc:dd:ee:ff"
+              invalid={!!matchErr}
+            />
+          </FormField>
         </SpaceBetween>
       </Modal>
 
@@ -320,6 +287,7 @@ function V4ReservationTable() {
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Delete reservation for <strong>{deleteTarget?.ip}</strong>?{" "}
         Match: <strong>{deleteTarget ? formatMatch(deleteTarget.match) : ""}</strong>
       </Modal>
@@ -340,7 +308,7 @@ function V6ReservationTable() {
 
   const [createVisible, setCreateVisible] = useState(false);
   const [createIp, setCreateIp] = useState("");
-  const [createMatch, setCreateMatch] = useState<MatchEntry[]>([{ key: "duid", value: "" }]);
+  const [createMatch, setCreateMatch] = useState("");
   const [creating, setCreating] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
 
@@ -373,24 +341,21 @@ function V6ReservationTable() {
   }, [page]);
 
   const openCreate = () => {
+    setError(null);
     setCreateIp("");
-    setCreateMatch([{ key: "duid", value: "" }]);
+    setCreateMatch("");
     setShowErrors(false);
     setCreateVisible(true);
   };
 
   const ipErr = showErrors && !IPV6_RE.test(createIp) ? "Enter a valid IPv6 address" : undefined;
-  const matchErr = showErrors && createMatch.filter((m) => m.key && m.value).length === 0
-    ? "At least one match rule is required" : undefined;
+  const matchErr = showErrors && !DUID_RE.test(createMatch.trim()) ? "Enter a DUID in hexadecimal" : undefined;
 
   const submitCreate = async () => {
     setShowErrors(true);
     if (!IPV6_RE.test(createIp)) return;
-    const validMatch = createMatch.filter((m) => m.key && m.value);
-    if (validMatch.length === 0) return;
-
-    const match: Record<string, string> = {};
-    for (const m of validMatch) match[m.key] = m.value;
+    if (!DUID_RE.test(createMatch.trim())) return;
+    const match = { duid: createMatch.replace(/[^0-9a-f]/gi, "") };
 
     setCreating(true);
     setError(null);
@@ -423,13 +388,14 @@ function V6ReservationTable() {
   };
 
   const exportCsv = async () => {
-    const params: Record<string, string> = { limit: "1000", offset: "0" };
+    const params: Record<string, string> = {};
     if (ipFilter) params.ip = ipFilter;
     if (networkFilter) params.network = networkFilter;
     if (clientIdFilter) params.client_id = clientIdFilter;
-    const res = await api.reservationsV6(params);
+    const items = await listAll(api.reservationsV6, params).catch((err) => setError(String(err)));
+    if (!items) return;
     const headers = ["IP", "Prefix", "Network", "Source", "Match"];
-    const rows = res.items.map((r) => [
+    const rows = items.map((r) => [
       r.ip ?? "", r.prefix ?? "", r.network ?? "", r.source, formatMatch(r.match),
     ]);
     downloadCsv("dhcpv6-reservations.csv", toCsv(headers, rows));
@@ -562,6 +528,7 @@ function V6ReservationTable() {
         }
       >
         <SpaceBetween size="m">
+          {error && <Alert type="error">{error}</Alert>}
           <FormField label="IPv6 Address" errorText={ipErr}>
             <Input
               value={createIp}
@@ -570,8 +537,14 @@ function V6ReservationTable() {
               invalid={!!ipErr}
             />
           </FormField>
-          {matchErr && <Alert type="error">{matchErr}</Alert>}
-          <MatchEditor entries={createMatch} onChange={setCreateMatch} />
+          <FormField label="Client DUID" description="In hexadecimal, as in the Client ID column of the leases." errorText={matchErr}>
+            <Input
+              value={createMatch}
+              onChange={({ detail }) => setCreateMatch(detail.value)}
+              placeholder="00030001aabbccddeeff"
+              invalid={!!matchErr}
+            />
+          </FormField>
         </SpaceBetween>
       </Modal>
 
@@ -588,6 +561,7 @@ function V6ReservationTable() {
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Delete reservation for <strong>{deleteTarget?.ip}</strong>?{" "}
         Match: <strong>{deleteTarget ? formatMatch(deleteTarget.match) : ""}</strong>
       </Modal>

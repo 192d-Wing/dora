@@ -16,7 +16,7 @@ import Modal from "@cloudscape-design/components/modal";
 import Textarea from "@cloudscape-design/components/textarea";
 import Table from "@cloudscape-design/components/table";
 import Pagination from "@cloudscape-design/components/pagination";
-import { api, post, ConfigDocument, ConfigCandidate } from "../api";
+import { api, listAll, stageConfig, ConfigDocument, ConfigCandidate } from "../api";
 import { useNotifications } from "../components/Notifications";
 
 const CODE_STYLE: React.CSSProperties = {
@@ -177,7 +177,7 @@ function ConfigEditor({
     setSaving(true);
     setError(null);
     try {
-      await post("/v1/config/candidates", { document: parsed });
+      await stageConfig(parsed);
       notify("success", "Configuration candidate staged. Commit from the top nav.");
       setConfirmVisible(false);
       onSaved();
@@ -264,8 +264,8 @@ function ConfigEditor({
             <strong>{diffCount} change{diffCount !== 1 ? "s" : ""}</strong>.
           </Box>
           <Box>
-            After staging, use the <strong>Commit</strong> button in the top navigation
-            to validate and activate.
+            If another change is staged but not committed, this one replaces it. After staging, use the{" "}
+            <strong>Commit</strong> button in the top navigation to activate it.
           </Box>
         </SpaceBetween>
       </Modal>
@@ -299,16 +299,12 @@ function ConfigHistory({ activeConfig }: { activeConfig: ConfigDocument }) {
   const load = () => {
     setLoading(true);
     setError(null);
-    const params: Record<string, string> = {
-      limit: String(HISTORY_PAGE_SIZE),
-      offset: String((page - 1) * HISTORY_PAGE_SIZE),
-    };
-    if (statusFilter.value) params.status = statusFilter.value;
-    api
-      .configCandidates(params)
-      .then((res) => {
-        setItems(res.items);
-        setTotal(res.meta.total);
+    // the API can't filter these
+    listAll(api.configCandidates)
+      .then((all) => {
+        const matching = all.filter((c) => !statusFilter.value || c.status === statusFilter.value);
+        setItems(matching.slice((page - 1) * HISTORY_PAGE_SIZE, page * HISTORY_PAGE_SIZE));
+        setTotal(matching.length);
       })
       .catch((err) => setError(String(err)))
       .finally(() => setLoading(false));

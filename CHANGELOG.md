@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A web UI for the management API, in `web-ui/`. It shows leases, reservations
+  and pools, edits the config through the staged config API, and runs the server
+  actions. It isn't part of the container image yet: `web-ui/README.md` says how
+  to run it.
+- Pools can have a `name`: v4 and v6 `ranges`, and `pd_pools`. It is only a label.
+
 ## [0.10.0] - 2026-12-23
 
 dora now follows the DHCP, DHCPv6 and DNS update RFCs in many places where it did

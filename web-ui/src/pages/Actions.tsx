@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
@@ -12,7 +12,7 @@ import Alert from "@cloudscape-design/components/alert";
 import Toggle from "@cloudscape-design/components/toggle";
 import ColumnLayout from "@cloudscape-design/components/column-layout";
 import Modal from "@cloudscape-design/components/modal";
-import { post } from "../api";
+import { api, post } from "../api";
 
 interface ActionResponse {
   status?: string;
@@ -21,7 +21,14 @@ interface ActionResponse {
   operation_id?: string;
 }
 
+/** The mode of the server. It is read again after each action. */
+const ModeContext = createContext<{ mode: string | null; refresh: () => void }>({
+  mode: null,
+  refresh: () => {},
+});
+
 function useAction() {
+  const { refresh } = useContext(ModeContext);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<ActionResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +44,7 @@ function useAction() {
       setError(String(err));
     } finally {
       setLoading(false);
+      refresh();
     }
   };
 
@@ -74,10 +82,22 @@ function ResultBanner({ result, error, onDismiss }: {
 function MaintenanceMode() {
   const [enabled, setEnabled] = useState(false);
   const [reason, setReason] = useState("");
+  const { mode } = useContext(ModeContext);
   const { loading, result, error, run, clear } = useAction();
 
+  useEffect(() => setEnabled(mode === "maintenance"), [mode]);
+
   return (
-    <Container header={<Header variant="h2">Maintenance Mode</Header>}>
+    <Container
+      header={
+        <Header
+          variant="h2"
+          description="Turning maintenance mode off also ends drain mode."
+        >
+          Maintenance Mode{mode && mode !== "normal" ? ` (now: ${mode})` : ""}
+        </Header>
+      }
+    >
       <SpaceBetween size="m">
         <ResultBanner result={result} error={error} onDismiss={clear} />
         <ColumnLayout columns={2}>
@@ -279,15 +299,26 @@ function ShutdownServer() {
 }
 
 export default function Actions() {
+  const [mode, setMode] = useState<string | null>(null);
+  const refresh = useCallback(() => {
+    api
+      .server()
+      .then((server) => setMode(server.mode))
+      .catch(() => setMode(null));
+  }, []);
+  useEffect(refresh, [refresh]);
+
   return (
-    <ContentLayout header={<Header variant="h1">Actions</Header>}>
-      <SpaceBetween size="l">
-        <ReloadConfig />
-        <MaintenanceMode />
-        <DrainServer />
-        <ReleaseLease />
-        <ShutdownServer />
-      </SpaceBetween>
-    </ContentLayout>
+    <ModeContext.Provider value={{ mode, refresh }}>
+      <ContentLayout header={<Header variant="h1">Actions</Header>}>
+        <SpaceBetween size="l">
+          <ReloadConfig />
+          <MaintenanceMode />
+          <DrainServer />
+          <ReleaseLease />
+          <ShutdownServer />
+        </SpaceBetween>
+      </ContentLayout>
+    </ModeContext.Provider>
   );
 }

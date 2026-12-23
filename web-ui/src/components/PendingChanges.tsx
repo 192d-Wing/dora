@@ -6,7 +6,7 @@ import SpaceBetween from "@cloudscape-design/components/space-between";
 import Alert from "@cloudscape-design/components/alert";
 import Spinner from "@cloudscape-design/components/spinner";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
-import { api, ConfigCandidate, ConfigDocument } from "../api";
+import { api, pendingCandidates, ConfigCandidate, ConfigDocument } from "../api";
 
 interface DiffLine {
   type: "add" | "remove" | "context";
@@ -140,9 +140,7 @@ export function usePendingCount() {
   const refresh = useCallback(() => {
     api.configCandidates()
       .then((res) => {
-        const pending = res.items.filter(
-          (c) => c.status === "staged" || c.status === "valid" || c.status === "validating"
-        );
+        const pending = pendingCandidates(res.items);
         setCount(pending.length);
       })
       .catch(() => setCount(0));
@@ -187,9 +185,7 @@ export default function PendingChanges({
     Promise.all([api.config(), api.configCandidates()])
       .then(async ([cfg, list]) => {
         setActiveConfig(cfg);
-        const pending = list.items.filter(
-          (c) => c.status === "staged" || c.status === "valid" || c.status === "validating"
-        );
+        const pending = pendingCandidates(list.items);
         if (pending.length === 0) {
           setCandidate(null);
           setPhase("preview");
@@ -312,7 +308,7 @@ export default function PendingChanges({
         {error && <Alert type="error" dismissible onDismiss={() => setError(null)}>{error}</Alert>}
 
         {phase === "done" && (
-          <Alert type="success">Configuration committed and activated successfully.</Alert>
+          <Alert type="success">Configuration activated. dora restarts to adopt it, so it is unreachable for a moment.</Alert>
         )}
 
         {phase === "loading" && (

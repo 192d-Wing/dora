@@ -12,7 +12,8 @@ import ContentLayout from "@cloudscape-design/components/content-layout";
 import Alert from "@cloudscape-design/components/alert";
 import Modal from "@cloudscape-design/components/modal";
 import CollectionPreferences from "@cloudscape-design/components/collection-preferences";
-import { api, V4Lease, V6Lease } from "../api";
+import { api, listAll, V4Lease, V6Lease } from "../api";
+import { formatClientId } from "../utils/clientId";
 import { useNotifications } from "../components/Notifications";
 import RefreshControl, { useAutoRefresh } from "../components/RefreshControl";
 import { toCsv, downloadCsv } from "../utils/csv";
@@ -55,6 +56,12 @@ const STATE_OPTIONS = [
   { label: "Released", value: "released" },
   { label: "Expired", value: "expired" },
 ];
+
+/** A lease that was released has the start of 1970 as its expiry. */
+function formatExpiry(time?: string): string {
+  const date = new Date(time ?? 0);
+  return date.getTime() > 0 ? date.toLocaleString() : "-";
+}
 
 function V4LeaseTable() {
   const { notify } = useNotifications();
@@ -120,14 +127,15 @@ function V4LeaseTable() {
   }, [load]);
 
   const exportCsv = async () => {
-    const params: Record<string, string> = { limit: "1000", offset: "0" };
+    const params: Record<string, string> = {};
     if (stateFilter.value) params.state = stateFilter.value;
     if (ipFilter) params.ip = ipFilter;
     if (networkFilter) params.network = networkFilter;
     if (clientIdFilter) params.client_id = clientIdFilter;
-    const res = await api.leasesV4(params);
+    const items = await listAll(api.leasesV4, params).catch((err) => setError(String(err)));
+    if (!items) return;
     const headers = ["IP", "State", "Network", "Client ID", "Expires", "Source"];
-    const rows = res.items.map((l) => [
+    const rows = items.map((l) => [
       l.ip, l.state, l.network, l.client_id ?? "", l.expires_at ?? "", l.source ?? "",
     ]);
     downloadCsv("dhcpv4-leases.csv", toCsv(headers, rows));
@@ -140,7 +148,7 @@ function V4LeaseTable() {
         loading={loading}
         loadingText="Loading leases..."
         items={items}
-        trackBy="ip"
+        trackBy={(item) => `${item.ip}-${item.source}`}
         variant="full-page"
         stickyHeader
         header={
@@ -266,14 +274,14 @@ function V4LeaseTable() {
           {
             id: "client_id",
             header: "Client ID",
-            cell: (item) => item.client_id ?? "-",
+            cell: (item) => formatClientId(item.client_id),
             width: 220,
           },
           {
             id: "expires_at",
             header: "Expires",
             cell: (item) =>
-              item.expires_at ? new Date(item.expires_at).toLocaleString() : "-",
+              formatExpiry(item.expires_at),
             sortingField: "expires_at",
           },
           {
@@ -286,7 +294,7 @@ function V4LeaseTable() {
             id: "actions",
             header: "Actions",
             cell: (item) =>
-              item.state === "leased" || item.state === "reserved" ? (
+              item.source === "database" && item.client_id && (item.state === "leased" || item.state === "reserved") ? (
                 <Button variant="inline-link" onClick={() => setReleaseTarget(item)}>
                   Release
                 </Button>
@@ -316,6 +324,7 @@ function V4LeaseTable() {
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Release lease for <strong>{releaseTarget?.ip}</strong> in network{" "}
         <strong>{releaseTarget?.network}</strong>? The address will be returned to the pool.
       </Modal>
@@ -387,14 +396,15 @@ function V6LeaseTable() {
   }, [load]);
 
   const exportCsv = async () => {
-    const params: Record<string, string> = { limit: "1000", offset: "0" };
+    const params: Record<string, string> = {};
     if (stateFilter.value) params.state = stateFilter.value;
     if (ipFilter) params.ip = ipFilter;
     if (networkFilter) params.network = networkFilter;
     if (clientIdFilter) params.client_id = clientIdFilter;
-    const res = await api.leasesV6(params);
+    const items = await listAll(api.leasesV6, params).catch((err) => setError(String(err)));
+    if (!items) return;
     const headers = ["IP", "Prefix", "State", "Type", "Network", "Client ID", "IAID", "Expires", "Source"];
-    const rows = res.items.map((l) => [
+    const rows = items.map((l) => [
       l.ip ?? "", l.prefix ?? "", l.state, l.lease_type, l.network,
       l.client_id ?? "", l.iaid != null ? String(l.iaid) : "", l.expires_at ?? "", l.source ?? "",
     ]);
@@ -408,7 +418,7 @@ function V6LeaseTable() {
         loading={loading}
         loadingText="Loading leases..."
         items={items}
-        trackBy={(item) => item.ip ?? item.prefix ?? ""}
+        trackBy={(item) => `${item.ip ?? item.prefix}-${item.source}`}
         variant="full-page"
         stickyHeader
         header={
@@ -538,14 +548,14 @@ function V6LeaseTable() {
           {
             id: "client_id",
             header: "Client ID",
-            cell: (item) => item.client_id ?? "-",
+            cell: (item) => formatClientId(item.client_id),
             width: 220,
           },
           {
             id: "expires_at",
             header: "Expires",
             cell: (item) =>
-              item.expires_at ? new Date(item.expires_at).toLocaleString() : "-",
+              formatExpiry(item.expires_at),
           },
           {
             id: "source",
@@ -557,7 +567,7 @@ function V6LeaseTable() {
             id: "actions",
             header: "Actions",
             cell: (item) =>
-              (item.state === "leased" || item.state === "reserved") && item.ip ? (
+              (item.source === "database" && item.client_id && (item.state === "leased" || item.state === "reserved")) && item.ip ? (
                 <Button variant="inline-link" onClick={() => setReleaseTarget(item)}>
                   Release
                 </Button>
@@ -587,6 +597,7 @@ function V6LeaseTable() {
           </Box>
         }
       >
+        {error && <Alert type="error">{error}</Alert>}
         Release lease for <strong>{releaseTarget?.ip}</strong> in network{" "}
         <strong>{releaseTarget?.network}</strong>? The address will be returned to the pool.
       </Modal>

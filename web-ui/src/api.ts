@@ -7,6 +7,34 @@ function authHeaders(): Record<string, string> {
   return headers;
 }
 
+/** An answer that is not a success, with the message dora gave. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+
+  toString() {
+    return this.message;
+  }
+}
+
+async function failure(res: Response): Promise<ApiError> {
+  const text = await res.text();
+  if (res.status === 401) {
+    return new ApiError(401, "dora refused the API token. Set it on the Settings page.");
+  }
+  let message = text;
+  try {
+    message = JSON.parse(text).error.message ?? text;
+  } catch {
+    // not from dora, such as an error of a proxy
+  }
+  return new ApiError(res.status, `${res.status}: ${message}`);
+}
+
 async function get<T>(path: string, params?: Record<string, string>): Promise<T> {
   const url = new URL(path, window.location.origin);
   if (params) {
@@ -17,10 +45,7 @@ async function get<T>(path: string, params?: Record<string, string>): Promise<T>
   const res = await fetch(`${BASE}${url.pathname}${url.search}`, {
     headers: authHeaders(),
   });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`${res.status}: ${body}`);
-  }
+  if (!res.ok) throw await failure(res);
   return res.json();
 }
 
@@ -30,10 +55,7 @@ export async function post<T>(path: string, body?: Record<string, unknown>): Pro
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`${res.status}: ${text}`);
-  }
+  if (!res.ok) throw await failure(res);
   return res.json();
 }
 
@@ -165,10 +187,7 @@ export async function del<T>(path: string, body?: Record<string, unknown>): Prom
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`${res.status}: ${text}`);
-  }
+  if (!res.ok) throw await failure(res);
   return res.json();
 }
 
@@ -199,3 +218,59 @@ export const api = {
   deleteReservation: (family: "v4" | "v6", ip: string) =>
     post<{ message: string }>("/v1/actions/delete-reservation", { family, ip }),
 };
+
+/** All items of a list, of which one request returns at most 1000. */
+export async function listAll<T>(
+  list: (params: Record<string, string>) => Promise<{ meta: PaginationMeta; items: T[] }>,
+  params: Record<string, string> = {}
+): Promise<T[]> {
+  const items: T[] = [];
+  for (;;) {
+    const page = await list({ ...params, limit: "1000", offset: String(items.length) });
+    items.push(...page.items);
+    if (page.items.length === 0 || items.length >= page.meta.total) return items;
+  }
+}
+
+/** Candidates staged since the last activation. Older ones are out of date. */
+export function pendingCandidates(newestFirst: ConfigCandidate[]): ConfigCandidate[] {
+  const active = newestFirst.findIndex((c) => c.status === "activated");
+  return newestFirst
+    .slice(0, active < 0 ? undefined : active)
+    .filter((c) => ["staged", "valid", "validating"].includes(c.status));
+}
+
+/** What dora shows in place of a TSIG key. */
+const REDACTED = "**REDACTED**";
+
+/**
+ * Stage a changed config. dora hides the TSIG keys in the config it returns, so
+ * a config with hidden keys isn't complete and must not be sent back.
+ */
+export async function stageConfig(document: Record<string, unknown>) {
+  if (JSON.stringify(document).includes(REDACTED)) {
+    throw new Error(
+      `This config has TSIG keys, which dora shows as "${REDACTED}", so it can't be saved from here. ` +
+        "Enter the real keys in the editor on the Configuration page, or change the config file instead."
+    );
+  }
+  // it answers "accepted" for an invalid config too
+  const { operation_id } = await post<{ operation_id: string }>("/v1/config/candidates", { document });
+  const candidate = await api.configCandidate(operation_id);
+  if (candidate.status === "invalid") {
+    const reasons = (candidate.validation ?? []).map((finding) => finding.message);
+    throw new Error(`dora rejects this config: ${reasons.join("; ") || "no reason given"}`);
+  }
+}
+
+/**
+ * The config to base an edit on: the staged one if there is one, as committing
+ * the next candidate would otherwise drop the changes that this one has.
+ */
+export async function editableConfig(): Promise<{ config: ConfigDocument; staged: boolean }> {
+  const [config, candidates] = await Promise.all([api.config(), api.configCandidates()]);
+  const [newest] = pendingCandidates(candidates.items);
+  if (!newest) return { config, staged: false };
+  const { document } = await api.configCandidate(newest.candidate_id);
+  return document ? { config: { ...config, document }, staged: true } : { config, staged: false };
+}
