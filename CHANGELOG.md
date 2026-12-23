@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   addresses. To filter for one, use `ip` with the length, as in
   `ip=2001:db8:100::/64`.
 
+### Added
+
+- A web UI for the management API, in `web-ui/`. It shows leases, reservations
+  and pools, edits the config through the staged config API, and runs the server
+  actions. It isn't part of the container image yet: `web-ui/README.md` says how
+  to run it.
+- Pools can have a `name`: v4 and v6 `ranges`, and `pd_pools`. It is only a label.
+
 ### Fixed
 
 - A config from `GET /v1/config` can be changed and sent back. Where a TSIG key is
