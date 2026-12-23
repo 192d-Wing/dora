@@ -305,98 +305,19 @@ where
         let mut leased = None;
         let is_renew = msg_type == MessageType::Renew;
 
-        // IA_NA: extend addresses (with that pool's lifetimes)
         for iana in ianas {
-            let id = binding_id(duid, iana.id);
-            let mut opts = DhcpOptions::new();
-            let mut extended = false;
-            let mut unknown = false;
-            for addr in iana_addrs(iana) {
-                if !addr.is_unspecified() && network_of(networks, addr).is_none() {
-                    debug!(?addr, iaid = iana.id, "v6 lease is off-link");
-                    opts.insert(ia_addr(addr, Duration::ZERO, Duration::ZERO));
-                    continue;
-                }
-                if !extended
-                    && !self.reservations.is_reserved_for_other_v6(addr, duid)
-                    && let Some((network, range)) = range_of(networks, addr)
-                {
-                    let (preferred, valid) = range_lifetimes(range);
-                    let expires_at = SystemTime::now() + valid;
-                    if self
-                        .ip_mgr
-                        .renew(IpAddr::V6(addr), &id, expires_at)
-                        .await?
-                        .is_some()
-                    {
-                        debug!(?addr, iaid = iana.id, "extended v6 lease");
-                        opts.insert(ia_addr(addr, preferred, valid));
-                        leased.get_or_insert(network);
-                        extended = true;
-                        continue;
-                    }
-                }
-                unknown = true;
-            }
-            // Renew: reply NoBinding for an IA we don't have (§18.3.4).
-            // Rebind: omit it; the client keeps trying other servers.
-            if is_renew && !extended && (unknown || opts.iter().next().is_none()) {
-                opts.insert(status_code(Status::NoBinding, "no binding for this IA"));
-            }
+            let (opts, network) = self.renew_addrs(duid, iana, networks, is_renew).await?;
+            leased = leased.or(network);
             if opts.iter().next().is_some() {
                 ia_opts.push(iana_with(iana.id, opts));
             }
         }
-
-        // IA_PD: extend delegated prefixes (with that pool's lifetimes)
         let others = self.reservations.prefixes_reserved_for_others(duid);
-        let pools: Vec<Ipv6Net> = networks
-            .iter()
-            .flat_map(|network| network.pd_pools())
-            .map(PdPool::prefix)
-            .collect();
         for iapd in iapds {
-            let id = binding_id(duid, iapd.id);
-            let mut opts = DhcpOptions::new();
-            let mut extended = false;
-            let mut unknown = false;
-            for (prefix, plen) in iapd_prefixes(iapd) {
-                // Another server may have delegated a prefix in a Rebind, so we
-                // must know it. `::` only hints at a length (§18.3.4).
-                if !prefix.is_unspecified()
-                    && plen <= 128
-                    && !overlaps(&pools, prefix, plen)
-                    && (is_renew
-                        || self.ip_mgr.lookup_id_pd(&id).await? == Some((IpAddr::V6(prefix), plen)))
-                {
-                    debug!(?prefix, plen, iaid = iapd.id, "v6 prefix is off-link");
-                    opts.insert(ia_prefix(prefix, plen, Duration::ZERO, Duration::ZERO));
-                    continue;
-                }
-                if !extended
-                    && !overlaps(&others, prefix, plen)
-                    && let Some((network, pool)) = pool_of(networks, prefix, plen)
-                {
-                    let (preferred, valid) = pool_lifetimes(pool);
-                    let expires_at = SystemTime::now() + valid;
-                    if self
-                        .ip_mgr
-                        .renew_pd(IpAddr::V6(prefix), plen, &id, expires_at)
-                        .await?
-                        .is_some()
-                    {
-                        debug!(?prefix, plen, iaid = iapd.id, "extended v6 prefix");
-                        opts.insert(ia_prefix(prefix, plen, preferred, valid));
-                        leased.get_or_insert(network);
-                        extended = true;
-                        continue;
-                    }
-                }
-                unknown = true;
-            }
-            if is_renew && !extended && (unknown || opts.iter().next().is_none()) {
-                opts.insert(status_code(Status::NoBinding, "no binding for this IA_PD"));
-            }
+            let (opts, network) = self
+                .renew_prefixes(duid, iapd, networks, &others, is_renew)
+                .await?;
+            leased = leased.or(network);
             if opts.iter().next().is_some() {
                 ia_opts.push(iapd_with(iapd.id, opts));
             }
@@ -409,6 +330,111 @@ where
             return Ok(Action::NoResponse);
         }
         self.write_response(ctx, leased.unwrap_or(networks[0]), ia_opts)
+    }
+
+    /// Extend the address of an IA_NA (with that pool's lifetimes). Returns the
+    /// options for the IA in the reply, and the network of the extended lease.
+    async fn renew_addrs<'a>(
+        &self,
+        duid: &[u8],
+        iana: &IANA,
+        networks: &[&'a Network],
+        is_renew: bool,
+    ) -> Result<(DhcpOptions, Option<&'a Network>)> {
+        let id = binding_id(duid, iana.id);
+        let mut opts = DhcpOptions::new();
+        let mut leased = None;
+        let mut unknown = false;
+        for addr in iana_addrs(iana) {
+            if !addr.is_unspecified() && network_of(networks, addr).is_none() {
+                debug!(?addr, iaid = iana.id, "v6 lease is off-link");
+                opts.insert(ia_addr(addr, Duration::ZERO, Duration::ZERO));
+                continue;
+            }
+            if leased.is_none()
+                && !self.reservations.is_reserved_for_other_v6(addr, duid)
+                && let Some((network, range)) = range_of(networks, addr)
+            {
+                let (preferred, valid) = range_lifetimes(range);
+                let expires_at = SystemTime::now() + valid;
+                if self
+                    .ip_mgr
+                    .renew(IpAddr::V6(addr), &id, expires_at)
+                    .await?
+                    .is_some()
+                {
+                    debug!(?addr, iaid = iana.id, "extended v6 lease");
+                    opts.insert(ia_addr(addr, preferred, valid));
+                    leased = Some(network);
+                    continue;
+                }
+            }
+            unknown = true;
+        }
+        // Renew: reply NoBinding for an IA we don't have (§18.3.4).
+        // Rebind: omit it; the client keeps trying other servers.
+        if is_renew && leased.is_none() && (unknown || opts.iter().next().is_none()) {
+            opts.insert(status_code(Status::NoBinding, "no binding for this IA"));
+        }
+        Ok((opts, leased))
+    }
+
+    /// Extend the delegated prefix of an IA_PD, as [`Self::renew_addrs`] does for
+    /// addresses. `others` are the prefixes reserved for other clients.
+    async fn renew_prefixes<'a>(
+        &self,
+        duid: &[u8],
+        iapd: &IAPD,
+        networks: &[&'a Network],
+        others: &[Ipv6Net],
+        is_renew: bool,
+    ) -> Result<(DhcpOptions, Option<&'a Network>)> {
+        let pools: Vec<Ipv6Net> = networks
+            .iter()
+            .flat_map(|network| network.pd_pools())
+            .map(PdPool::prefix)
+            .collect();
+        let id = binding_id(duid, iapd.id);
+        let mut opts = DhcpOptions::new();
+        let mut leased = None;
+        let mut unknown = false;
+        for (prefix, plen) in iapd_prefixes(iapd) {
+            // Another server may have delegated a prefix in a Rebind, so we
+            // must know it. `::` only hints at a length (§18.3.4).
+            if !prefix.is_unspecified()
+                && plen <= 128
+                && !overlaps(&pools, prefix, plen)
+                && (is_renew
+                    || self.ip_mgr.lookup_id_pd(&id).await? == Some((IpAddr::V6(prefix), plen)))
+            {
+                debug!(?prefix, plen, iaid = iapd.id, "v6 prefix is off-link");
+                opts.insert(ia_prefix(prefix, plen, Duration::ZERO, Duration::ZERO));
+                continue;
+            }
+            if leased.is_none()
+                && !overlaps(others, prefix, plen)
+                && let Some((network, pool)) = pool_of(networks, prefix, plen)
+            {
+                let (preferred, valid) = pool_lifetimes(pool);
+                let expires_at = SystemTime::now() + valid;
+                if self
+                    .ip_mgr
+                    .renew_pd(IpAddr::V6(prefix), plen, &id, expires_at)
+                    .await?
+                    .is_some()
+                {
+                    debug!(?prefix, plen, iaid = iapd.id, "extended v6 prefix");
+                    opts.insert(ia_prefix(prefix, plen, preferred, valid));
+                    leased = Some(network);
+                    continue;
+                }
+            }
+            unknown = true;
+        }
+        if is_renew && leased.is_none() && (unknown || opts.iter().next().is_none()) {
+            opts.insert(status_code(Status::NoBinding, "no binding for this IA_PD"));
+        }
+        Ok((opts, leased))
     }
 
     /// Confirm: tell the client whether its addresses are still on-link.

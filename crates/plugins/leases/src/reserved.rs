@@ -4,14 +4,20 @@
 //! or acknowledged: while another client's lease of it runs, it must not be
 //! reallocated (RFC 2131 §2.2, §3.1), and the client gets one from the pool.
 
+use std::time::{Duration, SystemTime};
+
 use config::{
     v4::{Network, Reserved, reserved_key},
     wire::v4::Condition,
 };
-use dora_core::dhcproto::v4::{Message, MessageType, OptionCode};
-use ip_manager::ClientInfo;
+use dora_core::{
+    dhcproto::v4::{DhcpOption, Message, MessageType, OptionCode},
+    prelude::*,
+    tracing::warn,
+};
+use ip_manager::{ClientInfo, IpError, State, Storage};
 
-use super::*;
+use super::{Grant, Leases};
 
 /// What identifies the client that sent a message. An address from the pool is
 /// stored under the client identifier, a reserved one under
@@ -383,6 +389,7 @@ mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+    use crate::*;
 
     type T = MessageType;
 

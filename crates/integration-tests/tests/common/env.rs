@@ -105,7 +105,7 @@ impl DhcpServerEnv {
             daemons: Vec::new(),
             backend: Backend::Postgres { db_name },
             config: config.to_owned(),
-            v4_addrs: v4_addrs.iter().map(|addr| addr.to_string()).collect(),
+            v4_addrs: v4_addrs.iter().map(ToString::to_string).collect(),
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
             // veth_srv: veth_srv.to_owned(),
