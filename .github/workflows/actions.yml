@@ -32,14 +32,16 @@ jobs:
   # is the slowest job in CI, so on pull requests we only run it when something
   # that actually feeds the image changed (source, deps, the Containerfile, or
   # this workflow). Pushes to `main` always build (see the `docker` job's `if`).
+  # The same goes for the web UI, which nothing outside `web-ui/` feeds.
   changes:
-    name: Detect image-relevant changes
+    name: Detect relevant changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
       image: ${{ steps.filter.outputs.image }}
+      web_ui: ${{ steps.filter.outputs.web_ui }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,6 +56,9 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'infra-build/**'
+              - '.github/workflows/actions.yml'
+            web_ui:
+              - 'web-ui/**'
               - '.github/workflows/actions.yml'
 
   # `clippy` already compiles the whole workspace on stable and fails on any
@@ -256,6 +261,41 @@ jobs:
         run: |
           pip install --quiet openapi-spec-validator
           openapi-spec-validator docs/openapi.yaml
+
+  # On pull requests only when the UI changed (see the `changes` job); pushes to
+  # `main` always run it.
+  web-ui:
+    name: Web UI
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.web_ui == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web-ui
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # the tests are TypeScript that Node.js runs directly: 22.18 or later
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      # no dependency needs its install scripts, so don't run any
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run tests
+        run: npm test
+
+      - name: Type-check and build
+        run: npm run build
+
+      - name: Run npm audit
+        run: npm audit
 
   coverage:
     name: Run coverage
