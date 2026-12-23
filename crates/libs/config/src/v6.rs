@@ -543,6 +543,21 @@ fn check_pd_pools(networks: &BTreeMap<Ipv6Net, Network>) -> Result<()> {
     Ok(())
 }
 
+/// A range must be in its network, and have lifetimes that clients accept.
+/// (`pd_pools` usually are outside: a delegated prefix is for the networks behind
+/// the client.)
+fn check_range(range: &NetRange, subnet: &Ipv6Net) -> Result<()> {
+    let (start, end) = (range.start(), range.end());
+    if !subnet.contains(&start) || !subnet.contains(&end) {
+        bail!("range {start}-{end} is not within its network {subnet}");
+    }
+    check_lifetimes(
+        &format!("range {start}-{end}"),
+        range.preferred(),
+        range.valid(),
+    )
+}
+
 /// A preferred lifetime greater than the valid lifetime produces a wire-invalid
 /// IAADDR/IAPREFIX that clients MUST discard (RFC 8415 §21.6). Reject it in config.
 fn check_lifetimes(what: &str, preferred: LeaseTime, valid: LeaseTime) -> Result<()> {
@@ -796,12 +811,8 @@ impl TryFrom<wire::v6::Config> for Config {
                     .into_iter()
                     .map(|r| NetRange::from_wire(r, &config))
                     .collect();
-                for r in &ranges {
-                    check_lifetimes(
-                        &format!("range {}-{}", r.start(), r.end()),
-                        r.preferred(),
-                        r.valid(),
-                    )?;
+                for range in &ranges {
+                    check_range(range, &subnet)?;
                 }
                 let pd_pools: Vec<PdPool> = pd_pools
                     .into_iter()
@@ -897,6 +908,41 @@ mod tests {
         include_str!("../sample/config_v6_no_persist.yaml");
     pub static CONFIG_V6_POOLS_YAML: &str = include_str!("../sample/config_v6_pools.yaml");
     pub static CONFIG_V6_POLICIES_YAML: &str = include_str!("../sample/config_v6_policies.yaml");
+
+    /// A range must be in its network, a prefix pool need not.
+    #[test]
+    fn ranges_outside_their_network_are_refused() {
+        let parse = |start: &str, end: &str| {
+            Config::new(format!(
+                "
+v6:
+    server_id: {{ type: LL, identifier: 'fe80::1', persist: false }}
+    networks:
+        2001:db8:1::/64:
+            config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 3600 }} }}
+            ranges:
+                - {{ start: '{start}', end: '{end}', options: {{ values: {{}} }} }}
+            pd_pools:
+                - {{ prefix: '2001:db8:100::/56', delegated_len: 64 }}
+"
+            ))
+        };
+        for (start, end) in [
+            ("2001:db8:1::100", "2001:db8:1::1ff"),
+            ("2001:db8:1::", "2001:db8:1:0:ffff:ffff:ffff:ffff"),
+        ] {
+            parse(start, end).unwrap();
+        }
+        for (start, end) in [
+            ("2001:db8:1::100", "2001:db8:1:1::"),
+            ("2001:db8::ffff", "2001:db8:1::1ff"),
+            ("2001:db8:2::100", "2001:db8:2::1ff"),
+        ] {
+            let err = format!("{:#}", parse(start, end).unwrap_err());
+            let expected = format!("range {start}-{end} is not within its network 2001:db8:1::/64");
+            assert!(err.ends_with(&expected), "{err}");
+        }
+    }
 
     /// v6 global options and named policies resolve with most-specific-wins
     /// precedence into the network options that responses draw from.

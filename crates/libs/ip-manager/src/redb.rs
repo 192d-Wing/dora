@@ -57,6 +57,7 @@ use crate::{
     ClientInfo, ConfigCandidateRecord, DnsRecord, IpState, OperationRecord, OperationStatus,
     RuntimeReservationRecord, State, Storage,
     common::{GapFinder, inc_ip, into_clientinfo, systime_epoch, to_systime},
+    delegated_len,
 };
 
 /// Bump when the encoding of any table changes; add an entry to [`UPGRADES`].
@@ -216,6 +217,10 @@ impl LeaseRec {
         self.probation = probation;
     }
     fn into_state(self, ip: IpAddr) -> Result<State> {
+        self.into_pd_state(ip, IA_NA_PREFIX_LEN)
+    }
+    /// Like [`Self::into_state`], for the prefix `ip`/`prefix_len`.
+    fn into_pd_state(self, ip: IpAddr, prefix_len: u8) -> Result<State> {
         let network = ip_from_bytes(&self.network)?;
         Ok(into_clientinfo(
             ClientInfo {
@@ -223,6 +228,7 @@ impl LeaseRec {
                 id: self.client_id,
                 network,
                 expires_at: to_systime(self.expires_at),
+                delegated_len: delegated_len(prefix_len),
             },
             self.leased,
             self.probation,
@@ -1229,7 +1235,7 @@ impl Storage for RedbDb {
             return Ok(None);
         };
         self.with_read(move |txn| match pd_read(txn, &slot)? {
-            Some(rec) => Ok(Some(rec.into_state(prefix)?)),
+            Some(rec) => Ok(Some(rec.into_pd_state(prefix, prefix_len)?)),
             None => Ok(None),
         })
         .await
@@ -1397,7 +1403,9 @@ impl Storage for RedbDb {
             }
             // unlike release_ip, a released delegation is deleted (Postgres parity)
             pd_remove(txn, &slot)?;
-            Ok(Txn::Commit(Some(rec.into_state(prefix)?.into())))
+            Ok(Txn::Commit(Some(
+                rec.into_pd_state(prefix, prefix_len)?.into(),
+            )))
         })
         .await
     }
@@ -1411,7 +1419,8 @@ impl Storage for RedbDb {
             for item in pd.iter()? {
                 let (k, v) = item?;
                 let rec: LeaseRec = decode("leases_v6_pd", v.value())?;
-                out.push(rec.into_state(IpAddr::V6(Ipv6Addr::from(k.value().0)))?);
+                let (base, prefix_len) = k.value();
+                out.push(rec.into_pd_state(IpAddr::V6(Ipv6Addr::from(base)), prefix_len)?);
             }
             Ok(out)
         })

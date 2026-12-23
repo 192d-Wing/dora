@@ -272,6 +272,7 @@ macro_rules! storage_conformance_tests {
                 // systtime we get back has no nano seconds
                 expires_at: state.as_ref().expires_at(),
                 network: network.subnet().into(),
+                delegated_len: None,
             }));
         }
 
@@ -1324,7 +1325,17 @@ macro_rules! storage_conformance_tests {
         assert_eq!(db.get_id_v6(&[2]).await?, None, "PD rows are not IA_NA");
         assert_eq!(db.get_id_pd(&[2]).await?, Some((addr, 64)));
         assert_eq!(db.get_id_pd(&[1]).await?, None, "IA_NA rows are not PD");
-        assert_eq!(db.select_all().await?.len(), 2);
+        // every way to read them tells an address from a prefix
+        let len = |state: Option<State>| state.unwrap().as_ref().delegated_len();
+        assert_eq!(len(db.get(addr).await?), None);
+        assert_eq!(len(db.get_pd(addr, 128).await?), None);
+        assert_eq!(len(db.get_pd(addr, 64).await?), Some(64));
+        let all = db.select_all().await?;
+        assert_eq!(all.len(), 2);
+        for lease in all.iter().map(|state| state.as_ref()) {
+            let expected = (lease.id() == Some(&[2])).then_some(64);
+            assert_eq!((lease.ip(), lease.delegated_len()), (addr, expected));
+        }
         assert_eq!(db.count(IpState::Lease).await?, 2, "count includes PD");
         // delete only removes the IA_NA row
         db.delete(addr).await?;

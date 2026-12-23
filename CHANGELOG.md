@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: an address range must be in its network.** dora refuses a config with
+  a DHCPv4 or DHCPv6 range that starts or ends outside, and doesn't start with it.
+  Check yours with `dora-cfg -p <config> -f internal` before upgrading. `pd_pools`
+  may still be outside.
+- `GET /v1/leases/v6` shows delegated prefixes as such: `lease_type` is `ia_pd`, and
+  `prefix` has the prefix with its length instead of `ip`. They used to look like
+  addresses. To filter for one, use `ip` with the length, as in
+  `ip=2001:db8:100::/64`.
+
 ### Added
 
 - A web UI for the management API, in `web-ui/`. It shows leases, reservations
@@ -14,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   actions. It isn't part of the container image yet: `web-ui/README.md` says how
   to run it.
 - Pools can have a `name`: v4 and v6 `ranges`, and `pd_pools`. It is only a label.
+
+### Fixed
+
+- A config from `GET /v1/config` can be changed and sent back. Where a TSIG key is
+  redacted, the current key of the same name is kept. Without one, the candidate is
+  invalid.
+- The uptime in `/v1/metrics/summary`, `/v1/metrics` and `/v1/metrics/prometheus` is
+  the current one, not that of the previous request, and counts from the start of
+  the API, not from the first request for metrics.
 
 ## [0.10.0] - 2026-12-23
 

@@ -90,7 +90,9 @@ The API is versioned under `/v1`. Legacy unversioned routes have been replaced:
 - `GET /config` → `GET /v1/config` (structured, redacted JSON — no longer
   YAML-as-a-string).
 - The combined `GET /v1/leases` is superseded by `GET /v1/leases/v4` and
-  `GET /v1/leases/v6` (with pagination, filters, and sorting).
+  `GET /v1/leases/v6` (with pagination, filters, and sorting). The latter has
+  addresses (`lease_type` `ia_na`, in `ip`) and delegated prefixes (`ia_pd`, in
+  `prefix`, such as `2001:db8:100::/64`).
 - `GET /metrics` / `GET /metrics-text` (Prometheus text) remain for scrapers, but
   the structured equivalents live at `GET /v1/metrics`,
   `GET /v1/metrics/summary`, and `GET /v1/metrics/prometheus`.
@@ -108,6 +110,11 @@ operations, and prefer running the API over mTLS in production.
   Candidate validation is parse-level (matches the on-disk loader) and does not
   perform a full dry-run boot, so a config that fails at interface/socket bind
   would surface on the restart.
+  TSIG keys are shown as `**REDACTED**`, and a candidate may have that instead of a
+  key: activating it keeps the key of the same name that the config file has at that
+  time. If there is none, the candidate is invalid, or its activation is refused. To
+  rename a key, send the key itself. A candidate is stored as it was sent, so the
+  database holds only keys that were sent.
 - **`drain` / `maintenance-mode`**: suppress new leases (and, for maintenance,
   renewals) in the DHCP datapath — clients won't get addresses while active.
 - **`shutdown`**: begins a graceful shutdown; the process exits after the grace

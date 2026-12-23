@@ -19,7 +19,7 @@ use tracing::debug;
 
 use crate::{
     ClientInfo, ConfigCandidateRecord, DnsRecord, IpState, OperationRecord, OperationStatus,
-    RuntimeReservationRecord, State, Storage,
+    RuntimeReservationRecord, State, Storage, delegated_len,
 };
 
 #[derive(Debug)]
@@ -1381,6 +1381,7 @@ mod util {
             id: Some(id.to_vec()),
             network: IpAddr::V4(Ipv4Addr::from(network as u32)),
             expires_at: to_systime(expires_at),
+            delegated_len: None,
         }))
     }
 
@@ -1410,6 +1411,7 @@ mod util {
                         id: Some(id.to_vec()),
                         network: IpAddr::V4(Ipv4Addr::from(network as u32)),
                         expires_at: to_systime(expires_at),
+                        delegated_len: None,
                     },
                     leased,
                     probation,
@@ -1593,6 +1595,7 @@ mod util {
                     id: cur.client_id.map(|v| v.to_vec()),
                     network: IpAddr::V4(Ipv4Addr::from(cur.network as u32)),
                     expires_at: to_systime(cur.expires_at),
+                    delegated_len: None,
                 };
                 into_clientinfo(info, cur.leased, cur.probation)
             }))
@@ -1610,6 +1613,7 @@ mod util {
                     id: cur.client_id.map(|v| v.to_vec()),
                     network: IpAddr::V4(Ipv4Addr::from(cur.network as u32)),
                     expires_at: to_systime(cur.expires_at),
+                    delegated_len: None,
                 };
                 into_clientinfo(info, cur.leased, cur.probation)
             })
@@ -1847,6 +1851,7 @@ mod util {
                 id: cur.client_id.map(|v| v.to_vec()),
                 network: IpAddr::V4(Ipv4Addr::from(cur.network as u32)),
                 expires_at: to_systime(cur.expires_at),
+                delegated_len: None,
             };
             into_clientinfo(info, cur.leased, cur.probation)
         }))
@@ -1886,6 +1891,7 @@ mod util {
                 id: cur.client_id.map(|v| v.to_vec()),
                 network: IpAddr::V4(Ipv4Addr::from(cur.network as u32)),
                 expires_at: to_systime(cur.expires_at),
+                delegated_len: None,
             };
             into_clientinfo(info, cur.leased, cur.probation)
         }))
@@ -1923,6 +1929,7 @@ mod util_v6 {
 
     fn to_state(
         addr: &[u8],
+        prefix_len: i64,
         client_id: Option<Vec<u8>>,
         network: &[u8],
         expires_at: i64,
@@ -1934,6 +1941,7 @@ mod util_v6 {
             id: client_id,
             network: from_bytes(network),
             expires_at: to_systime(expires_at),
+            delegated_len: delegated_len(prefix_len as u8),
         };
         into_clientinfo(info, leased, probation)
     }
@@ -1977,6 +1985,7 @@ mod util_v6 {
         .map(|cur| {
             to_state(
                 &cur.addr,
+                cur.prefix_len,
                 cur.client_id,
                 &cur.network,
                 cur.expires_at,
@@ -2046,6 +2055,7 @@ mod util_v6 {
             id: Some(id.to_vec()),
             network: from_bytes(&network),
             expires_at: to_systime(expires_at),
+            delegated_len: None,
         }))
     }
 
@@ -2095,6 +2105,7 @@ mod util_v6 {
         .map(|cur| {
             to_state(
                 &cur.addr,
+                cur.prefix_len,
                 cur.client_id,
                 &cur.network,
                 cur.expires_at,
@@ -2250,6 +2261,7 @@ mod util_v6 {
         .map(|cur| {
             to_state(
                 &cur.addr,
+                cur.prefix_len,
                 cur.client_id,
                 &cur.network,
                 cur.expires_at,
@@ -2280,6 +2292,7 @@ mod util_v6 {
         .map(|cur| {
             to_state(
                 &cur.addr,
+                cur.prefix_len,
                 cur.client_id,
                 &cur.network,
                 cur.expires_at,
@@ -2433,6 +2446,7 @@ mod util_v6 {
             id: Some(id.to_vec()),
             network: from_bytes(&network),
             expires_at: to_systime(expires_at),
+            delegated_len: delegated_len(prefix_len as u8),
         }))
     }
 
@@ -2462,6 +2476,7 @@ mod util_v6 {
             .map(|cur| {
                 to_state(
                     &cur.addr,
+                    cur.prefix_len,
                     cur.client_id,
                     &cur.network,
                     cur.expires_at,

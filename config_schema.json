@@ -182,7 +182,7 @@
             }
         },
         "range": {
-            "description": "a v4 address pool",
+            "description": "a v4 address pool; `start` and `end` must be in the network",
             "type": "object",
             "required": ["start", "end", "options"],
             "properties": {
@@ -510,7 +510,7 @@
             }
         },
         "v6_range": {
-            "description": "an IA_NA address pool (RFC 8415)",
+            "description": "an IA_NA address pool (RFC 8415); `start` and `end` must be in the network",
             "type": "object",
             "required": ["config", "start", "end", "options"],
             "properties": {

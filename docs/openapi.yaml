@@ -655,10 +655,11 @@ components:
     Ip:
       name: ip
       in: query
-      description: IP address filter.
+      description: >
+        IP address filter. In the DHCPv6 lease list, a delegated prefix is found
+        by the prefix with its length, such as `2001:db8:100::/64`.
       schema:
         type: string
-        format: ip
     ClientId:
       name: client_id
       in: query
@@ -1033,12 +1034,16 @@ components:
           $ref: "#/components/schemas/LeaseState"
         lease_type:
           type: string
+          description: "`ia_na`: an address, in `ip`. `ia_pd`: a delegated prefix, in `prefix`."
           enum: [ia_na, ia_pd]
         ip:
+          description: the leased address, only with `ia_na`
           type: string
           format: ipv6
         prefix:
+          description: the delegated prefix with its length, only with `ia_pd`
           type: string
+          examples: ["2001:db8:100::/64"]
         network:
           type: string
         client_id:
@@ -1642,7 +1647,7 @@ components:
       - values
       type: object
     Cfg_range:
-      description: a v4 address pool
+      description: a v4 address pool; `start` and `end` must be in the network
       properties:
         class:
           description: restrict this range to a matched client class
@@ -1705,7 +1710,11 @@ components:
           - hmac-sha384
           - hmac-sha512
         data:
-          description: base64-encoded key data
+          description: >
+            base64-encoded key data. Responses have `**REDACTED**` instead. In a
+            candidate, that stands for the current key: activating the candidate
+            keeps the key of this name in the config file. If there is none, the
+            candidate is invalid.
           type: string
       required:
       - algorithm
@@ -2012,7 +2021,7 @@ components:
       - config
       type: object
     Cfg_v6_range:
-      description: an IA_NA address pool (RFC 8415)
+      description: an IA_NA address pool (RFC 8415); `start` and `end` must be in the network
       properties:
         config:
           $ref: '#/components/schemas/Cfg_v6_network_config'
