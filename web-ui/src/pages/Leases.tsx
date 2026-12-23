@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from "react";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Header from "@cloudscape-design/components/header";
-import Input from "@cloudscape-design/components/input";
 import Pagination from "@cloudscape-design/components/pagination";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
@@ -10,14 +9,18 @@ import Table from "@cloudscape-design/components/table";
 import Tabs from "@cloudscape-design/components/tabs";
 import ContentLayout from "@cloudscape-design/components/content-layout";
 import Alert from "@cloudscape-design/components/alert";
-import Modal from "@cloudscape-design/components/modal";
 import CollectionPreferences from "@cloudscape-design/components/collection-preferences";
-import { api, listAll, V4Lease, V6Lease } from "../api";
+import { api, listAll, Family, V4Lease, V6Lease } from "../api";
+import ClientFilters, { filterParams, NO_FILTER } from "../components/ClientFilters";
+import ConfirmModal from "../components/ConfirmModal";
 import { formatClientId } from "../utils/clientId";
 import { useNotifications } from "../components/Notifications";
 import RefreshControl, { useAutoRefresh } from "../components/RefreshControl";
 import { toCsv, downloadCsv } from "../utils/csv";
 import { useTablePreferences } from "../hooks/useTablePreferences";
+
+/** A lease of either family. */
+type Lease = Omit<V4Lease, "family" | "ip"> & Partial<Omit<V6Lease, "family">>;
 
 const DEFAULT_PAGE_SIZE = 50;
 
@@ -63,292 +66,60 @@ function formatExpiry(time?: string): string {
   return date.getTime() > 0 ? date.toLocaleString() : "-";
 }
 
-function V4LeaseTable() {
-  const { notify } = useNotifications();
-  const [prefs, setPrefs] = useTablePreferences("v4-leases", {
-    pageSize: DEFAULT_PAGE_SIZE,
-    wrapLines: false,
-    visibleColumns: V4_COLUMNS.map((c) => c.id),
-  });
-  const [items, setItems] = useState<V4Lease[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [stateFilter, setStateFilter] = useState(STATE_OPTIONS[0]);
-  const [ipFilter, setIpFilter] = useState("");
-  const [networkFilter, setNetworkFilter] = useState("");
-  const [clientIdFilter, setClientIdFilter] = useState("");
-  const [releaseTarget, setReleaseTarget] = useState<V4Lease | null>(null);
-  const [releasing, setReleasing] = useState(false);
+/** What the UI needs to know about each family. */
+const FAMILIES = {
+  v4: { name: "DHCPv4", columns: V4_COLUMNS, list: api.leasesV4 },
+  v6: { name: "DHCPv6", columns: V6_COLUMNS, list: api.leasesV6 },
+};
 
-  const confirmRelease = async () => {
-    if (!releaseTarget) return;
-    setReleasing(true);
-    setError(null);
-    try {
-      await api.releaseLease("v4", releaseTarget.ip);
-      notify("success", `Lease ${releaseTarget.ip} released.`);
-      setReleaseTarget(null);
-      load();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setReleasing(false);
-    }
-  };
+const CSV_COLUMNS: Record<Family, [string, (lease: Lease) => unknown][]> = {
+  v4: [
+    ["IP", (l) => l.ip],
+    ["State", (l) => l.state],
+    ["Network", (l) => l.network],
+    ["Client ID", (l) => l.client_id],
+    ["Expires", (l) => l.expires_at],
+    ["Source", (l) => l.source],
+  ],
+  v6: [
+    ["IP", (l) => l.ip],
+    ["Prefix", (l) => l.prefix],
+    ["State", (l) => l.state],
+    ["Type", (l) => l.lease_type],
+    ["Network", (l) => l.network],
+    ["Client ID", (l) => l.client_id],
+    ["IAID", (l) => l.iaid],
+    ["Expires", (l) => l.expires_at],
+    ["Source", (l) => l.source],
+  ],
+};
 
-  const load = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    const params: Record<string, string> = {
-      limit: String(prefs.pageSize),
-      offset: String((page - 1) * prefs.pageSize),
-    };
-    if (stateFilter.value) params.state = stateFilter.value;
-    if (ipFilter) params.ip = ipFilter;
-    if (networkFilter) params.network = networkFilter;
-    if (clientIdFilter) params.client_id = clientIdFilter;
-
-    api
-      .leasesV4(params)
-      .then((res) => {
-        setItems(res.items);
-        setTotal(res.meta.total);
-      })
-      .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
-  }, [page, prefs.pageSize, stateFilter.value, ipFilter, networkFilter, clientIdFilter]);
-
-  const v4Refresh = useAutoRefresh(load, 0);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const exportCsv = async () => {
-    const params: Record<string, string> = {};
-    if (stateFilter.value) params.state = stateFilter.value;
-    if (ipFilter) params.ip = ipFilter;
-    if (networkFilter) params.network = networkFilter;
-    if (clientIdFilter) params.client_id = clientIdFilter;
-    const items = await listAll(api.leasesV4, params).catch((err) => setError(String(err)));
-    if (!items) return;
-    const headers = ["IP", "State", "Network", "Client ID", "Expires", "Source"];
-    const rows = items.map((l) => [
-      l.ip, l.state, l.network, l.client_id ?? "", l.expires_at ?? "", l.source ?? "",
-    ]);
-    downloadCsv("dhcpv4-leases.csv", toCsv(headers, rows));
-  };
-
+/** Only a lease in the database that has a client can be released. */
+function canRelease(lease: Lease): boolean {
   return (
-    <SpaceBetween size="m">
-      {error && <Alert type="error" dismissible onDismiss={() => setError(null)}>{error}</Alert>}
-      <Table
-        loading={loading}
-        loadingText="Loading leases..."
-        items={items}
-        trackBy={(item) => `${item.ip}-${item.source}`}
-        variant="full-page"
-        stickyHeader
-        header={
-          <Header
-            counter={`(${total})`}
-            actions={
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button iconName="download" onClick={exportCsv}>Export CSV</Button>
-                <RefreshControl
-                  onRefresh={load}
-                  intervalSeconds={v4Refresh.intervalSeconds}
-                  onIntervalChange={v4Refresh.setIntervalSeconds}
-                  paused={v4Refresh.paused}
-                  onPausedChange={v4Refresh.setPaused}
-                />
-              </SpaceBetween>
-            }
-          >
-            DHCPv4 Leases
-          </Header>
-        }
-        filter={
-          <SpaceBetween direction="horizontal" size="s">
-            <Select
-              selectedOption={stateFilter}
-              onChange={({ detail }) => {
-                setStateFilter(detail.selectedOption as typeof stateFilter);
-                setPage(1);
-              }}
-              options={STATE_OPTIONS}
-            />
-            <Input
-              placeholder="Filter by IP"
-              value={ipFilter}
-              onChange={({ detail }) => setIpFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Input
-              placeholder="Filter by network (CIDR)"
-              value={networkFilter}
-              onChange={({ detail }) => setNetworkFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Input
-              placeholder="Filter by client ID"
-              value={clientIdFilter}
-              onChange={({ detail }) => setClientIdFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Button onClick={() => { setPage(1); load(); }}>Search</Button>
-          </SpaceBetween>
-        }
-        pagination={
-          <Pagination
-            currentPageIndex={page}
-            pagesCount={Math.max(1, Math.ceil(total / prefs.pageSize))}
-            onChange={({ detail }) => setPage(detail.currentPageIndex)}
-          />
-        }
-        columnDisplay={V4_COLUMNS.map((c) => ({ id: c.id, visible: prefs.visibleColumns.includes(c.id) }))}
-        wrapLines={prefs.wrapLines}
-        preferences={
-          <CollectionPreferences
-            title="Table preferences"
-            confirmLabel="Confirm"
-            cancelLabel="Cancel"
-            preferences={{
-              pageSize: prefs.pageSize,
-              wrapLines: prefs.wrapLines,
-              visibleContent: prefs.visibleColumns,
-            }}
-            onConfirm={({ detail }) =>
-              setPrefs({
-                pageSize: detail.pageSize ?? DEFAULT_PAGE_SIZE,
-                wrapLines: detail.wrapLines ?? false,
-                visibleColumns: (detail.visibleContent as string[]) ?? V4_COLUMNS.map((c) => c.id),
-              })
-            }
-            pageSizePreference={{ title: "Page size", options: PAGE_SIZE_OPTIONS }}
-            wrapLinesPreference={{ label: "Wrap lines", description: "Wrap long cell content" }}
-            visibleContentPreference={{
-              title: "Visible columns",
-              options: [{ label: "Columns", options: V4_COLUMNS.map((c) => ({ id: c.id, label: c.label })) }],
-            }}
-          />
-        }
-        columnDefinitions={[
-          {
-            id: "ip",
-            header: "IP Address",
-            cell: (item) => item.ip,
-            sortingField: "ip",
-            width: 180,
-          },
-          {
-            id: "state",
-            header: "State",
-            cell: (item) => <LeaseStateBadge state={item.state} />,
-            sortingField: "state",
-            width: 120,
-          },
-          {
-            id: "network",
-            header: "Network",
-            cell: (item) => item.network,
-            width: 180,
-          },
-          {
-            id: "client_id",
-            header: "Client ID",
-            cell: (item) => formatClientId(item.client_id),
-            width: 220,
-          },
-          {
-            id: "expires_at",
-            header: "Expires",
-            cell: (item) =>
-              formatExpiry(item.expires_at),
-            sortingField: "expires_at",
-          },
-          {
-            id: "source",
-            header: "Source",
-            cell: (item) => item.source ?? "-",
-            width: 100,
-          },
-          {
-            id: "actions",
-            header: "Actions",
-            cell: (item) =>
-              item.source === "database" && item.client_id && (item.state === "leased" || item.state === "reserved") ? (
-                <Button variant="inline-link" onClick={() => setReleaseTarget(item)}>
-                  Release
-                </Button>
-              ) : (
-                "-"
-              ),
-            width: 100,
-          },
-        ]}
-        empty={
-          <Box textAlign="center" color="inherit">
-            <b>No leases</b>
-            <Box variant="p" color="inherit">No DHCPv4 leases found.</Box>
-          </Box>
-        }
-      />
-      <Modal
-        visible={releaseTarget !== null}
-        onDismiss={() => setReleaseTarget(null)}
-        header="Release Lease"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setReleaseTarget(null)}>Cancel</Button>
-              <Button variant="primary" loading={releasing} onClick={confirmRelease}>Release</Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        {error && <Alert type="error">{error}</Alert>}
-        Release lease for <strong>{releaseTarget?.ip}</strong> in network{" "}
-        <strong>{releaseTarget?.network}</strong>? The address will be returned to the pool.
-      </Modal>
-    </SpaceBetween>
+    !!lease.ip &&
+    !!lease.client_id &&
+    lease.source === "database" &&
+    ["leased", "reserved"].includes(lease.state)
   );
 }
 
-function V6LeaseTable() {
+function LeaseTable({ family }: Readonly<{ family: Family }>) {
+  const { name, columns, list } = FAMILIES[family];
   const { notify } = useNotifications();
-  const [prefs, setPrefs] = useTablePreferences("v6-leases", {
+  const [prefs, setPrefs] = useTablePreferences(`${family}-leases`, {
     pageSize: DEFAULT_PAGE_SIZE,
     wrapLines: false,
-    visibleColumns: V6_COLUMNS.map((c) => c.id),
+    visibleColumns: columns.map((c) => c.id),
   });
-  const [items, setItems] = useState<V6Lease[]>([]);
+  const [items, setItems] = useState<Lease[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [stateFilter, setStateFilter] = useState(STATE_OPTIONS[0]);
-  const [ipFilter, setIpFilter] = useState("");
-  const [networkFilter, setNetworkFilter] = useState("");
-  const [clientIdFilter, setClientIdFilter] = useState("");
-  const [releaseTarget, setReleaseTarget] = useState<V6Lease | null>(null);
+  const [filter, setFilter] = useState(NO_FILTER);
+  const [releaseTarget, setReleaseTarget] = useState<Lease | null>(null);
   const [releasing, setReleasing] = useState(false);
 
   const confirmRelease = async () => {
@@ -356,7 +127,7 @@ function V6LeaseTable() {
     setReleasing(true);
     setError(null);
     try {
-      await api.releaseLease("v6", releaseTarget.ip);
+      await api.releaseLease(family, releaseTarget.ip);
       notify("success", `Lease ${releaseTarget.ip} released.`);
       setReleaseTarget(null);
       load();
@@ -370,45 +141,40 @@ function V6LeaseTable() {
   const load = useCallback(() => {
     setLoading(true);
     setError(null);
-    const params: Record<string, string> = {
+    const params = {
+      ...filterParams({ ...filter, state: stateFilter.value }),
       limit: String(prefs.pageSize),
       offset: String((page - 1) * prefs.pageSize),
     };
-    if (stateFilter.value) params.state = stateFilter.value;
-    if (ipFilter) params.ip = ipFilter;
-    if (networkFilter) params.network = networkFilter;
-    if (clientIdFilter) params.client_id = clientIdFilter;
 
-    api
-      .leasesV6(params)
+    list(params)
       .then((res) => {
         setItems(res.items);
         setTotal(res.meta.total);
       })
       .catch((err) => setError(String(err)))
       .finally(() => setLoading(false));
-  }, [page, prefs.pageSize, stateFilter.value, ipFilter, networkFilter, clientIdFilter]);
+  }, [list, page, prefs.pageSize, stateFilter.value, filter]);
 
-  const v6Refresh = useAutoRefresh(load, 0);
+  const refresh = useAutoRefresh(load, 0);
 
   useEffect(() => {
     load();
   }, [load]);
 
+  const search = () => {
+    // another page is loaded by itself
+    if (page === 1) load();
+    else setPage(1);
+  };
+
   const exportCsv = async () => {
-    const params: Record<string, string> = {};
-    if (stateFilter.value) params.state = stateFilter.value;
-    if (ipFilter) params.ip = ipFilter;
-    if (networkFilter) params.network = networkFilter;
-    if (clientIdFilter) params.client_id = clientIdFilter;
-    const items = await listAll(api.leasesV6, params).catch((err) => setError(String(err)));
-    if (!items) return;
-    const headers = ["IP", "Prefix", "State", "Type", "Network", "Client ID", "IAID", "Expires", "Source"];
-    const rows = items.map((l) => [
-      l.ip ?? "", l.prefix ?? "", l.state, l.lease_type, l.network,
-      l.client_id ?? "", l.iaid != null ? String(l.iaid) : "", l.expires_at ?? "", l.source ?? "",
-    ]);
-    downloadCsv("dhcpv6-leases.csv", toCsv(headers, rows));
+    const params = filterParams({ ...filter, state: stateFilter.value });
+    const leases = await listAll<Lease>(list, params).catch((err) => setError(String(err)));
+    if (!leases) return;
+    const csv = CSV_COLUMNS[family];
+    const rows = leases.map((lease) => csv.map(([, value]) => String(value(lease) ?? "")));
+    downloadCsv(`dhcp${family}-leases.csv`, toCsv(csv.map(([header]) => header), rows));
   };
 
   return (
@@ -429,19 +195,19 @@ function V6LeaseTable() {
                 <Button iconName="download" onClick={exportCsv}>Export CSV</Button>
                 <RefreshControl
                   onRefresh={load}
-                  intervalSeconds={v6Refresh.intervalSeconds}
-                  onIntervalChange={v6Refresh.setIntervalSeconds}
-                  paused={v6Refresh.paused}
-                  onPausedChange={v6Refresh.setPaused}
+                  intervalSeconds={refresh.intervalSeconds}
+                  onIntervalChange={refresh.setIntervalSeconds}
+                  paused={refresh.paused}
+                  onPausedChange={refresh.setPaused}
                 />
               </SpaceBetween>
             }
           >
-            DHCPv6 Leases
+            {name} Leases
           </Header>
         }
         filter={
-          <SpaceBetween direction="horizontal" size="s">
+          <ClientFilters family={family} filter={filter} onChange={setFilter} onSearch={search}>
             <Select
               selectedOption={stateFilter}
               onChange={({ detail }) => {
@@ -450,41 +216,7 @@ function V6LeaseTable() {
               }}
               options={STATE_OPTIONS}
             />
-            <Input
-              placeholder="Filter by IP / prefix"
-              value={ipFilter}
-              onChange={({ detail }) => setIpFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Input
-              placeholder="Filter by network (CIDR)"
-              value={networkFilter}
-              onChange={({ detail }) => setNetworkFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Input
-              placeholder="Filter by client ID (DUID)"
-              value={clientIdFilter}
-              onChange={({ detail }) => setClientIdFilter(detail.value)}
-              onKeyDown={({ detail }) => {
-                if (detail.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
-              }}
-            />
-            <Button onClick={() => { setPage(1); load(); }}>Search</Button>
-          </SpaceBetween>
+          </ClientFilters>
         }
         pagination={
           <Pagination
@@ -493,7 +225,7 @@ function V6LeaseTable() {
             onChange={({ detail }) => setPage(detail.currentPageIndex)}
           />
         }
-        columnDisplay={V6_COLUMNS.map((c) => ({ id: c.id, visible: prefs.visibleColumns.includes(c.id) }))}
+        columnDisplay={columns.map((c) => ({ id: c.id, visible: prefs.visibleColumns.includes(c.id) }))}
         wrapLines={prefs.wrapLines}
         preferences={
           <CollectionPreferences
@@ -509,41 +241,43 @@ function V6LeaseTable() {
               setPrefs({
                 pageSize: detail.pageSize ?? DEFAULT_PAGE_SIZE,
                 wrapLines: detail.wrapLines ?? false,
-                visibleColumns: (detail.visibleContent as string[]) ?? V6_COLUMNS.map((c) => c.id),
+                visibleColumns: (detail.visibleContent as string[]) ?? columns.map((c) => c.id),
               })
             }
             pageSizePreference={{ title: "Page size", options: PAGE_SIZE_OPTIONS }}
             wrapLinesPreference={{ label: "Wrap lines", description: "Wrap long cell content" }}
             visibleContentPreference={{
               title: "Visible columns",
-              options: [{ label: "Columns", options: V6_COLUMNS.map((c) => ({ id: c.id, label: c.label })) }],
+              options: [{ label: "Columns", options: columns.map((c) => ({ id: c.id, label: c.label })) }],
             }}
           />
         }
         columnDefinitions={[
           {
             id: "ip",
-            header: "IP / Prefix",
+            header: family === "v4" ? "IP Address" : "IP / Prefix",
             cell: (item) => item.ip ?? item.prefix ?? "-",
-            width: 280,
+            sortingField: "ip",
+            width: family === "v4" ? 180 : 280,
           },
           {
             id: "state",
             header: "State",
             cell: (item) => <LeaseStateBadge state={item.state} />,
+            sortingField: "state",
             width: 120,
           },
           {
             id: "lease_type",
             header: "Type",
-            cell: (item) => item.lease_type.toUpperCase(),
+            cell: (item) => item.lease_type?.toUpperCase() ?? "-",
             width: 100,
           },
           {
             id: "network",
             header: "Network",
             cell: (item) => item.network,
-            width: 250,
+            width: family === "v4" ? 180 : 250,
           },
           {
             id: "client_id",
@@ -554,8 +288,8 @@ function V6LeaseTable() {
           {
             id: "expires_at",
             header: "Expires",
-            cell: (item) =>
-              formatExpiry(item.expires_at),
+            cell: (item) => formatExpiry(item.expires_at),
+            sortingField: "expires_at",
           },
           {
             id: "source",
@@ -567,7 +301,7 @@ function V6LeaseTable() {
             id: "actions",
             header: "Actions",
             cell: (item) =>
-              (item.source === "database" && item.client_id && (item.state === "leased" || item.state === "reserved")) && item.ip ? (
+              canRelease(item) ? (
                 <Button variant="inline-link" onClick={() => setReleaseTarget(item)}>
                   Release
                 </Button>
@@ -580,32 +314,27 @@ function V6LeaseTable() {
         empty={
           <Box textAlign="center" color="inherit">
             <b>No leases</b>
-            <Box variant="p" color="inherit">No DHCPv6 leases found.</Box>
+            <Box variant="p" color="inherit">No {name} leases found.</Box>
           </Box>
         }
       />
-      <Modal
+      <ConfirmModal
         visible={releaseTarget !== null}
-        onDismiss={() => setReleaseTarget(null)}
         header="Release Lease"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setReleaseTarget(null)}>Cancel</Button>
-              <Button variant="primary" loading={releasing} onClick={confirmRelease}>Release</Button>
-            </SpaceBetween>
-          </Box>
-        }
+        confirmLabel="Release"
+        busy={releasing}
+        error={error}
+        onConfirm={confirmRelease}
+        onDismiss={() => setReleaseTarget(null)}
       >
-        {error && <Alert type="error">{error}</Alert>}
         Release lease for <strong>{releaseTarget?.ip}</strong> in network{" "}
         <strong>{releaseTarget?.network}</strong>? The address will be returned to the pool.
-      </Modal>
+      </ConfirmModal>
     </SpaceBetween>
   );
 }
 
-function LeaseStateBadge({ state }: { state: string }) {
+function LeaseStateBadge({ state }: Readonly<{ state: string }>) {
   const colors: Record<string, string> = {
     leased: "#037f0c",
     reserved: "#0972d3",
@@ -630,8 +359,8 @@ export default function Leases() {
     <ContentLayout header={<Header variant="h1">Leases</Header>}>
       <Tabs
         tabs={[
-          { id: "v4", label: "DHCPv4", content: <V4LeaseTable /> },
-          { id: "v6", label: "DHCPv6", content: <V6LeaseTable /> },
+          { id: "v4", label: "DHCPv4", content: <LeaseTable family="v4" /> },
+          { id: "v6", label: "DHCPv6", content: <LeaseTable family="v6" /> },
         ]}
       />
     </ContentLayout>

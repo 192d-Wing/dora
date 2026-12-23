@@ -278,8 +278,8 @@ function ShutdownServer() {
                   variant="primary"
                   loading={loading}
                   onClick={() => {
-                    run("/v1/actions/shutdown", {
-                      grace_period_seconds: parseInt(gracePeriod, 10) || 30,
+                    void run("/v1/actions/shutdown", {
+                      grace_period_seconds: Number.parseInt(gracePeriod, 10) || 30,
                       ...(reason ? { reason } : {}),
                     }).then(() => setVisible(false));
                   }}

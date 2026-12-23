@@ -5,7 +5,6 @@ import ColumnLayout from "@cloudscape-design/components/column-layout";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
 import Input from "@cloudscape-design/components/input";
-import Modal from "@cloudscape-design/components/modal";
 import Select from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
 import Table from "@cloudscape-design/components/table";
@@ -44,6 +43,7 @@ import {
   validateInNetwork,
   validateRangeOrder,
 } from "../pools";
+import ConfirmModal from "../components/ConfirmModal";
 import { useNotifications } from "../components/Notifications";
 
 const OPTION_TYPES = [
@@ -655,6 +655,35 @@ function UtilBar({ used, capacity }: { used: number; capacity: number }) {
   );
 }
 
+function filterPools<T extends { name: string; network: string }>(pools: T[], text: string): T[] {
+  const query = text.toLowerCase();
+  return pools.filter((p) => p.name.toLowerCase().includes(query) || p.network.toLowerCase().includes(query));
+}
+
+function PoolFilter({
+  text,
+  onChange,
+  matches,
+}: Readonly<{ text: string; onChange: (text: string) => void; matches: number }>) {
+  return (
+    <TextFilter
+      filteringText={text}
+      onChange={({ detail }) => onChange(detail.filteringText)}
+      filteringPlaceholder="Filter by name or network"
+      countText={`${matches} match${matches === 1 ? "" : "es"}`}
+    />
+  );
+}
+
+function PoolActions({ onEdit, onDelete }: Readonly<{ onEdit: () => void; onDelete?: () => void }>) {
+  return (
+    <SpaceBetween direction="horizontal" size="xs">
+      <Button variant="inline-link" onClick={onEdit}>Edit</Button>
+      {onDelete && <Button variant="inline-link" onClick={onDelete}>Delete</Button>}
+    </SpaceBetween>
+  );
+}
+
 function V4Pools({
   config,
   onSaved,
@@ -667,12 +696,7 @@ function V4Pools({
   const { notify } = useNotifications();
   const allPools = extractV4Pools(config.document);
   const [filterText, setFilterText] = useState("");
-  const pools = filterText
-    ? allPools.filter((p) => {
-        const q = filterText.toLowerCase();
-        return p.name.toLowerCase().includes(q) || p.network.toLowerCase().includes(q);
-      })
-    : allPools;
+  const pools = filterPools(allPools, filterText);
   const [modalVisible, setModalVisible] = useState(false);
   const [form, setForm] = useState<PoolFormState>(EMPTY_V4_FORM);
   const [editNetwork, setEditNetwork] = useState<string | undefined>();
@@ -776,14 +800,7 @@ function V4Pools({
             DHCPv4 Pools
           </Header>
         }
-        filter={
-          <TextFilter
-            filteringText={filterText}
-            onChange={({ detail }) => setFilterText(detail.filteringText)}
-            filteringPlaceholder="Filter by name or network"
-            countText={`${pools.length} match${pools.length !== 1 ? "es" : ""}`}
-          />
-        }
+        filter={<PoolFilter text={filterText} onChange={setFilterText} matches={pools.length} />}
         columnDefinitions={[
           { id: "name", header: "Name", cell: (r) => r.name || "-", width: 150 },
           { id: "network", header: "Network", cell: (r) => r.network, width: 180 },
@@ -804,16 +821,10 @@ function V4Pools({
             id: "actions",
             header: "Actions",
             cell: (r) => (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="inline-link" onClick={() => openEdit(r)}>
-                  Edit
-                </Button>
-                {r.rangeIndex >= 0 && (
-                  <Button variant="inline-link" onClick={() => setDeleteTarget(r)}>
-                    Delete
-                  </Button>
-                )}
-              </SpaceBetween>
+              <PoolActions
+                onEdit={() => openEdit(r)}
+                onDelete={r.rangeIndex >= 0 ? () => setDeleteTarget(r) : undefined}
+              />
             ),
             width: 150,
           },
@@ -825,50 +836,32 @@ function V4Pools({
           </Box>
         }
       />
-      <Modal
+      <ConfirmModal
         visible={modalVisible}
-        onDismiss={() => setModalVisible(false)}
         header={editNetwork != null ? "Edit DHCPv4 Pool" : "Add DHCPv4 Pool"}
+        confirmLabel={editNetwork != null ? "Save changes" : "Add pool"}
         size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setModalVisible(false)}>
-                Cancel
-              </Button>
-              <Button variant="primary" loading={saving} onClick={save}>
-                {editNetwork != null ? "Save changes" : "Add pool"}
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
+        busy={saving}
+        error={error}
+        onConfirm={save}
+        onDismiss={() => setModalVisible(false)}
       >
-        {error && <Alert type="error">{error}</Alert>}
         <V4PoolForm form={form} onChange={setForm} showErrors={showErrors} />
-      </Modal>
-      <Modal
+      </ConfirmModal>
+      <ConfirmModal
         visible={deleteTarget !== null}
-        onDismiss={() => setDeleteTarget(null)}
         header="Delete DHCPv4 Pool"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setDeleteTarget(null)}>
-                Cancel
-              </Button>
-              <Button variant="primary" loading={deleting} onClick={confirmDelete}>
-                Delete
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
+        confirmLabel="Delete"
+        busy={deleting}
+        error={error}
+        onConfirm={confirmDelete}
+        onDismiss={() => setDeleteTarget(null)}
       >
-        {error && <Alert type="error">{error}</Alert>}
         Are you sure you want to delete the pool range{" "}
         <strong>{deleteTarget?.rangeStart} — {deleteTarget?.rangeEnd}</strong>{" "}
         in network <strong>{deleteTarget?.network}</strong>?
         This will stage a config candidate that must be activated.
-      </Modal>
+      </ConfirmModal>
     </SpaceBetween>
   );
 }
@@ -885,12 +878,7 @@ function V6Pools({
   const { notify } = useNotifications();
   const allPools = extractV6Pools(config.document);
   const [filterText, setFilterText] = useState("");
-  const pools = filterText
-    ? allPools.filter((p) => {
-        const q = filterText.toLowerCase();
-        return p.name.toLowerCase().includes(q) || p.network.toLowerCase().includes(q);
-      })
-    : allPools;
+  const pools = filterPools(allPools, filterText);
   const [modalVisible, setModalVisible] = useState(false);
   const [form, setForm] = useState<V6PoolFormState>(EMPTY_V6_FORM);
   const [editNetwork, setEditNetwork] = useState<string | undefined>();
@@ -954,9 +942,9 @@ function V6Pools({
     if (validateIpv6Cidr(form.network)) return true;
     if (form.type === "range") {
       return !!validateIpv6(form.rangeStart) || !!validateIpv6(form.rangeEnd)
-        || !!validateInNetwork(form.rangeStart, form.network) ||
-    !!validateInNetwork(form.rangeEnd, form.network) ||
-    !!validateRangeOrder(form.rangeStart, form.rangeEnd, IPV6_RE);
+        || !!validateInNetwork(form.rangeStart, form.network)
+        || !!validateInNetwork(form.rangeEnd, form.network)
+        || !!validateRangeOrder(form.rangeStart, form.rangeEnd, IPV6_RE);
     }
     return !!validateIpv6Cidr(form.prefix);
   };
@@ -999,14 +987,7 @@ function V6Pools({
             DHCPv6 Pools
           </Header>
         }
-        filter={
-          <TextFilter
-            filteringText={filterText}
-            onChange={({ detail }) => setFilterText(detail.filteringText)}
-            filteringPlaceholder="Filter by name or network"
-            countText={`${pools.length} match${pools.length !== 1 ? "es" : ""}`}
-          />
-        }
+        filter={<PoolFilter text={filterText} onChange={setFilterText} matches={pools.length} />}
         columnDefinitions={[
           { id: "name", header: "Name", cell: (r) => r.name || "-", width: 150 },
           { id: "network", header: "Network", cell: (r) => r.network, width: 220 },
@@ -1046,16 +1027,10 @@ function V6Pools({
             id: "actions",
             header: "Actions",
             cell: (r) => (
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="inline-link" onClick={() => openEdit(r)}>
-                  Edit
-                </Button>
-                {r.rangeIndex >= 0 && (
-                  <Button variant="inline-link" onClick={() => setDeleteTarget(r)}>
-                    Delete
-                  </Button>
-                )}
-              </SpaceBetween>
+              <PoolActions
+                onEdit={() => openEdit(r)}
+                onDelete={r.rangeIndex >= 0 ? () => setDeleteTarget(r) : undefined}
+              />
             ),
             width: 150,
           },
@@ -1067,45 +1042,27 @@ function V6Pools({
           </Box>
         }
       />
-      <Modal
+      <ConfirmModal
         visible={modalVisible}
-        onDismiss={() => setModalVisible(false)}
         header={editNetwork != null ? "Edit DHCPv6 Pool" : "Add DHCPv6 Pool"}
+        confirmLabel={editNetwork != null ? "Save changes" : "Add pool"}
         size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setModalVisible(false)}>
-                Cancel
-              </Button>
-              <Button variant="primary" loading={saving} onClick={save}>
-                {editNetwork != null ? "Save changes" : "Add pool"}
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
+        busy={saving}
+        error={error}
+        onConfirm={save}
+        onDismiss={() => setModalVisible(false)}
       >
-        {error && <Alert type="error">{error}</Alert>}
         <V6PoolForm form={form} onChange={setForm} showErrors={showErrors} />
-      </Modal>
-      <Modal
+      </ConfirmModal>
+      <ConfirmModal
         visible={deleteTarget !== null}
-        onDismiss={() => setDeleteTarget(null)}
         header="Delete DHCPv6 Pool"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setDeleteTarget(null)}>
-                Cancel
-              </Button>
-              <Button variant="primary" loading={deleting} onClick={confirmDelete}>
-                Delete
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
+        confirmLabel="Delete"
+        busy={deleting}
+        error={error}
+        onConfirm={confirmDelete}
+        onDismiss={() => setDeleteTarget(null)}
       >
-        {error && <Alert type="error">{error}</Alert>}
         Are you sure you want to delete the{" "}
         {deleteTarget?.type === "pd_pool" ? "prefix delegation" : "range"}{" "}
         <strong>
@@ -1115,7 +1072,7 @@ function V6Pools({
         </strong>{" "}
         in network <strong>{deleteTarget?.network}</strong>?
         This will stage a config candidate that must be activated.
-      </Modal>
+      </ConfirmModal>
     </SpaceBetween>
   );
 }

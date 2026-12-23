@@ -8,7 +8,7 @@ export function formatClientId(id: string | undefined): string {
   if (!id) return "-";
   if (!id.startsWith(RESERVED)) return id;
   const rest = id.slice(RESERVED.length);
-  const end = 4 + parseInt(rest.slice(0, 4), 16) * 2;
+  const end = 4 + Number.parseInt(rest.slice(0, 4), 16) * 2;
   const client = rest.slice(4, end);
   if (rest.length > end) return `${client} (reserved, by option 82)`;
   return `${client.match(/../g)?.join(":") ?? client} (reserved)`;

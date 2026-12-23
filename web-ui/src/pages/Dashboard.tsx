@@ -157,6 +157,7 @@ export default function Dashboard() {
           );
         }
       })
+      .catch((err) => setError(String(err)))
       .finally(() => setLoading(false));
   }, []);
 

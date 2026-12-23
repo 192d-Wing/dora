@@ -481,8 +481,8 @@ export function v4RangeCapacity(start: string, end: string): number {
 
 export function ipv6ToBigInt(ip: string): bigint {
   const [head, tail] = ip.split("::").map((part) => (part ? part.split(":") : []));
-  const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
-  return groups.reduce((sum, group) => (sum << 16n) | BigInt(parseInt(group || "0", 16)), 0n);
+  const groups = tail ? [...head, ...new Array<string>(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  return groups.reduce((sum, group) => (sum << 16n) | BigInt(Number.parseInt(group || "0", 16)), 0n);
 }
 
 /** How many of the leased addresses each pool holds, by its range. */

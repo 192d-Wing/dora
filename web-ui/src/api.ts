@@ -100,6 +100,8 @@ export interface PaginationMeta {
   sort: string[];
 }
 
+export type Family = "v4" | "v6";
+
 export interface V4Lease {
   family: "v4";
   state: string;
