@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23
+
 dora now follows the DHCP, DHCPv6 and DNS update RFCs in many places where it did
 not. Some networks relied on the old behavior: read the entries marked
 **Breaking**, then "Upgrading from 0.9.0" below, before you upgrade.
@@ -538,7 +540,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/192d-Wing/dora/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/192d-Wing/dora/compare/v0.8.2...v0.9.0
 [0.5.0]: https://github.com/192d-Wing/dora/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/192d-Wing/dora/compare/v0.3.0...v0.4.0
