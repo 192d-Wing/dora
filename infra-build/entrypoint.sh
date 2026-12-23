@@ -3,7 +3,8 @@
 set -e
 
 # The image bakes DORA_BIN to the single service binary it ships (dora-v4 /
-# dora-v6 / dora-api / dora-migrate); fall back to a sane default if unset.
+# dora-v6 / dora-api / dora-migrate / dora-embedded); fall back to a sane
+# default if unset.
 : "${DORA_BIN:=/usr/local/bin/dora-service}"
 
 # Prefer `docker run --init` / `podman --init`, which obsoletes dumb-init. Only
@@ -17,10 +18,10 @@ fi
 
 # Only the DHCP servers use the data-dir / interface-wait dance below. The API
 # and the migrator take their config/DB from flags or env and need no config
-# file or interface. A v4/v6 image (or an unset DORA_SERVICE, for backward
-# compatibility) falls through to that dance.
+# file or interface. A v4/v6/embedded image (or an unset DORA_SERVICE, for
+# backward compatibility) falls through to that dance.
 case "${DORA_SERVICE:-}" in
-    v4 | v6 | "")
+    v4 | v6 | embedded | "")
         : # fall through
         ;;
     *)
@@ -86,11 +87,17 @@ if [ -n "$IFACE" ]; then
     groupmod -og $gid dhcpd
     usermod -ou $uid dhcpd
 
-    [ -e "$data_dir/em.db" ] || touch "$data_dir/em.db"
-    chown dhcpd:dhcpd "$data_dir/em.db"
-    if [ -e "$data_dir/em.db~" ]; then
-        chown dhcpd:dhcpd "$data_dir/em.db~"
+    # The embedded image keeps its lease store in the data dir
+    # (dora-embedded's default DATABASE_URL is redb:///var/lib/dora/dora.redb);
+    # make sure it is owned like the rest of the bind mount. The Postgres
+    # services keep no local state.
+    if [ "${DORA_SERVICE:-}" = "embedded" ]; then
+        # private: it holds client identities
+        [[ -e "$data_dir/dora.redb" ]] || (umask 077 && touch "$data_dir/dora.redb")
+        chown dhcpd:dhcpd "$data_dir/dora.redb"
     fi
+    # written by earlier versions as root
+    [[ ! -e "$data_dir/server_id" ]] || chown dhcpd:dhcpd "$data_dir/server_id"
 
     # Warn when we are not on the host network: outside --net=host the
     # container's $HOSTNAME defaults to a prefix of its container id. Done in
@@ -105,7 +112,27 @@ if [ -n "$IFACE" ]; then
         esac
     fi
 
-    exec "$DORA_BIN"
+    # Run as the owner of the data dir, keeping only what DHCP needs, if the
+    # container has it: ports below 1024, raw sockets (address probing) and ARP
+    # entries for clients without an address. DORA_RUN_AS_ROOT=1 opts out, e.g.
+    # for a TLS key that only root can read.
+    bounding=$((16#$(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/self/status)))
+    caps="-all"
+    for cap in 10:net_bind_service 12:net_admin 13:net_raw; do
+        if [[ $(( bounding >> ${cap%%:*} & 1 )) -eq 1 ]]; then
+            caps="$caps,+${cap#*:}"
+        fi
+    done
+    drop=(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
+        --bounding-set="$caps" --inh-caps="$caps" --ambient-caps="$caps")
+    if [[ "${DORA_RUN_AS_ROOT:-}" = 1 ]]; then
+        exec "$DORA_BIN"
+    elif "${drop[@]}" test -r "$dora_conf" 2>/dev/null; then
+        exec "${drop[@]}" "$DORA_BIN"
+    else
+        echo "Warning: can't drop root privileges (no setpriv or capabilities, or user $uid can't read '$dora_conf'); running as root." >&2
+        exec "$DORA_BIN"
+    fi
 else
     # Run another binary
     if [ $$ -eq 1 ] && command -v dumb-init >/dev/null 2>&1; then

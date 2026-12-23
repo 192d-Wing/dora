@@ -45,7 +45,7 @@ use config::DhcpConfig;
 /// [`ExternalAPI`]: crate::ExternalApi
 #[derive(Debug)]
 pub struct ExternalApiGuard {
-    task_handle: JoinHandle<()>,
+    task_handle: JoinHandle<Result<()>>,
 }
 
 impl Drop for ExternalApiGuard {
@@ -255,15 +255,19 @@ impl<S: Storage> ExternalApi<S> {
                 let state = tls::TlsState::load(tls_cfg)?;
                 tokio::spawn(tls::reload_task(state.clone(), token.clone()));
                 tracing::debug!(%addr, "external API listening (TLS)");
-                tls::serve(tcp, state, service, token).await?;
+                tls::serve(tcp, Some(state), service, token).await?;
             }
             None => {
                 tracing::debug!(%addr, "external API listening (plaintext)");
-                axum::serve(tcp, service)
-                    .with_graceful_shutdown(async move {
-                        token.cancelled().await;
-                    })
-                    .await?;
+                if !addr.ip().is_loopback() {
+                    tracing::warn!(
+                        %addr,
+                        "management API serves plaintext HTTP on a non-loopback address: \
+                         bearer tokens can be read on the network. Set \
+                         --external-api-tls-cert and --external-api-tls-key"
+                    );
+                }
+                tls::serve(tcp, None, service, token).await?;
             }
         }
         Ok(())
@@ -271,7 +275,7 @@ impl<S: Storage> ExternalApi<S> {
 
     /// Kick off the HTTP service and start listening on all channels for
     /// changes
-    pub fn start(mut self, token: CancellationToken) -> JoinHandle<()> {
+    pub fn start(mut self, token: CancellationToken) -> JoinHandle<Result<()>> {
         let state = self.state.clone();
         let api_state = self.api_state.clone();
         let auth = self.auth.clone();
@@ -287,12 +291,12 @@ impl<S: Storage> ExternalApi<S> {
             // `run` will exit when cancel token completes
             tokio::select! {
                 r = ExternalApi::run(addr, state, api_state, auth, cfg, ip_mgr, mode, reservations, tls, token) => {
-                    if let Err(err) = r {
+                    if let Err(err) = &r {
                         error!(?err, "external api task returned error")
                     }
-                    // exiting
+                    r
                 }
-                _ = self.listen_status() => {}
+                r = self.listen_status() => r,
             }
         })
     }
@@ -323,7 +327,8 @@ fn api_router<S: Storage>(
     // Bytes extractors cannot be used to force unbounded request buffering.
     const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
-    Router::new()
+    // no authentication: these take no body and expose nothing sensitive
+    let public = Router::new()
         .route("/health", routing::get(handlers::health))
         .route("/ready", routing::get(handlers::ready))
         .route("/openapi.json", routing::get(handlers::openapi_json))
@@ -335,7 +340,9 @@ fn api_router<S: Storage>(
         .route(
             "/docs/swagger-ui.css",
             routing::get(handlers::swagger_ui_css),
-        )
+        );
+
+    let protected = Router::new()
         .route("/v1/server", routing::get(handlers::server_info))
         .route(
             "/v1/metrics/summary",
@@ -417,6 +424,40 @@ fn api_router<S: Storage>(
             "/v1/actions/trigger-ddns-update",
             routing::post(handlers::trigger_ddns::<S>),
         )
+        // The handlers authorize too (some require mTLS), but only once their
+        // extractors have run: without this, anyone could have request bodies
+        // buffered in memory.
+        .route_layer(axum::middleware::from_fn({
+            let auth = auth.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let authorized = handlers::authorize(request.headers(), &auth)
+                    .and_then(|()| handlers::refuse_cross_site(&request));
+                let addr = request
+                    .extensions()
+                    .get::<tls::ConnData>()
+                    .map(|conn| conn.addr);
+                let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+                async move {
+                    let response = match authorized {
+                        Ok(()) => next.run(request).await,
+                        Err(err) => axum::response::IntoResponse::into_response(err),
+                    };
+                    if matches!(response.status().as_u16(), 401 | 403) {
+                        tracing::warn!(
+                            ?addr,
+                            %method,
+                            path,
+                            status = response.status().as_u16(),
+                            "management API request refused"
+                        );
+                    }
+                    response
+                }
+            }
+        }));
+
+    public
+        .merge(protected)
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
@@ -559,12 +600,21 @@ mod handlers {
     }
 
     pub(crate) async fn openapi_json() -> ServerResult<impl IntoResponse> {
-        let request_id = request_id();
-        let yaml: yaml_serde::Value =
-            yaml_serde::from_str(OPENAPI_YAML).context("failed to parse embedded OpenAPI")?;
+        // converted once: anyone may ask for it
+        static JSON: std::sync::LazyLock<Result<Bytes, String>> = std::sync::LazyLock::new(|| {
+            let yaml: yaml_serde::Value =
+                yaml_serde::from_str(OPENAPI_YAML).map_err(|err| err.to_string())?;
+            serde_json::to_vec(&yaml_to_json(yaml))
+                .map(Bytes::from)
+                .map_err(|err| err.to_string())
+        });
+        let json = JSON
+            .clone()
+            .map_err(|err| anyhow::anyhow!("failed to convert embedded OpenAPI: {err}"))?;
         Ok((
-            request_id_header(&request_id)?,
-            axum::Json(yaml_to_json(yaml)),
+            request_id_header(&request_id())?,
+            [(header::CONTENT_TYPE, "application/json")],
+            json,
         ))
     }
 
@@ -703,7 +753,7 @@ mod handlers {
         Extension(mode): Extension<SharedMode>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         // shutting-down is terminal: refuse changes that would re-enable serving
         // while the graceful-shutdown grace period is counting down
@@ -714,17 +764,12 @@ mod handlers {
         } else {
             ServerMode::Normal
         };
-        mode.set(target);
-        // Persist so the (separate-process) DHCP servers converge to this mode;
-        // in-memory `mode.set` only affects this API process.
-        ip_mgr.set_server_mode(target.as_str()).await?;
-        let result = serde_json::json!({ "mode": target });
-        record_sync_action(
+        let (_, result) = audited(
             &ip_mgr,
             "maintenance-mode",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({ "enabled": req.enabled, "reason": req.reason }),
-            result.clone(),
+            set_mode(&ip_mgr, &mode, target),
         )
         .await?;
         Ok((
@@ -741,6 +786,18 @@ mod handlers {
         ))
     }
 
+    /// Persist `target`, so that the (separate-process) DHCP servers converge to
+    /// it, and set it in this process.
+    async fn set_mode<S: Storage>(
+        ip_mgr: &IpManager<S>,
+        mode: &SharedMode,
+        target: ServerMode,
+    ) -> ServerResult<serde_json::Value> {
+        ip_mgr.set_server_mode(target.as_str()).await?;
+        mode.set(target);
+        Ok(serde_json::json!({ "mode": target }))
+    }
+
     /// `POST /v1/actions/drain` — enter drain mode (synchronous). New leases are
     /// suppressed; existing clients may still renew.
     pub(crate) async fn drain<S: Storage>(
@@ -750,20 +807,16 @@ mod handlers {
         Extension(mode): Extension<SharedMode>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         reject_if_shutting_down(&mode)?;
         let req: DrainRequest = parse_optional_body(&body)?;
-        mode.set(ServerMode::Drain);
-        // Persist so the (separate-process) DHCP servers converge to drain.
-        ip_mgr.set_server_mode(ServerMode::Drain.as_str()).await?;
-        let result = serde_json::json!({ "mode": ServerMode::Drain });
-        record_sync_action(
+        let (_, result) = audited(
             &ip_mgr,
             "drain",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({ "reason": req.reason }),
-            result.clone(),
+            set_mode(&ip_mgr, &mode, ServerMode::Drain),
         )
         .await?;
         Ok((
@@ -788,7 +841,7 @@ mod handlers {
         Extension(shutdown): Extension<CancellationToken>,
         body: Bytes,
     ) -> ServerResult<impl IntoResponse> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         // a shutdown is already terminal; don't accept a second one
         reject_if_shutting_down(&mode)?;
@@ -802,7 +855,7 @@ mod handlers {
             operation_id: operation_id.clone(),
             action: "shutdown".to_string(),
             status: OperationStatus::Accepted,
-            actor: actor(&auth),
+            actor: actor(&headers, &auth),
             input_summary: Some(
                 serde_json::json!({
                     "grace_period_seconds": grace_secs,
@@ -889,10 +942,10 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let req: ReservationMutationRequest = parse_required_body(&body)?;
         write_reservation(
-            &auth,
+            actor(&headers, &auth),
             &ip_mgr,
             &reservations,
             req,
@@ -911,10 +964,10 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let req: ReservationMutationRequest = parse_required_body(&body)?;
         write_reservation(
-            &auth,
+            actor(&headers, &auth),
             &ip_mgr,
             &reservations,
             req,
@@ -933,7 +986,7 @@ mod handlers {
         Extension(reservations): Extension<RuntimeReservations>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: DeleteReservationRequest = parse_required_body(&body)?;
         if req.family != "v4" && req.family != "v6" {
@@ -945,24 +998,25 @@ mod handlers {
             crate::models::ServerError::bad_request(format!("invalid ip {}", req.ip))
         })?;
 
-        // persist first; only drop from the in-memory store if a row actually
-        // existed, so a 404 leaves both DB and memory untouched
-        let removed = ip_mgr.delete_reservation(&req.family, &req.ip).await?;
-        if !removed {
-            return Err(crate::models::ServerError::not_found(format!(
-                "no {} reservation for {}",
-                req.family, req.ip
-            )));
-        }
-        reservations.remove(&req.family, ip);
-
-        let result = serde_json::json!({ "family": req.family, "ip": req.ip });
-        let operation_id = record_sync_action(
+        let _guard = RESERVATION_WRITE_LOCK.lock().await;
+        let (operation_id, result) = audited(
             &ip_mgr,
             "delete-reservation",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({ "family": req.family, "ip": req.ip }),
-            result.clone(),
+            async {
+                // persist first; only drop from the in-memory store if a row
+                // actually existed, so a 404 leaves both DB and memory untouched
+                let removed = ip_mgr.delete_reservation(&req.family, &req.ip).await?;
+                if !removed {
+                    return Err(crate::models::ServerError::not_found(format!(
+                        "no {} reservation for {}",
+                        req.family, req.ip
+                    )));
+                }
+                reservations.remove(&req.family, ip);
+                Ok(serde_json::json!({ "family": req.family, "ip": req.ip }))
+            },
         )
         .await?;
         reservation_response(
@@ -974,10 +1028,14 @@ mod handlers {
         )
     }
 
+    /// Serializes changes to the reservations in this process: each one updates
+    /// the database and the in-memory store, which it first re-reads.
+    static RESERVATION_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Shared create/update path: validate, apply to the in-memory store (which
-    /// enforces conflicts), persist, record the audit operation, and respond.
+    /// enforces conflicts), persist, and respond.
     async fn write_reservation<S: Storage>(
-        auth: &crate::ApiAuth,
+        actor: Option<String>,
         ip_mgr: &IpManager<S>,
         reservations: &RuntimeReservations,
         req: ReservationMutationRequest,
@@ -988,6 +1046,23 @@ mod handlers {
         let async_flag = req.r#async;
         let res = parse_reservation(&req)?;
 
+        let _guard = RESERVATION_WRITE_LOCK.lock().await;
+        let input = serde_json::json!({ "family": req.family, "reservation": req.reservation });
+        let (operation_id, result) = audited(ip_mgr, action, actor, input, async {
+            // another replica may have changed them since the last refresh
+            ip_mgr.load_reservations(reservations).await?;
+            store_reservation(ip_mgr, reservations, res, replace).await
+        })
+        .await?;
+        reservation_response(&request_id, async_flag, &operation_id, action, result)
+    }
+
+    async fn store_reservation<S: Storage>(
+        ip_mgr: &IpManager<S>,
+        reservations: &RuntimeReservations,
+        res: RuntimeReservation,
+        replace: bool,
+    ) -> ServerResult<serde_json::Value> {
         // in-memory first so conflict detection happens before we persist;
         // keep the entry it replaced so we can fully roll back on a DB failure
         let replaced = reservations
@@ -999,6 +1074,9 @@ mod handlers {
             prefix: res.prefix_string(),
             network: res.network.clone(),
             match_json: res.match_json(),
+            options_json: res.options_json(),
+            class: res.class().map(String::from),
+            lease_time: res.lease_time().map(|l| l as i64),
             created_at: SystemTime::now(),
         };
         if let Err(err) = ip_mgr.upsert_reservation(&record).await {
@@ -1012,17 +1090,7 @@ mod handlers {
             }
             return Err(err.into());
         }
-
-        let result = serde_json::json!({ "family": res.family(), "ip": res.ip_string() });
-        let operation_id = record_sync_action(
-            ip_mgr,
-            action,
-            actor(auth),
-            serde_json::json!({ "family": res.family(), "ip": res.ip_string() }),
-            result.clone(),
-        )
-        .await?;
-        reservation_response(&request_id, async_flag, &operation_id, action, result)
+        Ok(serde_json::json!({ "family": res.family(), "ip": res.ip_string() }))
     }
 
     /// Build a create/update/delete-reservation response: `202 OperationAccepted`
@@ -1079,8 +1147,47 @@ mod handlers {
         let match_val = obj.get("match").ok_or_else(|| {
             crate::models::ServerError::bad_request("reservation.match is required")
         })?;
-        RuntimeReservation::from_parts(&req.family, ip, prefix, network, &match_val.to_string())
-            .map_err(|e| crate::models::ServerError::bad_request(e.to_string()))
+        // options / class / lease_time are v4-only. Reject them on v6 rather than
+        // silently dropping them, so a caller isn't misled into thinking a v6
+        // reservation carries options.
+        let has_v4_attrs = obj.get("options").is_some()
+            || obj.get("class").is_some()
+            || obj.get("lease_time").is_some();
+        if req.family == "v6" && has_v4_attrs {
+            return Err(crate::models::ServerError::bad_request(
+                "options, class, and lease_time are not supported on v6 reservations",
+            ));
+        }
+        // `options` is the config-style `{"values": {...}}` object; serialize it
+        // back to a string for `from_parts`, which parses it into typed options.
+        let options_json = obj.get("options").map(|v| v.to_string());
+        let class = obj.get("class").and_then(|v| v.as_str()).map(String::from);
+        // a lease_time override must be a positive value that fits in u32
+        // (seconds); reject 0 / out-of-range instead of falling back to default.
+        let lease_time = match obj.get("lease_time") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        crate::models::ServerError::bad_request(
+                            "lease_time must be a positive integer number of seconds (1..=4294967295)",
+                        )
+                    })?,
+            ),
+        };
+        RuntimeReservation::from_parts(
+            &req.family,
+            ip,
+            prefix,
+            network,
+            &match_val.to_string(),
+            options_json.as_deref(),
+            class,
+            lease_time,
+        )
+        .map_err(|e| crate::models::ServerError::bad_request(e.to_string()))
     }
 
     /// Map a store conflict error to the right HTTP status.
@@ -1094,9 +1201,16 @@ mod handlers {
         }
     }
 
-    /// Summarize the caller's auth context for the audit trail (never a secret).
-    fn actor(auth: &crate::ApiAuth) -> Option<String> {
-        auth.auth_methods().into_iter().next()
+    /// How this (authorized) request authenticated, for the audit trail.
+    pub(crate) fn actor(headers: &HeaderMap, auth: &crate::ApiAuth) -> Option<String> {
+        let method = if headers.get(crate::MTLS_HEADER).is_some_and(|v| v == "1") {
+            "mtls"
+        } else if auth.bearer_token.is_some() {
+            "bearer"
+        } else {
+            "unauthenticated"
+        };
+        Some(method.to_string())
     }
 
     /// Generate a unique operation id. Combines hex nanoseconds with a
@@ -1133,32 +1247,64 @@ mod handlers {
         })
     }
 
-    /// Insert a terminal (already-succeeded) audit record for a synchronous
-    /// action and return its operation id.
-    async fn record_sync_action<S: Storage>(
+    /// Make a change and record it in the audit trail. The record is written
+    /// first, so there is no change without one: it says `running` if the process
+    /// dies or the request times out in between. Returns the operation id and the
+    /// result of the change.
+    async fn audited<S: Storage>(
         ip_mgr: &IpManager<S>,
         action: &str,
         actor: Option<String>,
         input: serde_json::Value,
-        result: serde_json::Value,
-    ) -> ServerResult<String> {
+        change: impl Future<Output = ServerResult<serde_json::Value>>,
+    ) -> ServerResult<(String, serde_json::Value)> {
+        audited_as(new_operation_id(), ip_mgr, action, actor, input, change).await
+    }
+
+    pub(crate) async fn audited_as<S: Storage>(
+        operation_id: String,
+        ip_mgr: &IpManager<S>,
+        action: &str,
+        actor: Option<String>,
+        input: serde_json::Value,
+        change: impl Future<Output = ServerResult<serde_json::Value>>,
+    ) -> ServerResult<(String, serde_json::Value)> {
         let now = SystemTime::now();
-        let operation_id = new_operation_id();
-        let record = OperationRecord {
-            operation_id: operation_id.clone(),
+        let mut record = OperationRecord {
+            operation_id,
             action: action.to_string(),
-            status: OperationStatus::Succeeded,
+            status: OperationStatus::Running,
             actor,
             input_summary: Some(input.to_string()),
-            result: Some(result.to_string()),
+            result: None,
             error_code: None,
             error_message: None,
             created_at: now,
             started_at: Some(now),
-            completed_at: Some(now),
+            completed_at: None,
         };
         ip_mgr.insert_operation(&record).await?;
-        Ok(operation_id)
+        let outcome = change.await;
+        match &outcome {
+            Ok(result) => {
+                record.status = OperationStatus::Succeeded;
+                record.result = Some(result.to_string());
+                record.completed_at = Some(SystemTime::now());
+            }
+            Err(err) => set_failed(&mut record, err),
+        }
+        // the change was made (or not) whether or not this succeeds
+        if let Err(err) = ip_mgr.update_operation(&record).await {
+            error!(?err, action, "failed to complete an audit record");
+        }
+        Ok((record.operation_id, outcome?))
+    }
+
+    fn set_failed(record: &mut OperationRecord, err: &crate::models::ServerError) {
+        record.status = OperationStatus::Failed;
+        record.error_code = Some(err.code().to_string());
+        record.error_message = Some(err.message());
+        record.completed_at = Some(SystemTime::now());
     }
 
     /// Convert a stored [`OperationRecord`] into the API `Operation` shape.
@@ -1172,10 +1318,9 @@ mod handlers {
                 "request_id": record.operation_id.clone(),
             })
         });
-        let result = record
-            .result
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let parse = |json: Option<String>| -> Option<serde_json::Value> {
+            json.and_then(|s| serde_json::from_str(&s).ok())
+        };
         Operation {
             operation_id: record.operation_id,
             action: record.action,
@@ -1183,7 +1328,9 @@ mod handlers {
             created_at: to_rfc3339(record.created_at),
             started_at: record.started_at.map(to_rfc3339),
             completed_at: record.completed_at.map(to_rfc3339),
-            result,
+            actor: record.actor,
+            input: parse(record.input_summary),
+            result: parse(record.result),
             error,
         }
     }
@@ -1493,6 +1640,7 @@ mod handlers {
         Extension(ip_mgr): Extension<Arc<IpManager<S>>>,
     ) -> ServerResult<axum::Json<crate::models::Leases>> {
         authorize(&headers, &auth)?;
+        let _permit = LEASE_LISTINGS.acquire().await?;
         use crate::models::{LeaseIp, LeaseNetworks, LeaseState, Leases};
         use ip_manager::State as S;
 
@@ -1570,6 +1718,10 @@ mod handlers {
         Ok(axum::Json(Leases { networks }))
     }
 
+    /// Listing leases loads all of them, so only a few requests may do that at
+    /// once; more wait.
+    static LEASE_LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
     pub(crate) async fn leases_v4<S: Storage>(
         headers: HeaderMap,
         Extension(auth): Extension<crate::ApiAuth>,
@@ -1578,6 +1730,7 @@ mod handlers {
         Query(query): Query<LeaseListQuery>,
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
+        let _permit = LEASE_LISTINGS.acquire().await?;
         let cfg = (*cfg).clone();
         let mut items = ip_mgr
             .select_all()
@@ -1601,6 +1754,7 @@ mod handlers {
         Query(query): Query<LeaseListQuery>,
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
+        let _permit = LEASE_LISTINGS.acquire().await?;
         let cfg = (*cfg).clone();
         let items = ip_mgr
             .select_all()
@@ -1639,6 +1793,9 @@ mod handlers {
                     network: res.network.clone(),
                     source: "runtime".to_string(),
                     match_on: cond.clone(),
+                    options: res.options_value(),
+                    class: res.class().map(String::from),
+                    lease_time: res.lease_time(),
                 });
             }
         }
@@ -1654,6 +1811,10 @@ mod handlers {
                     network: Some(network.clone()),
                     source: "config".to_string(),
                     match_on: res.condition().clone(),
+                    // config reservations are fully described via GET /v1/config
+                    options: None,
+                    class: None,
+                    lease_time: None,
                 });
             }
         }
@@ -1991,10 +2152,24 @@ mod handlers {
         Ok(items)
     }
 
-    fn paginate<T>(items: Vec<T>, query: &LeaseListQuery) -> (PaginationMeta, Vec<T>) {
+    fn page(query: &LeaseListQuery) -> (usize, usize) {
         let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-        let offset = query.offset.unwrap_or_default();
+        (query.offset.unwrap_or_default(), limit)
+    }
+
+    fn paginate<T>(items: Vec<T>, query: &LeaseListQuery) -> (PaginationMeta, Vec<T>) {
+        let (offset, limit) = page(query);
         let total = items.len();
+        let items = items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        (pagination_meta(query, total, items.len()), items)
+    }
+
+    fn pagination_meta(query: &LeaseListQuery, total: usize, count: usize) -> PaginationMeta {
+        let (offset, limit) = page(query);
         let sort = query
             .sort
             .as_deref()
@@ -2014,24 +2189,14 @@ mod handlers {
         .into_iter()
         .filter_map(|(key, value)| value.map(|value| (key.to_string(), value.to_string())))
         .collect();
-        let items = items
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect::<Vec<_>>();
-        let count = items.len();
-
-        (
-            PaginationMeta {
-                limit,
-                offset,
-                total,
-                count,
-                filters,
-                sort,
-            },
-            items,
-        )
+        PaginationMeta {
+            limit,
+            offset,
+            total,
+            count,
+            filters,
+            sort,
+        }
     }
 
     pub(crate) async fn config<S: Storage>(
@@ -2094,14 +2259,52 @@ mod handlers {
 
     // ---- config lifecycle -------------------------------------------------
 
+    /// Refuse a state change that a page of another site made the user's browser
+    /// send: the browser adds a client certificate by itself, and without
+    /// authentication reaching the API is enough. Browsers mark such requests
+    /// with `Sec-Fetch-Site` or, before that, `Origin`; other clients send
+    /// neither.
+    pub(crate) fn refuse_cross_site(request: &axum::extract::Request) -> ServerResult<()> {
+        if request.method().is_safe() {
+            return Ok(());
+        }
+        let headers = request.headers();
+        let allowed = if let Some(site) = headers.get("sec-fetch-site") {
+            // "none": the user's own doing, not a page's
+            site == "same-origin" || site == "none"
+        } else if let Some(origin) = headers.get(header::ORIGIN) {
+            // HTTP/2 has the host in the URI
+            let host = headers
+                .get(header::HOST)
+                .and_then(|host| host.to_str().ok())
+                .or_else(|| request.uri().authority().map(|host| host.as_str()));
+            let origin = origin
+                .to_str()
+                .ok()
+                .and_then(|origin| origin.split_once("://"))
+                .map(|(_, host)| host);
+            matches!((origin, host), (Some(origin), Some(host)) if origin.eq_ignore_ascii_case(host))
+        } else {
+            true
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(crate::models::ServerError::forbidden(
+                "cross-site request refused",
+            ))
+        }
+    }
+
     /// grace before an activate/rollback/reload restarts the process, so the
     /// `202` response can flush first
     const CONFIG_RESTART_GRACE: Duration = Duration::from_secs(2);
 
-    /// Require privileged auth for config-lifecycle writes: a verified client
-    /// cert (mTLS) when a client-CA is configured (production / GitOps), else the
-    /// Bearer token (dev / no client-CA). This is how config pushes are gated to
-    /// the GitOps orchestrator's certificate in production.
+    /// Require privileged auth for everything that changes state: a verified
+    /// client cert (mTLS) when a client-CA is configured (production / GitOps),
+    /// else the Bearer token (dev / no client-CA). This is how changes are gated
+    /// to the orchestrator's certificate in production, while the token, which
+    /// monitoring needs too, only reads.
     fn authorize_privileged(headers: &HeaderMap, auth: &crate::ApiAuth) -> ServerResult<()> {
         if auth.mtls_enabled {
             if headers.get(crate::MTLS_HEADER).is_some_and(|v| v == "1") {
@@ -2127,6 +2330,38 @@ mod handlers {
         format!("cfg-{nanos:x}-{seq:x}")
     }
 
+    /// Describe why a config was refused, without the values in it: the parser
+    /// quotes what it did not expect, which can be a TSIG key.
+    pub(crate) fn config_error(err: &anyhow::Error) -> String {
+        let mut message = format!("{err:#}");
+        for (prefix, value_kinds) in [
+            ("invalid type: ", true),
+            ("invalid value: ", true),
+            ("unknown variant ", false),
+        ] {
+            let Some(start) = message.find(prefix).map(|at| at + prefix.len()) else {
+                continue;
+            };
+            // the value may contain this text too, so take the last one
+            let end = message
+                .rfind(", expected ")
+                .filter(|end| *end >= start)
+                .unwrap_or(message.len());
+            // "string "secret"" -> "string"
+            let kind = if value_kinds {
+                message[start..end]
+                    .split([' ', '"', '`'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                "(omitted)".to_owned()
+            };
+            message.replace_range(start..end, &kind);
+        }
+        message
+    }
+
     /// Validate a candidate document by parsing it as a `DhcpConfig`. Returns the
     /// status (`valid`/`invalid`), any validation messages, and the text to
     /// persist / write to disk on activation.
@@ -2139,7 +2374,7 @@ mod handlers {
                 vec![ValidationMessage {
                     level: "error".to_string(),
                     path: None,
-                    message: format!("{err:#}"),
+                    message: config_error(&err),
                 }],
                 text,
             ),
@@ -2187,7 +2422,12 @@ mod handlers {
         let tmp = dir.join(format!(".{}.tmp", new_candidate_id()));
 
         let write = || -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
+            // the document may hold TSIG keys: private from the start
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&tmp)?;
             file.write_all(contents)?;
             file.sync_all()?;
             drop(file);
@@ -2209,6 +2449,24 @@ mod handlers {
         result
     }
 
+    /// Like [`atomic_write`], and returns how to undo it.
+    pub(crate) fn replace_file(
+        path: &std::path::Path,
+        contents: &[u8],
+    ) -> std::io::Result<impl FnOnce() -> std::io::Result<()>> {
+        let previous = match std::fs::read(path) {
+            Ok(previous) => Some(previous),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        atomic_write(path, contents)?;
+        let path = path.to_path_buf();
+        Ok(move || match previous {
+            Some(previous) => atomic_write(&path, &previous),
+            None => std::fs::remove_file(path),
+        })
+    }
+
     /// Write the candidate's document to the config file atomically and record
     /// the activation in the DB (superseding the previous active candidate).
     /// Serializes config writes (activate / rollback) process-wide, so two
@@ -2218,9 +2476,9 @@ mod handlers {
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     async fn activate<S: Storage>(
-        ip_mgr: &IpManager<S>,
-        cfg: &DhcpConfig,
-        candidate: &ConfigCandidateRecord,
+        ip_mgr: Arc<IpManager<S>>,
+        cfg: Arc<DhcpConfig>,
+        candidate: ConfigCandidateRecord,
     ) -> ServerResult<()> {
         let _guard = CONFIG_WRITE_LOCK.lock().await;
         let path = cfg.path().ok_or_else(|| {
@@ -2236,63 +2494,85 @@ mod handlers {
         // syntactically valid config that fails at that layer would surface on the
         // restart; a full dry-run boot is a possible follow-up.
         config::DhcpConfig::parse_str(&candidate.document).map_err(|err| {
-            crate::models::ServerError::conflict(format!("candidate no longer parses: {err:#}"))
+            crate::models::ServerError::conflict(format!(
+                "candidate no longer parses: {}",
+                config_error(&err)
+            ))
         })?;
-        atomic_write(path, candidate.document.as_bytes()).map_err(|err| {
-            crate::models::ServerError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                anyhow::anyhow!(err),
-            )
-        })?;
+        let undo = replace_file(path, candidate.document.as_bytes())?;
         // supersede the previous active candidate and mark this one activated in
         // one transaction, so the single active marker is never split
-        ip_mgr
+        if let Err(err) = ip_mgr
             .activate_config_candidate(&candidate.candidate_id, SystemTime::now())
-            .await?;
+            .await
+        {
+            // the caller is told that this failed, so the next restart must not
+            // adopt the candidate
+            if let Err(err) = undo() {
+                error!(?err, "failed to restore the previous config file");
+            }
+            return Err(err.into());
+        }
         Ok(())
     }
 
-    /// Record an accepted operation and schedule a graceful restart (so the
-    /// datapath adopts the freshly-written config). Returns the operation id.
-    async fn schedule_config_restart<S: Storage>(
+    /// Record an accepted operation, make its `change` to the config, and schedule
+    /// a graceful restart so the datapath adopts it. Returns the operation id.
+    ///
+    /// Runs to its end even if the request times out or the client goes away: the
+    /// file and the database must not be left disagreeing.
+    async fn change_config<S: Storage>(
         ip_mgr: &Arc<IpManager<S>>,
         shutdown: CancellationToken,
-        action: &str,
+        action: &'static str,
         actor: Option<String>,
         input: serde_json::Value,
+        change: impl Future<Output = ServerResult<()>> + Send + 'static,
     ) -> ServerResult<String> {
-        let operation_id = new_operation_id();
-        let now = SystemTime::now();
-        let record = OperationRecord {
-            operation_id: operation_id.clone(),
-            action: action.to_string(),
-            status: OperationStatus::Accepted,
-            actor,
-            input_summary: Some(input.to_string()),
-            result: None,
-            error_code: None,
-            error_message: None,
-            created_at: now,
-            started_at: None,
-            completed_at: None,
-        };
-        ip_mgr.insert_operation(&record).await?;
         let ip_mgr = Arc::clone(ip_mgr);
         tokio::spawn(async move {
-            let mut record = record;
-            record.status = OperationStatus::Running;
-            record.started_at = Some(SystemTime::now());
-            let _ = ip_mgr.update_operation(&record).await;
-            tokio::time::sleep(CONFIG_RESTART_GRACE).await;
-            record.status = OperationStatus::Succeeded;
-            record.completed_at = Some(SystemTime::now());
-            record.result = Some(serde_json::json!({ "restarted": true }).to_string());
-            let _ = ip_mgr.update_operation(&record).await;
-            shutdown.cancel();
-        });
-        Ok(operation_id)
+            let operation_id = new_operation_id();
+            let now = SystemTime::now();
+            let mut record = OperationRecord {
+                operation_id: operation_id.clone(),
+                action: action.to_string(),
+                status: OperationStatus::Accepted,
+                actor,
+                input_summary: Some(input.to_string()),
+                result: None,
+                error_code: None,
+                error_message: None,
+                created_at: now,
+                started_at: None,
+                completed_at: None,
+            };
+            ip_mgr.insert_operation(&record).await?;
+            if let Err(err) = change.await {
+                set_failed(&mut record, &err);
+                if let Err(err) = ip_mgr.update_operation(&record).await {
+                    error!(?err, action, "failed to complete an audit record");
+                }
+                return Err(err);
+            }
+            tokio::spawn(async move {
+                record.status = OperationStatus::Running;
+                record.started_at = Some(SystemTime::now());
+                let _ = ip_mgr.update_operation(&record).await;
+                tokio::time::sleep(CONFIG_RESTART_GRACE).await;
+                record.status = OperationStatus::Succeeded;
+                record.completed_at = Some(SystemTime::now());
+                record.result = Some(serde_json::json!({ "restarted": true }).to_string());
+                let _ = ip_mgr.update_operation(&record).await;
+                shutdown.cancel();
+            });
+            Ok(operation_id)
+        })
+        .await?
     }
+
+    /// How many candidates that were never activated to keep. Each may be as large
+    /// as a request body.
+    const MAX_UNUSED_CANDIDATES: usize = 100;
 
     /// `PUT /v1/config` / `POST /v1/config/candidates` — stage + validate a
     /// candidate configuration.
@@ -2311,21 +2591,25 @@ mod handlers {
             candidate_id: candidate_id.clone(),
             status: status.clone(),
             document: text,
-            message: req.message,
+            message: req.message.clone(),
             validation: Some(serde_json::to_string(&validation).unwrap_or_default()),
             created_at: SystemTime::now(),
             activated_at: None,
         };
-        ip_mgr.upsert_config_candidate(&record).await?;
-        // best-effort audit trail
-        let _ = record_sync_action(
+        audited(
             &ip_mgr,
             "stage-config",
-            actor(&auth),
-            serde_json::json!({ "candidate_id": candidate_id }),
-            serde_json::json!({ "candidate_id": candidate_id, "status": status }),
+            actor(&headers, &auth),
+            serde_json::json!({ "candidate_id": candidate_id, "message": req.message }),
+            async {
+                ip_mgr.upsert_config_candidate(&record).await?;
+                Ok(serde_json::json!({ "candidate_id": candidate_id, "status": status }))
+            },
         )
-        .await;
+        .await?;
+        if let Err(err) = ip_mgr.prune_config_candidates(MAX_UNUSED_CANDIDATES).await {
+            warn!(?err, "failed to delete old config candidates");
+        }
         Ok((
             StatusCode::ACCEPTED,
             request_id_header(&request_id)?,
@@ -2349,13 +2633,13 @@ mod handlers {
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
         let request_id = request_id();
-        let items: Vec<ConfigCandidate> = ip_mgr
-            .list_config_candidates()
-            .await?
+        let (offset, limit) = page(&query);
+        let (records, total) = ip_mgr.list_config_candidates(offset, limit).await?;
+        let items: Vec<ConfigCandidate> = records
             .into_iter()
             .map(|r| candidate_to_json(r, false))
             .collect();
-        let (meta, items) = paginate(items, &query);
+        let meta = pagination_meta(&query, total, items.len());
         Ok((
             request_id_header(&request_id)?,
             axum::Json(ConfigCandidateListResponse { meta, items }),
@@ -2410,13 +2694,13 @@ mod handlers {
                 "cannot activate an invalid candidate",
             ));
         }
-        activate(&ip_mgr, &cfg, &candidate).await?;
-        let operation_id = schedule_config_restart(
+        let operation_id = change_config(
             &ip_mgr,
             shutdown,
             "activate-config",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({ "candidate_id": req.candidate_id }),
+            activate(Arc::clone(&ip_mgr), cfg, candidate),
         )
         .await?;
         Ok((
@@ -2457,13 +2741,13 @@ mod handlers {
                 "version was never activated",
             ));
         }
-        activate(&ip_mgr, &cfg, &candidate).await?;
-        let operation_id = schedule_config_restart(
+        let operation_id = change_config(
             &ip_mgr,
             shutdown,
             "rollback-config",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({ "version": req.version }),
+            activate(Arc::clone(&ip_mgr), cfg, candidate),
         )
         .await?;
         Ok((
@@ -2509,14 +2793,18 @@ mod handlers {
             )
         })?;
         config::DhcpConfig::parse_str(&raw).map_err(|err| {
-            crate::models::ServerError::conflict(format!("on-disk config is invalid: {err:#}"))
+            crate::models::ServerError::conflict(format!(
+                "on-disk config is invalid: {}",
+                config_error(&err)
+            ))
         })?;
-        let operation_id = schedule_config_restart(
+        let operation_id = change_config(
             &ip_mgr,
             shutdown,
             "reload",
-            actor(&auth),
+            actor(&headers, &auth),
             serde_json::json!({}),
+            async { Ok(()) },
         )
         .await?;
         if req.r#async {
@@ -2557,7 +2845,7 @@ mod handlers {
         Extension(cfg): Extension<Arc<DhcpConfig>>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: ReleaseLeaseRequest = parse_required_body(&body)?;
         let ip: IpAddr = req.ip.parse().map_err(|_| {
@@ -2584,45 +2872,69 @@ mod handlers {
                 .ok_or_else(|| crate::models::ServerError::not_found("no lease at that address"))?,
         };
 
-        let released = ip_mgr.release_ip(ip, &id).await?;
-        if released.is_none() {
-            return Err(crate::models::ServerError::not_found(
-                "no matching lease to release",
-            ));
-        }
+        let input = serde_json::json!({
+            "family": req.family,
+            "ip": req.ip,
+            "client_id": hex::encode(&id),
+            "ddns_cleanup": req.ddns_cleanup,
+        });
+        let release = async {
+            let released = ip_mgr.release_ip(ip, &id).await?;
+            if released.is_none() {
+                return Err(crate::models::ServerError::not_found(
+                    "no matching lease to release",
+                ));
+            }
 
-        // best-effort reverse DDNS cleanup (v4 only; forward needs the hostname)
-        let mut ddns_status = "skipped";
-        if req.ddns_cleanup
-            && let IpAddr::V4(v4) = ip
-            && let Some(ddns_cfg) = cfg.v4().ddns()
-        {
-            match ddns::apply(
-                ddns_cfg,
-                ddns::dhcid::DhcId::client_id(id.clone()),
-                v4,
-                Duration::ZERO,
-                None,
-                true,
-            )
-            .await
+            // best-effort DDNS cleanup (v4 only)
+            let mut ddns_status = "skipped";
+            if req.ddns_cleanup
+                && let IpAddr::V4(v4) = ip
+                && let Some(ddns_cfg) = cfg.v4().ddns()
             {
-                Ok(()) => ddns_status = "ok",
-                Err(err) => {
-                    warn!(?err, "DDNS cleanup on lease release failed");
-                    ddns_status = "failed";
+                // the DHCP server remembers what it registered; without a record
+                // only the PTR can be removed
+                let registered = ip_mgr.swap_dns_record(v4, None).await?.and_then(|record| {
+                    ddns::Cleanup::from_parts(
+                        &record.name,
+                        record.dhcid_type,
+                        record.dhcid,
+                        record.forward,
+                    )
+                });
+                let cleaned = match registered {
+                    Some(cleanup) => ddns::clean_up(ddns_cfg, v4, cleanup).await,
+                    None => {
+                        ddns::apply(
+                            ddns_cfg,
+                            ddns::dhcid::DhcId::client_id(id.clone()),
+                            v4,
+                            Duration::ZERO,
+                            None,
+                            true,
+                        )
+                        .await
+                    }
+                };
+                match cleaned {
+                    Ok(()) => ddns_status = "ok",
+                    Err(err) => {
+                        warn!(?err, "DDNS cleanup on lease release failed");
+                        ddns_status = "failed";
+                    }
                 }
             }
-        }
 
-        let result =
-            serde_json::json!({ "family": req.family, "ip": req.ip, "ddns_cleanup": ddns_status });
-        let operation_id = record_sync_action(
+            Ok(
+                serde_json::json!({ "family": req.family, "ip": req.ip, "ddns_cleanup": ddns_status }),
+            )
+        };
+        let (operation_id, result) = audited(
             &ip_mgr,
             "release-lease",
-            actor(&auth),
-            serde_json::json!({ "family": req.family, "ip": req.ip, "ddns_cleanup": req.ddns_cleanup }),
-            result.clone(),
+            actor(&headers, &auth),
+            input,
+            release,
         )
         .await?;
         reservation_response(
@@ -2644,7 +2956,7 @@ mod handlers {
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
         use std::str::FromStr;
-        authorize(&headers, &auth)?;
+        authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: TriggerDdnsRequest = parse_required_body(&body)?;
         let cleanup = match req.operation.as_str() {
@@ -2717,23 +3029,30 @@ mod handlers {
 
         // manual DDNS updates use a default TTL (there is no lease context here)
         const DDNS_TTL: Duration = Duration::from_secs(3600);
-        ddns::apply(ddns_cfg, id, v4, DDNS_TTL, domain, cleanup)
-            .await
-            .map_err(|err| {
-                crate::models::ServerError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "ddns_failed",
-                    anyhow::anyhow!(err),
-                )
-            })?;
-
-        let result = serde_json::json!({ "operation": req.operation, "status": "ok" });
-        let operation_id = record_sync_action(
+        let (operation_id, result) = audited(
             &ip_mgr,
             "trigger-ddns-update",
-            actor(&auth),
-            serde_json::json!({ "operation": req.operation, "family": req.family, "ip": req.ip }),
-            result.clone(),
+            actor(&headers, &auth),
+            serde_json::json!({
+                "operation": req.operation,
+                "family": req.family,
+                "ip": req.ip,
+                "hostname": req.hostname,
+                "client_id": req.client_id,
+                "id_type": req.id_type,
+            }),
+            async {
+                ddns::apply(ddns_cfg, id, v4, DDNS_TTL, domain, cleanup)
+                    .await
+                    .map_err(|err| {
+                        crate::models::ServerError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "ddns_failed",
+                            anyhow::anyhow!(err),
+                        )
+                    })?;
+                Ok(serde_json::json!({ "operation": req.operation, "status": "ok" }))
+            },
         )
         .await?;
         reservation_response(
@@ -3117,6 +3436,12 @@ pub mod models {
         /// When work finished (RFC 3339), if it has.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub completed_at: Option<String>,
+        /// How the caller authenticated: `mtls`, `bearer` or `unauthenticated`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub actor: Option<String>,
+        /// What was asked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub input: Option<serde_json::Value>,
         /// Structured result payload on success.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub result: Option<serde_json::Value>,
@@ -3425,6 +3750,15 @@ pub mod models {
         /// The match predicate (chaddr or options).
         #[serde(rename = "match")]
         pub match_on: Condition,
+        /// Options handed to the matched client (runtime reservations only).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub options: Option<serde_json::Value>,
+        /// Client-class restriction (runtime reservations only).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub class: Option<String>,
+        /// Lease-time override in seconds (runtime reservations only).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub lease_time: Option<u32>,
     }
 
     /// DHCPv6 reservation list response.
@@ -3495,6 +3829,18 @@ pub mod models {
                 anyhow::anyhow!(message),
             )
         }
+        pub(crate) fn code(&self) -> &'static str {
+            self.code
+        }
+        /// What the client is told. SECURITY: 5xx errors carry internal detail
+        /// (file paths, DB errors) in the anyhow chain, which must not leak.
+        pub(crate) fn message(&self) -> String {
+            if self.status.is_server_error() {
+                "internal server error".to_string()
+            } else {
+                self.error.to_string()
+            }
+        }
         pub(crate) fn bad_request(message: impl Into<String>) -> Self {
             Self::new(
                 axum::http::StatusCode::BAD_REQUEST,
@@ -3544,15 +3890,10 @@ pub mod models {
         fn into_response(self) -> axum::response::Response {
             let request_id = crate::handlers::request_id();
 
-            // SECURITY: 5xx errors carry internal detail (file paths, DB errors) in
-            // the anyhow chain. Log it server-side but return a generic message so
-            // we never leak filesystem/internal state to clients.
-            let message = if self.status.is_server_error() {
+            let message = self.message();
+            if self.status.is_server_error() {
                 tracing::error!(code = self.code, error = ?self.error, "API internal error");
-                "internal server error".to_string()
-            } else {
-                format!("{}", self.error)
-            };
+            }
 
             let body = ErrorEnvelope {
                 error: ErrorBody {
@@ -3594,8 +3935,9 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
+    use anyhow::Context;
     use dora_core::mode::{ServerMode, SharedMode};
-    use ip_manager::postgres::PostgresDb;
+    use ip_manager::testing::{TestStore, new_test_store};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -3613,6 +3955,149 @@ mod tests {
             axum::response::IntoResponse::into_response(err).status(),
             axum::http::StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// The parser quotes values it did not expect; a key in the wrong place must
+    /// not end up in responses, the database and logs.
+    #[test]
+    fn config_errors_do_not_contain_values() {
+        let sample = include_str!("../../libs/config/sample/config.yaml");
+        let mut document: serde_json::Value = yaml_serde::from_str(sample).unwrap();
+        const SECRET: &str = "s3cr3t, expected \"x\" ";
+        for tsig_keys in [
+            serde_json::json!(SECRET),
+            serde_json::json!([SECRET]),
+            serde_json::json!({ "key": SECRET }),
+            serde_json::json!({ "key": { "algorithm": SECRET, "data": "aaaa" } }),
+            serde_json::json!({ "key": { "algorithm": "hmac-sha256", "data": { "k": SECRET } } }),
+        ] {
+            document["v4"]["ddns"] = serde_json::json!({
+                "enable_updates": true, "forward": [], "reverse": [], "tsig_keys": tsig_keys,
+            });
+            let Err(err) = DhcpConfig::parse_str(document.to_string()) else {
+                panic!("{tsig_keys} was accepted");
+            };
+            let message = handlers::config_error(&err);
+            assert!(!message.contains("s3cr3t"), "{message}");
+            assert!(!message.is_empty());
+        }
+        let plain = handlers::config_error(&anyhow::anyhow!("lease_time: missing field `default`"));
+        assert_eq!(plain, "lease_time: missing field `default`");
+    }
+
+    #[test]
+    fn replacing_the_config_file_can_be_undone() -> anyhow::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("dora-undo-{}-{}", std::process::id(), unique()));
+        let undo_first = handlers::replace_file(&path, b"one")?;
+        let undo_second = handlers::replace_file(&path, b"two")?;
+        assert_eq!(std::fs::read(&path)?, b"two");
+        undo_second()?;
+        assert_eq!(std::fs::read(&path)?, b"one");
+        undo_first()?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    /// The audit trail says who asked for what, also when it failed.
+    #[tokio::test]
+    async fn changes_are_recorded_with_actor_and_input() -> anyhow::Result<()> {
+        let (addr, token, _mode, mgr) =
+            spawn_test_api_full(Health::Good, ApiAuth::bearer("secret")).await?;
+        let client = reqwest::Client::new();
+        let post = |action: &str, body: serde_json::Value| {
+            client
+                .post(format!("http://{addr}/v1/actions/{action}"))
+                .bearer_auth("secret")
+                .json(&body)
+                .send()
+        };
+        let reservation = serde_json::json!({
+            "ip": "192.168.9.77",
+            "match": { "chaddr": "aa:bb:cc:dd:ee:77" },
+            "lease_time": 600,
+        });
+        let created: serde_json::Value = post(
+            "create-reservation",
+            serde_json::json!({ "family": "v4", "reservation": reservation, "async": true }),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        let id = created["operation_id"].as_str().context("operation_id")?;
+        let op: serde_json::Value = client
+            .get(format!("http://{addr}/v1/operations/{id}"))
+            .bearer_auth("secret")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(op["status"], "succeeded");
+        assert_eq!(op["actor"], "bearer");
+        assert_eq!(op["input"]["reservation"]["match"], reservation["match"]);
+        assert_eq!(op["input"]["reservation"]["lease_time"], 600);
+
+        // a second one for the same address fails and is recorded too
+        let conflict = post(
+            "create-reservation",
+            serde_json::json!({ "family": "v4", "reservation": reservation }),
+        )
+        .await?;
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+        let auth = ApiAuth::bearer("secret");
+        let actor = handlers::actor(&axum::http::HeaderMap::new(), &auth);
+        let change = async { Err(models::ServerError::conflict("taken")) };
+        let result = handlers::audited_as(
+            "op-x".into(),
+            &mgr,
+            "test",
+            actor,
+            serde_json::json!({}),
+            change,
+        );
+        assert!(result.await.is_err());
+        let failed = mgr.get_operation("op-x").await?.context("not recorded")?;
+        assert_eq!(failed.status, ip_manager::OperationStatus::Failed);
+        assert_eq!(failed.actor.as_deref(), Some("bearer"));
+        assert_eq!(failed.error_code.as_deref(), Some("conflict"));
+        assert_eq!(failed.error_message.as_deref(), Some("taken"));
+        assert!(failed.completed_at.is_some());
+        token.cancel();
+        Ok(())
+    }
+
+    /// A reservation made through another replica is seen before the next refresh.
+    #[tokio::test]
+    async fn conflicts_with_reservations_of_other_replicas_are_found() -> anyhow::Result<()> {
+        let (addr, token, _mode, mgr) =
+            spawn_test_api_full(Health::Good, ApiAuth::disabled()).await?;
+        mgr.upsert_reservation(&ip_manager::RuntimeReservationRecord {
+            family: "v4".into(),
+            ip: "192.168.9.78".into(),
+            prefix: None,
+            network: None,
+            match_json: r#"{"chaddr":"aa:bb:cc:dd:ee:78"}"#.into(),
+            options_json: None,
+            class: None,
+            lease_time: None,
+            created_at: SystemTime::now(),
+        })
+        .await?;
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/actions/create-reservation"))
+            .json(&serde_json::json!({
+                "family": "v4",
+                "reservation": {
+                    "ip": "192.168.9.78", "match": { "chaddr": "aa:bb:cc:dd:ee:79" }
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        token.cancel();
+        Ok(())
     }
 
     async fn spawn_test_api(health: Health) -> anyhow::Result<(SocketAddr, CancellationToken)> {
@@ -3638,9 +4123,9 @@ mod tests {
         SocketAddr,
         CancellationToken,
         SharedMode,
-        Arc<IpManager<PostgresDb>>,
+        Arc<IpManager<TestStore>>,
     )> {
-        let mgr = Arc::new(IpManager::new(PostgresDb::new_test().await?)?);
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
         let cfg = Arc::new(DhcpConfig::default());
         let state = models::blank_health();
         *state.lock() = health;
@@ -3648,7 +4133,7 @@ mod tests {
         let mode = SharedMode::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = api_router::<PostgresDb>(
+        let app = api_router::<TestStore>(
             state,
             ApiState {
                 started_at: SystemTime::now(),
@@ -3682,13 +4167,13 @@ mod tests {
         auth: ApiAuth,
         cfg: Arc<DhcpConfig>,
     ) -> anyhow::Result<(SocketAddr, CancellationToken)> {
-        let mgr = Arc::new(IpManager::new(PostgresDb::new_test().await?)?);
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
         let state = models::blank_health();
         *state.lock() = health;
         let token = CancellationToken::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = api_router::<PostgresDb>(
+        let app = api_router::<TestStore>(
             state,
             ApiState {
                 started_at: SystemTime::now(),
@@ -4507,6 +4992,91 @@ v4:
         Ok(())
     }
 
+    // a v4 reservation with options / class / lease_time round-trips through
+    // create -> DB -> list.
+    #[tokio::test]
+    async fn test_create_v4_reservation_with_options() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+
+        let created = client
+            .post(format!("http://{addr}/v1/actions/create-reservation"))
+            .json(&serde_json::json!({
+                "family": "v4",
+                "reservation": {
+                    "ip": "192.168.9.20",
+                    "match": { "chaddr": "01:02:03:04:05:20" },
+                    "options": { "values": { "6": { "type": "ip", "value": ["1.2.3.4"] } } },
+                    "class": "voip",
+                    "lease_time": 1800
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(created.status(), reqwest::StatusCode::OK);
+
+        let list: serde_json::Value =
+            reqwest::get(format!("http://{addr}/v1/reservations/v4?ip=192.168.9.20"))
+                .await?
+                .json()
+                .await?;
+        let item = &list["items"][0];
+        assert_eq!(item["ip"], "192.168.9.20");
+        assert_eq!(item["source"], "runtime");
+        assert_eq!(item["class"], "voip");
+        assert_eq!(item["lease_time"], 1800);
+        assert_eq!(item["options"]["values"]["6"]["value"][0], "1.2.3.4");
+
+        token.cancel();
+        Ok(())
+    }
+
+    // a zero / out-of-range lease_time is rejected, not silently defaulted.
+    #[tokio::test]
+    async fn test_create_reservation_rejects_bad_lease_time() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        for bad in [serde_json::json!(0), serde_json::json!(5_000_000_000u64)] {
+            let resp = client
+                .post(format!("http://{addr}/v1/actions/create-reservation"))
+                .json(&serde_json::json!({
+                    "family": "v4",
+                    "reservation": {
+                        "ip": "192.168.9.30",
+                        "match": { "chaddr": "01:02:03:04:05:30" },
+                        "lease_time": bad
+                    }
+                }))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        token.cancel();
+        Ok(())
+    }
+
+    // v4-only attributes on a v6 reservation are rejected rather than dropped.
+    #[tokio::test]
+    async fn test_create_v6_reservation_rejects_v4_attrs() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/v1/actions/create-reservation"))
+            .json(&serde_json::json!({
+                "family": "v6",
+                "reservation": {
+                    "ip": "2001:db8::30",
+                    "match": { "duid": "0001000112ab" },
+                    "class": "voip"
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        token.cancel();
+        Ok(())
+    }
+
     // creating the same address twice is a 409 conflict.
     #[tokio::test]
     async fn test_create_reservation_conflict() -> anyhow::Result<()> {
@@ -4533,6 +5103,34 @@ v4:
             "conflict"
         );
 
+        token.cancel();
+        Ok(())
+    }
+
+    // reservations on different values of one option are independent; on the same
+    // value they conflict.
+    #[tokio::test]
+    async fn two_reservations_on_one_option_code() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        for (ip, id, status) in [
+            ("192.168.9.51", "one", reqwest::StatusCode::OK),
+            ("192.168.9.52", "two", reqwest::StatusCode::OK),
+            ("192.168.9.53", "two", reqwest::StatusCode::CONFLICT),
+        ] {
+            let response = client
+                .post(format!("http://{addr}/v1/actions/create-reservation"))
+                .json(&serde_json::json!({
+                    "family": "v4",
+                    "reservation": {
+                        "ip": ip,
+                        "match": { "options": { "values": { "12": { "type": "str", "value": id } } } }
+                    }
+                }))
+                .send()
+                .await?;
+            assert_eq!(response.status(), status, "{ip}");
+        }
         token.cancel();
         Ok(())
     }
@@ -4754,14 +5352,14 @@ v4:
     ) -> anyhow::Result<(SocketAddr, CancellationToken)> {
         // mirror ExternalApi::with_tls: advertise mtls when a client-CA is set
         auth.mtls_enabled = tls.client_ca.is_some();
-        let mgr = Arc::new(IpManager::new(PostgresDb::new_test().await?)?);
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
         let cfg = Arc::new(DhcpConfig::default());
         let state = models::blank_health();
         *state.lock() = Health::Good;
         let token = CancellationToken::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = api_router::<PostgresDb>(
+        let app = api_router::<TestStore>(
             state,
             ApiState {
                 started_at: SystemTime::now(),
@@ -4776,12 +5374,60 @@ v4:
         );
         let tls_state = crate::tls::TlsState::load(tls)?;
         let sd = token.clone();
+        tokio::spawn(crate::tls::reload_task(tls_state.clone(), sd.clone()));
         tokio::spawn(async move {
-            if let Err(err) = crate::tls::serve(listener, tls_state, app, sd).await {
+            if let Err(err) = crate::tls::serve(listener, Some(tls_state), app, sd).await {
                 tracing::error!(?err, "test TLS API returned error");
             }
         });
         Ok((addr, token))
+    }
+
+    /// An unauthenticated request is refused from its head alone: the server
+    /// must not wait for (and buffer) the body first.
+    #[tokio::test]
+    async fn test_unauthorized_request_is_refused_before_its_body() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = api_router::<TestStore>(
+            models::blank_health(),
+            ApiState {
+                started_at: SystemTime::now(),
+            },
+            ApiAuth::bearer("secret"),
+            Arc::new(DhcpConfig::default()),
+            Arc::new(IpManager::new(new_test_store().await?)?),
+            SharedMode::default(),
+            RuntimeReservations::new(),
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let token = CancellationToken::new();
+        let server = tokio::spawn(crate::tls::serve(listener, None, app, token.clone()));
+
+        for path in [
+            "/v1/actions/create-reservation",
+            "/v1/actions/release-lease",
+        ] {
+            let mut conn = tokio::net::TcpStream::connect(addr).await?;
+            // the announced body is never sent
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+                 content-length: 1000000\r\n\r\n"
+            );
+            conn.write_all(head.as_bytes()).await?;
+            let mut buf = [0; 12];
+            tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf)).await??;
+            assert_eq!(&buf, b"HTTP/1.1 401", "{path}");
+        }
+
+        // the public routes stay public over the same listener
+        let resp = reqwest::get(format!("http://{addr}/openapi.json")).await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(15), server).await???;
+        Ok(())
     }
 
     // TLS termination: the API is reachable over HTTPS with the server cert.
@@ -4829,6 +5475,35 @@ v4:
         // server advertises mtls in its auth methods
         let methods = body["api"]["auth"].as_array().unwrap();
         assert!(methods.iter().any(|m| m == "mtls"));
+        token.cancel();
+        Ok(())
+    }
+
+    /// Replacing the client CA also ends the connections it let in.
+    #[tokio::test]
+    async fn test_replacing_the_client_ca_ends_connections() -> anyhow::Result<()> {
+        let pki = gen_pki();
+        let mut tls = write_tls_files(&pki, true, false);
+        tls.reload_interval = Duration::from_secs(1);
+        let client_ca = tls.client_ca.clone().context("client CA")?;
+        let (addr, token) = spawn_tls_api(ApiAuth::bearer("secret"), tls).await?;
+        let client = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(pki.server_cert.as_bytes())?)
+            .identity(reqwest::Identity::from_pem(pki.client_identity.as_bytes())?)
+            .build()?;
+        let is_served = || async {
+            let response = client.get(format!("https://{addr}/v1/server")).send().await;
+            response.is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+        };
+        assert!(is_served().await);
+
+        std::fs::write(&client_ca, gen_pki().ca_cert)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // the connection is never idle
+        while is_served().await {
+            assert!(std::time::Instant::now() < deadline, "still served");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         token.cancel();
         Ok(())
     }
@@ -5046,6 +5721,80 @@ v4:
             .await?;
         assert_eq!(invalid.status(), reqwest::StatusCode::CONFLICT);
 
+        token.cancel();
+        Ok(())
+    }
+
+    /// With a client-CA configured, the bearer token reads but changes nothing.
+    #[tokio::test]
+    async fn test_every_change_requires_mtls_when_enabled() -> anyhow::Result<()> {
+        let auth = ApiAuth {
+            bearer_token: Some(std::sync::Arc::from("secret")),
+            allow_unauthenticated: false,
+            mtls_enabled: true,
+        };
+        let (addr, token, mode, _mgr) = spawn_test_api_full(Health::Good, auth).await?;
+        let client = reqwest::Client::new();
+        for action in [
+            "reload",
+            "activate-config",
+            "rollback-config",
+            "maintenance-mode",
+            "drain",
+            "shutdown",
+            "create-reservation",
+            "update-reservation",
+            "delete-reservation",
+            "release-lease",
+            "trigger-ddns-update",
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/v1/actions/{action}"))
+                .bearer_auth("secret")
+                .json(&serde_json::json!({}))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{action}");
+        }
+        assert_eq!(mode.get(), dora_core::mode::ServerMode::Normal);
+        assert!(!token.is_cancelled());
+        token.cancel();
+        Ok(())
+    }
+
+    /// A page of another site can't use the user's browser to change anything.
+    #[tokio::test]
+    async fn test_cross_site_changes_are_refused() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        let own = format!("http://{addr}");
+        for (header, value, allowed) in [
+            ("origin", "https://evil.example", false),
+            ("origin", "null", false),
+            ("origin", own.as_str(), true),
+            ("sec-fetch-site", "cross-site", false),
+            ("sec-fetch-site", "same-site", false),
+            ("sec-fetch-site", "same-origin", true),
+            ("sec-fetch-site", "none", true),
+            ("accept", "*/*", true),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}/v1/actions/release-lease"))
+                .header(header, value)
+                .json(&serde_json::json!({ "family": "v4", "ip": "192.168.0.50" }))
+                .send()
+                .await?;
+            // there is no such lease
+            let expected = if allowed { 404 } else { 403 };
+            assert_eq!(resp.status(), expected, "{header}: {value}");
+            // reading is not affected
+            let resp = client
+                .get(format!("http://{addr}/v1/leases"))
+                .header(header, value)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 200, "{header}: {value}");
+        }
         token.cancel();
         Ok(())
     }

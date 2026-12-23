@@ -1,0 +1,156 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: usg-dora-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dora.labels" . | nindent 4 }}
+    app.kubernetes.io/name: usg-dora-db
+    app.kubernetes.io/component: database
+spec:
+  serviceName: usg-dora-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: usg-dora-db
+  template:
+    metadata:
+      labels:
+        {{- include "dora.labels" . | nindent 8 }}
+        app.kubernetes.io/name: usg-dora-db
+        app.kubernetes.io/component: database
+    spec:
+      automountServiceAccountToken: false
+      {{- if .Values.db.tls.secretName }}
+      initContainers:
+        # PostgreSQL refuses a key it doesn't own or that others can read, and a
+        # Secret volume can't be owned by the postgres user.
+        - name: tls
+          image: {{ .Values.db.image }}
+          command:
+            - install
+            - "-o"
+            - postgres
+            - "-g"
+            - postgres
+            - "-m"
+            - "0600"
+            - /tls-secret/tls.crt
+            - /tls-secret/tls.key
+            - /tls/
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /tls-secret
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+      {{- end }}
+      containers:
+        - name: postgres
+          image: {{ .Values.db.image }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          {{- if .Values.db.tls.secretName }}
+          args:
+            - "-c"
+            - "ssl=on"
+            - "-c"
+            - "ssl_cert_file=/tls/tls.crt"
+            - "-c"
+            - "ssl_key_file=/tls/tls.key"
+          {{- end }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: dora-db
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            {{- if .Values.db.tls.secretName }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.db.user | quote }}, "-d", {{ .Values.db.name | quote }}]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.db.user | quote }}, "-d", {{ .Values.db.name | quote }}]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources.db | nindent 12 }}
+      {{- if .Values.db.tls.secretName }}
+      volumes:
+        - name: tls-secret
+          secret:
+            secretName: {{ .Values.db.tls.secretName }}
+        - name: tls
+          emptyDir:
+            medium: Memory
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.db.storageClass }}
+        storageClassName: {{ .Values.db.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.db.storageSize }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usg-dora-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dora.labels" . | nindent 4 }}
+    app.kubernetes.io/name: usg-dora-db
+spec:
+  selector:
+    app.kubernetes.io/name: usg-dora-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# Only dora talks to its database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: usg-dora-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dora.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: usg-dora-db
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - usg-dora-v4-server
+                  - usg-dora-v6-server
+                  - usg-dora-api
+                  - usg-dora-migrate
+      ports:
+        - port: postgres
+          protocol: TCP

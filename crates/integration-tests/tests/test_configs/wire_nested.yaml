@@ -1,0 +1,51 @@
+# For tests/wire.rs: a DHCPv6 network inside another. The test gives the interface
+# an address in the inner one.
+v4:
+    interfaces:
+        - dhcpsrv
+    networks:
+        192.168.2.0/24:
+            ranges:
+                - start: 192.168.2.100
+                  end: 192.168.2.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+v6:
+    interfaces:
+        - dhcpsrv
+    networks:
+        2001:db8:4::/48:
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+            ranges:
+                - start: 2001:db8:4::100
+                  end: 2001:db8:4::1ff
+                  config:
+                      lease_time:
+                          default: 3600
+                      preferred_time:
+                          default: 3600
+                  options:
+                      values: {}
+        2001:db8:4:1::/64:
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+            ranges:
+                - start: 2001:db8:4:1::100
+                  end: 2001:db8:4:1::1ff
+                  config:
+                      lease_time:
+                          default: 3600
+                      preferred_time:
+                          default: 3600
+                  options:
+                      values: {}

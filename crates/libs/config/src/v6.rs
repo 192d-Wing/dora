@@ -1,8 +1,8 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::Ipv6Addr,
     ops::RangeInclusive,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime},
 };
@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, bail};
 use dora_core::{
     anyhow::Result,
-    dhcproto::v6::{DhcpOptions, HType, duid::Duid},
+    dhcproto::v6::{DhcpOptions, HType, Message, duid::Duid},
     pnet::ipnetwork::{IpNetwork, Ipv6Network},
     pnet::{self, datalink::NetworkInterface},
 };
@@ -18,7 +18,9 @@ use ipnet::{Ipv6AddrRange, Ipv6Net};
 use tracing::debug;
 
 use crate::{
-    LeaseTime, PersistIdentifier, generate_random_bytes,
+    LeaseTime, PersistIdentifier,
+    client_classes::ClientClassesV6,
+    generate_random_bytes,
     wire::{self, v6::ServerDuidInfo},
 };
 /// the default path to  server identifier file path
@@ -34,18 +36,58 @@ pub struct Config {
     interfaces: Vec<NetworkInterface>,
     /// global dhcp options
     opts: Option<DhcpOptions>,
-    /// used to make a selection on which network or subnet to use
-    networks: HashMap<Ipv6Net, Network>,
+    /// used to make a selection on which network or subnet to use. Ordered, so
+    /// that every server prefers the same one
+    networks: BTreeMap<Ipv6Net, Network>,
     server_id: Duid,
+    /// set if `server_id` comes neither from the config nor from a file
+    generated: bool,
+    /// set if `server_id` was generated and is to be kept
+    unsaved_server_id: Option<UnsavedServerId>,
     /// whether to honor the Rapid Commit option (opt 14)
     rapid_commit: bool,
+    /// v6 client classes (from `v6.client_classes`)
+    client_classes: Option<ClientClassesV6>,
 }
 
 impl Config {
+    /// Write a newly generated server id to its file, so that it stays the same
+    /// after a restart. For the DHCPv6 server to call when it starts: parsing a
+    /// config has no side effects, because the management API also parses the
+    /// ones it is only asked to check.
+    pub fn persist_server_id(&self) -> Result<()> {
+        if let Some(UnsavedServerId { path, identifier }) = &self.unsaved_server_id {
+            identifier
+                .to_json(path)
+                .with_context(|| format!("can not write server identifier {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// return server id as a slice of bytes
     pub fn server_id(&self) -> &[u8] {
         self.server_id.as_ref()
     }
+
+    /// The server id, if it was only generated: without a `server_id` section and
+    /// without a file. A DUID must not change (RFC 8415 §11), so the server is to
+    /// store it and use what is stored from then on, see
+    /// [`Config::set_server_id`].
+    pub fn generated_server_id(&self) -> Option<&[u8]> {
+        self.generated.then(|| self.server_id())
+    }
+
+    /// Use `duid` as server id.
+    pub fn set_server_id(&mut self, duid: &[u8]) -> Result<()> {
+        // a type code of 2 octets and 1 to 128 octets of identifier (RFC 8415 §11.1)
+        if !(3..=130).contains(&duid.len()) {
+            bail!("invalid server DUID of {} bytes", duid.len());
+        }
+        self.server_id = Duid::from(duid.to_vec());
+        self.generated = false;
+        Ok(())
+    }
+
     /// whether the server honors the Rapid Commit option (opt 14)
     pub fn rapid_commit(&self) -> bool {
         self.rapid_commit
@@ -93,42 +135,124 @@ impl Config {
     /// get a `Network` configured for a given interface index. If the config doesn't specify
     /// an interface, use the IPs (local/global) of the receiving interface
     pub fn get_network(&self, iface_index: u32) -> Option<&Network> {
-        let ifs = self.get_interface_ips(iface_index)?;
-        self.networks.iter().find_map(|(subnet, network)| {
-            // if the configured interface index matches the one we received the packet on
-            if matches!(&network.interfaces, Some(ints) if ints.iter().any(|i| i.index == iface_index)) {
-                return Some(network);
+        self.interface_networks(iface_index).into_iter().next()
+    }
+
+    /// The networks `int` has an address in (either global or link-local), ordered
+    /// so that every server prefers the same one. If networks are nested, an
+    /// address is only in the most specific one.
+    fn address_networks(&self, int: &NetworkInterface) -> BTreeMap<Ipv6Net, &Network> {
+        int.ips
+            .iter()
+            .filter_map(|ip| match ip {
+                IpNetwork::V6(ip) => self.get_network_by_addr(ip.ip()),
+                IpNetwork::V4(_) => None,
+            })
+            .map(|net| (net.subnet, net))
+            .collect()
+    }
+
+    /// the networks on the link of a given interface, in a fixed order
+    fn interface_networks(&self, iface_index: u32) -> Vec<&Network> {
+        let Some(int) = self.find_interface(iface_index) else {
+            return Vec::new();
+        };
+        let mut networks = self.address_networks(int);
+        // and those configured for the interface we received the packet on
+        networks.extend(
+            self.networks
+                .iter()
+                .filter(|(_, network)| {
+                    matches!(&network.interfaces, Some(ints) if ints.iter().any(|i| i.index == iface_index))
+                })
+                .map(|(subnet, network)| (*subnet, network)),
+        );
+        networks.into_values().collect()
+    }
+
+    /// The networks on the client's link, the preferred one first. `link` is the
+    /// link-address of a relayed message, `ifindex` the interface it came in on.
+    ///
+    /// A link-address identifies the link (RFC 8415 §13.1): the network that
+    /// contains it, and what else is on the same link as far as we know, i.e. if
+    /// one of our own interfaces has an address in that network, the others it has
+    /// an address in. If we don't serve it, there are none. The `interfaces` of a
+    /// network don't count: messages from many links arrive on one interface.
+    /// Only without a link-address is the client on the link of the interface; a
+    /// relay may leave it unspecified (RFC 6221).
+    pub fn networks_for_link(&self, link: Option<Ipv6Addr>, ifindex: u32) -> Vec<&Network> {
+        let Some(link) = link.filter(|link| !link.is_unspecified()) else {
+            return self.interface_networks(ifindex);
+        };
+        let Some(network) = self.get_network_by_addr(link) else {
+            return Vec::new();
+        };
+        let mut networks = vec![network];
+        for int in &self.interfaces {
+            let on_link = self.address_networks(int);
+            if on_link.contains_key(&network.subnet) {
+                for (subnet, net) in on_link {
+                    if networks.iter().all(|known| known.subnet != subnet) {
+                        networks.push(net);
+                    }
+                }
             }
-            if ifs.iter().any(|ip| subnet.contains(&ip.ip())) { // or if no configured interfaces, one of the subnets matches (either global or link-local)
-                return Some(network);
-            }
-            None
-        })
+        }
+        networks
     }
 
     /// find the network whose subnet contains `addr`. Used for relayed messages,
     /// where the relay's link-address identifies the client's link/subnet
-    /// (RFC 8415 §13.1) rather than the interface the packet was received on.
+    /// (RFC 8415 §13.1) rather than the interface the packet was received on. Of
+    /// several, that is the one with the longest prefix.
     pub fn get_network_by_addr(&self, addr: Ipv6Addr) -> Option<&Network> {
         self.networks
             .iter()
-            .find_map(|(subnet, net)| subnet.contains(&addr).then_some(net))
+            .filter(|(subnet, _)| subnet.contains(&addr))
+            .max_by_key(|(subnet, _)| subnet.prefix_len())
+            .map(|(_, net)| net)
     }
 
-    /// gets options (which have been already merged with global opts) for the network of `iface_index` or the global options
-    pub fn get_opts(&self, iface_index: u32) -> Option<&DhcpOptions> {
-        self.get_network(iface_index)
-            .map(|n| n.opts())
-            .or(self.opts.as_ref())
+    /// The global options, if there are any. A network's own already include them.
+    pub fn global_opts(&self) -> Option<&DhcpOptions> {
+        self.opts
+            .as_ref()
+            .filter(|opts| opts.iter().next().is_some())
     }
 
     /// get the first `Network`
     pub fn get_first(&self) -> Option<(&Ipv6Net, &Network)> {
         self.networks.iter().next()
     }
+
+    /// evaluate all v6 client classes, returning the names of those that match.
+    /// Returns `None` when no v6 classes are configured (so callers can skip the
+    /// per-packet option-map build on the common no-classes path).
+    pub fn eval_client_classes(&self, req: &Message) -> Option<Result<Vec<String>>> {
+        self.client_classes
+            .as_ref()
+            .map(|classes| classes.eval(req))
+    }
+
+    /// merge matched v6 client-class options over `opts` (client-class wins):
+    /// class options override codes already present in `opts`.
+    pub fn collect_opts(
+        &self,
+        opts: &DhcpOptions,
+        matched_classes: Option<&[String]>,
+    ) -> DhcpOptions {
+        match self
+            .client_classes
+            .as_ref()
+            .and_then(|classes| classes.collect_opts(matched_classes))
+        {
+            Some(class_opts) => merge_opts(&class_opts, opts.clone()),
+            None => opts.clone(),
+        }
+    }
 }
 
-/// merge `b` into `a`, favoring `a` where there are duplicates
+/// merge `b` into `a`, `a` takes priority where there are duplicates
 fn merge_opts(a: &DhcpOptions, b: DhcpOptions) -> DhcpOptions {
     let mut opts = a.clone();
     for opt in b.iter() {
@@ -137,6 +261,31 @@ fn merge_opts(a: &DhcpOptions, b: DhcpOptions) -> DhcpOptions {
         }
     }
     opts
+}
+
+/// Look up a named policy's options, erroring if the referenced name is unknown.
+/// Returns empty options when no policy is referenced.
+fn policy_opts(
+    policies: &HashMap<String, wire::v6::Options>,
+    name: Option<&str>,
+) -> Result<DhcpOptions> {
+    match name {
+        None => Ok(DhcpOptions::default()),
+        Some(name) => policies
+            .get(name)
+            .map(|o| o.as_ref().clone())
+            .ok_or_else(|| anyhow::anyhow!("unknown policy `{name}` referenced in v6 config")),
+    }
+}
+
+/// Fold broader-scoped option layers into `acc` (most-specific wins): any option
+/// code already present in `acc` shadows the same code from a broader layer.
+/// `broader` is ordered from more- to less-specific.
+fn fold_opts(mut acc: DhcpOptions, broader: &[&DhcpOptions]) -> DhcpOptions {
+    for layer in broader {
+        acc = merge_opts(&acc, (*layer).clone());
+    }
+    acc
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,12 +412,13 @@ impl NetRange {
     }
 }
 
-impl From<wire::v6::IpRange> for NetRange {
-    fn from(r: wire::v6::IpRange) -> Self {
+impl NetRange {
+    fn from_wire(r: wire::v6::IpRange, net_config: &wire::v6::NetworkConfig) -> Self {
+        let cfg = r.config.unwrap_or_else(|| net_config.clone());
         Self {
             addrs: r.range,
-            valid: r.config.lease_time.into(),
-            preferred: r.config.preferred_time.into(),
+            valid: cfg.lease_time.into(),
+            preferred: cfg.preferred_time.into(),
             opts: r.options.get(),
             exclude: r.except.into_iter().collect(),
         }
@@ -340,10 +490,8 @@ impl PdPool {
     }
 }
 
-impl TryFrom<wire::v6::PdPool> for PdPool {
-    type Error = anyhow::Error;
-
-    fn try_from(p: wire::v6::PdPool) -> Result<Self> {
+impl PdPool {
+    fn from_wire(p: wire::v6::PdPool, net_config: &wire::v6::NetworkConfig) -> Result<Self> {
         if p.delegated_len <= p.prefix.prefix_len() {
             bail!(
                 "pd_pool delegated_len ({}) must be greater than the parent prefix length ({}) for prefix {}",
@@ -352,16 +500,15 @@ impl TryFrom<wire::v6::PdPool> for PdPool {
                 p.prefix
             );
         }
-        // < 128: a /128 "prefix" is a single address and would collide with the
-        // IA_NA namespace in storage (both stored as prefix_len 128).
         if p.delegated_len >= 128 {
             bail!(
                 "pd_pool delegated_len ({}) must be < 128 (a delegated prefix cannot be a single address)",
                 p.delegated_len
             );
         }
-        let valid: LeaseTime = p.config.lease_time.into();
-        let preferred: LeaseTime = p.config.preferred_time.into();
+        let cfg = p.config.unwrap_or_else(|| net_config.clone());
+        let valid: LeaseTime = cfg.lease_time.into();
+        let preferred: LeaseTime = cfg.preferred_time.into();
         check_lifetimes(&format!("pd_pool {}", p.prefix), preferred, valid)?;
         Ok(Self {
             prefix: p.prefix,
@@ -372,6 +519,28 @@ impl TryFrom<wire::v6::PdPool> for PdPool {
             except: p.except,
         })
     }
+}
+
+/// Delegations are told apart by address and length, so pools that overlap must
+/// use the same length: otherwise a prefix could be delegated to one client and
+/// a part of it to another.
+fn check_pd_pools(networks: &BTreeMap<Ipv6Net, Network>) -> Result<()> {
+    let pools: Vec<_> = networks.values().flat_map(Network::pd_pools).collect();
+    for (i, a) in pools.iter().enumerate() {
+        for b in &pools[i + 1..] {
+            let overlap = a.prefix.contains(&b.prefix) || b.prefix.contains(&a.prefix);
+            if overlap && a.delegated_len != b.delegated_len {
+                bail!(
+                    "pd_pools {} and {} overlap but have different delegated_len ({} and {})",
+                    a.prefix,
+                    b.prefix,
+                    a.delegated_len,
+                    b.delegated_len
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A preferred lifetime greater than the valid lifetime produces a wire-invalid
@@ -471,20 +640,57 @@ pub fn generate_duid_from_config(server_id: &ServerDuidInfo, link_layer: Ipv6Add
     }
 }
 
-fn generate_duid_and_persist(
+/// Generate a server DUID. It is kept from then on, whatever happens to the
+/// interfaces.
+fn generate_duid(interfaces: &[NetworkInterface]) -> Result<Duid> {
+    /// 1 January 2000 in Unix time
+    const DUID_EPOCH: u64 = 946_684_800;
+    let mac = interfaces
+        .iter()
+        .find_map(|int| int.mac.filter(|mac| !mac.is_zero()));
+    let Some(mac) = mac else {
+        // Without a link-layer address there is only the DUID-UUID (RFC 8415
+        // §11.5), with a random UUID: version 4, variant 1 (RFC 9562 §5.4)
+        let mut uuid = generate_random_bytes(16);
+        uuid[6] = uuid[6] & 0x0f | 0x40;
+        uuid[8] = uuid[8] & 0x3f | 0x80;
+        return Ok(Duid::uuid(&uuid));
+    };
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .context("unable to get system time")?
+        .as_secs();
+    // DUID-LLT (RFC 8415 §11.2). The time is modulo 2^32.
+    let time = (now.wrapping_sub(DUID_EPOCH) & u64::from(u32::MAX)) as u32;
+    let mut duid = vec![0, 1];
+    duid.extend(u16::from(HType::Eth).to_be_bytes());
+    duid.extend(time.to_be_bytes());
+    duid.extend(mac.octets());
+    Ok(Duid::from(duid))
+}
+
+/// A generated server DUID that is to be kept in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsavedServerId {
+    path: PathBuf,
+    identifier: PersistIdentifier,
+}
+
+fn generate_duid_to_persist(
     server_id_info: &ServerDuidInfo,
     link_layer_address: Ipv6Addr,
     server_id_path: &Path,
-) -> Result<Duid> {
+) -> Result<(Duid, UnsavedServerId)> {
     let duid = generate_duid_from_config(server_id_info, link_layer_address)
         .context("can not generate duid from config")?;
-    PersistIdentifier {
-        identifier: hex::encode(duid.as_ref()),
-        duid_config: server_id_info.clone(),
-    }
-    .to_json(server_id_path)
-    .context("can not write server identifier json")?;
-    Ok(duid)
+    let unsaved = UnsavedServerId {
+        path: server_id_path.to_owned(),
+        identifier: PersistIdentifier {
+            identifier: hex::encode(duid.as_ref()),
+            duid_config: server_id_info.clone(),
+        },
+    };
+    Ok((duid, unsaved))
 }
 
 impl TryFrom<wire::v6::Config> for Config {
@@ -492,7 +698,6 @@ impl TryFrom<wire::v6::Config> for Config {
 
     fn try_from(cfg: wire::v6::Config) -> Result<Self> {
         let interfaces = crate::v6_find_interfaces(cfg.interfaces.as_deref())?;
-        // DUID-LLT is the default, will need config options to do others
         let link_local = interfaces
             .iter()
             .find_map(|int| {
@@ -502,6 +707,8 @@ impl TryFrom<wire::v6::Config> for Config {
                 })
             })
             .context("unable to find a link local ip")?;
+        let mut unsaved_server_id = None;
+        let mut generated = false;
         let server_id = match cfg.server_id {
             None => {
                 // if server id file exists, then use it
@@ -513,15 +720,8 @@ impl TryFrom<wire::v6::Config> for Config {
                         .duid()
                         .context("can not get duid from server identifier file")?
                 } else {
-                    // https://www.rfc-editor.org/rfc/rfc8415#section-11.2
-                    Duid::link_layer_time(
-                        HType::Eth,
-                        SystemTime::now()
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .context("unable to get system time")?
-                            .as_secs() as u32,
-                        link_local.ip(),
-                    )
+                    generated = true;
+                    generate_duid(&interfaces)?
                 }
             }
             Some(server_id) => {
@@ -534,7 +734,10 @@ impl TryFrom<wire::v6::Config> for Config {
                     generate_duid_from_config(&server_id.info, link_local.ip())
                         .context("can not generate duid from config")?
                 } else if !server_id_path.exists() {
-                    generate_duid_and_persist(&server_id.info, link_local.ip(), server_id_path)?
+                    let (duid, unsaved) =
+                        generate_duid_to_persist(&server_id.info, link_local.ip(), server_id_path)?;
+                    unsaved_server_id = Some(unsaved);
+                    duid
                 } else {
                     let identifier_file = PersistIdentifier::from_json(server_id_path)
                         .context("can not read server identifier json")?;
@@ -544,12 +747,24 @@ impl TryFrom<wire::v6::Config> for Config {
                             .duid()
                             .context("can not get duid from server identifier file")?
                     } else {
-                        generate_duid_and_persist(&server_id.info, link_local.ip(), server_id_path)?
+                        let (duid, unsaved) = generate_duid_to_persist(
+                            &server_id.info,
+                            link_local.ip(),
+                            server_id_path,
+                        )?;
+                        unsaved_server_id = Some(unsaved);
+                        duid
                     }
                 }
             }
         };
         let global_opts = cfg.options;
+        // global options resolved once, folded into every network/range/pd_pool.
+        let global = global_opts
+            .as_ref()
+            .map(|o| o.as_ref().clone())
+            .unwrap_or_default();
+        let policies = &cfg.policies;
         debug!(?interfaces, ?server_id, "v6 interfaces that will be used");
         let networks = cfg
             .networks
@@ -562,13 +777,25 @@ impl TryFrom<wire::v6::Config> for Config {
                     ping_timeout_ms,
                     config,
                     options,
+                    policy,
                     ranges,
                     pd_pools,
                     interfaces: net_interfaces,
                 } = net;
 
+                // network-scoped option context, most- to least-specific:
+                // network options -> network policy -> global. This is what v6
+                // responses actually draw from (`network.opts()`); per-range and
+                // per-pd_pool options are not applied on the v6 response path, so
+                // there is nothing to fold into them.
+                let net_policy = policy_opts(policies, policy.as_deref())?;
+                let net_ctx = fold_opts(options.get(), &[&net_policy, &global]);
+
                 // convert address pools (IA_NA) and prefix pools (IA_PD)
-                let ranges: Vec<NetRange> = ranges.into_iter().map(NetRange::from).collect();
+                let ranges: Vec<NetRange> = ranges
+                    .into_iter()
+                    .map(|r| NetRange::from_wire(r, &config))
+                    .collect();
                 for r in &ranges {
                     check_lifetimes(
                         &format!("range {}-{}", r.start(), r.end()),
@@ -578,7 +805,7 @@ impl TryFrom<wire::v6::Config> for Config {
                 }
                 let pd_pools: Vec<PdPool> = pd_pools
                     .into_iter()
-                    .map(PdPool::try_from)
+                    .map(|p| PdPool::from_wire(p, &config))
                     .collect::<Result<_>>()?;
 
                 // If any interfaces are explicitly set for the network,
@@ -622,22 +849,33 @@ impl TryFrom<wire::v6::Config> for Config {
                     probation_period: Duration::from_secs(probation_period),
                     authoritative,
                     ping_timeout_ms: Duration::from_millis(ping_timeout_ms),
-                    // merge global with network opts OR just return network options if no global exist
-                    options: match &global_opts {
-                        Some(a) => merge_opts(a.as_ref(), options.get()),
-                        None => options.get(),
-                    },
+                    // network options merged with policy + global (network wins)
+                    options: net_ctx,
                 };
                 Ok((subnet, network))
             })
             .collect::<Result<_, anyhow::Error>>()?;
+
+        check_pd_pools(&networks)?;
+
+        let client_classes = if cfg.client_classes.is_empty() {
+            None
+        } else {
+            Some(
+                ClientClassesV6::try_from(cfg.client_classes)
+                    .context("unable to parse v6 client_classes")?,
+            )
+        };
 
         Ok(Self {
             interfaces,
             networks,
             opts: global_opts.map(|o| o.get()),
             server_id,
+            generated,
+            unsaved_server_id,
             rapid_commit: cfg.rapid_commit,
+            client_classes,
         })
     }
 }
@@ -658,6 +896,93 @@ mod tests {
     pub static CONFIG_V6_NO_PERSIST_YAML: &str =
         include_str!("../sample/config_v6_no_persist.yaml");
     pub static CONFIG_V6_POOLS_YAML: &str = include_str!("../sample/config_v6_pools.yaml");
+    pub static CONFIG_V6_POLICIES_YAML: &str = include_str!("../sample/config_v6_policies.yaml");
+
+    /// v6 global options and named policies resolve with most-specific-wins
+    /// precedence into the network options that responses draw from.
+    #[test]
+    fn test_v6_global_and_policy_opts() {
+        use dora_core::dhcproto::v6::{DhcpOption as O, OptionCode as C};
+        let cfg = Config::new(CONFIG_V6_POLICIES_YAML).unwrap();
+        let v6 = cfg.v6().expect("expected v6 config");
+        let (_subnet, net) = v6.get_first().expect("expected a network");
+
+        // network references policy `corp`; opt 23 (DNS) comes from the policy,
+        // shadowing the global 2001:db8::9
+        assert_eq!(
+            net.opts().get(C::DomainNameServers),
+            Some(&O::DomainNameServers(vec![
+                "2001:db8::53".parse().unwrap(),
+                "2001:db8::54".parse().unwrap(),
+            ]))
+        );
+    }
+
+    /// when the same option code is set both globally and on a network, the
+    /// network's own value wins (most-specific-wins). This guards the v6
+    /// precedence change noted in the CHANGELOG (previously global won).
+    #[test]
+    fn test_v6_network_overrides_global_opts() {
+        use dora_core::dhcproto::v6::{DhcpOption as O, OptionCode as C};
+        let yaml = r#"
+v6:
+    server_id:
+        type: LL
+        identifier: fe80::1
+        persist: false
+        path: ./server_id_net_over_global
+    options:
+        values:
+            23:
+                type: ip_list
+                value: [2001:db8::1]
+    networks:
+        2001:db8:1::/64:
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+            options:
+                values:
+                    23:
+                        type: ip_list
+                        value: [2001:db8::2]
+"#;
+        let cfg = Config::new(yaml).unwrap();
+        let (_subnet, net) = cfg.v6().unwrap().get_first().unwrap();
+        // network's opt 23 wins over the global opt 23
+        assert_eq!(
+            net.opts().get(C::DomainNameServers),
+            Some(&O::DomainNameServers(vec!["2001:db8::2".parse().unwrap()]))
+        );
+    }
+
+    /// referencing a policy name that isn't defined is a config error
+    #[test]
+    fn test_v6_unknown_policy_errors() {
+        let yaml = r#"
+v6:
+    server_id:
+        type: LL
+        identifier: fe80::1
+        persist: false
+        path: ./server_id_unknown_policy
+    networks:
+        2001:db8:1::/64:
+            policy: nope
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+"#;
+        let err = Config::new(yaml).expect_err("unknown v6 policy must fail");
+        assert!(
+            format!("{err:#}").contains("unknown policy"),
+            "unexpected error: {err:#}"
+        );
+    }
 
     /// parse a v6 config with IA_NA `ranges` and IA_PD `pd_pools` and verify
     /// they are decoded into the parsed `Network`.
@@ -750,6 +1075,34 @@ v6:
         );
     }
 
+    /// overlapping pools could delegate a prefix and a part of it
+    #[test]
+    fn overlapping_pd_pools_need_the_same_delegated_len() {
+        let parse = |other: &str, len: u8| {
+            Config::new(format!(
+                r#"
+v4:
+  networks: {{}}
+v6:
+  server_id: {{ type: UUID, identifier: "451c810bf191a92abf3768dd1ed61f3a", persist: false }}
+  networks:
+    2001:db8:1::/64:
+      config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 1800 }} }}
+      pd_pools:
+        - {{ prefix: 2001:db8:8000::/40, delegated_len: 56 }}
+    2001:db8:2::/64:
+      config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 1800 }} }}
+      pd_pools:
+        - {{ prefix: "{other}", delegated_len: {len} }}
+"#
+            ))
+        };
+        parse("2001:db8:8000::/48", 56).unwrap();
+        parse("2001:db8:9000::/48", 64).unwrap();
+        let err = parse("2001:db8:8000::/48", 64).unwrap_err();
+        assert!(format!("{err:#}").contains("overlap"), "{err:#}");
+    }
+
     /// a pd_pool delegating full /128 prefixes must be rejected (collides with IA_NA)
     #[test]
     fn test_v6_pd_pool_delegated_len_128_rejected() {
@@ -828,11 +1181,17 @@ v6:
             }
         };
 
+        // parsing leaves no trace; the server saves the id when it starts
+        assert!(!path.exists());
+        cfg.v6().unwrap().persist_server_id().unwrap();
         let identifier_file = PersistIdentifier::from_json(path).unwrap();
         let file_server_id = identifier_file.duid().unwrap();
         let file_server_id = file_server_id.as_ref();
         let server_id = cfg.v6().unwrap().server_id();
         assert_eq!(server_id, file_server_id);
+        // and finds it again after a restart
+        let restarted = Config::new(CONFIG_V6_YAML).unwrap();
+        assert_eq!(restarted.v6().unwrap().server_id(), server_id);
     }
 
     /// test if we can generate a different server_id using different config rather than using the config file that exists
@@ -875,5 +1234,204 @@ v6:
         let server_id = cfg.v6().unwrap().server_id();
         println!("server_id: {:?}", server_id);
         assert!(!server_id_path.exists());
+    }
+
+    /// A v6 config with empty networks `subnets`, whose interfaces 1, 2, … have
+    /// the addresses `interfaces`
+    fn v6_with(subnets: &[&str], interfaces: &[&[&str]]) -> super::Config {
+        let networks: String = subnets
+            .iter()
+            .map(|subnet| {
+                format!(
+                    "    \"{subnet}\":\n      config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 1800 }} }}\n"
+                )
+            })
+            .collect();
+        let cfg = Config::new(format!("v6:\n  networks:\n{networks}")).unwrap();
+        let mut v6 = cfg.v6().unwrap().clone();
+        v6.interfaces = (1..)
+            .zip(interfaces)
+            .map(|(index, ips)| super::NetworkInterface {
+                name: format!("eth{index}"),
+                description: String::new(),
+                index,
+                mac: None,
+                ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+                flags: 0,
+            })
+            .collect();
+        v6
+    }
+
+    /// RFC 8415 §13.1: the link-address identifies the link of the client; only
+    /// without one is that the link of the receiving interface
+    #[test]
+    fn networks_for_link_selects_every_network_of_the_link() {
+        let v6 = v6_with(
+            &[
+                "fd00:1::/64",
+                "2001:db8:1::/64",
+                "2001:db8:2::/64",
+                "2001:db8:3::/48",
+                "2001:db8:3:1::/64",
+            ],
+            &[
+                &["fe80::1/64", "fd00:1::1/64", "2001:db8:1::1/64"],
+                &["fe80::2/64"],
+                &["fe80::3/64", "2001:db8:3:1::1/64"],
+                &["2001:db8:3:1::2/64", "2001:db8:3:2::2/64"],
+            ],
+        );
+        for (link, ifindex, expected) in [
+            // direct, or relayed without a link-address
+            (None, 1, &["2001:db8:1::/64", "fd00:1::/64"][..]),
+            (Some("::"), 1, &["2001:db8:1::/64", "fd00:1::/64"]),
+            (None, 2, &[]),
+            (None, 9, &[]),
+            // the longest prefix for each address
+            (None, 3, &["2001:db8:3:1::/64"]),
+            (None, 4, &["2001:db8:3::/48", "2001:db8:3:1::/64"]),
+            // the interface is on the same link; the relay's own prefix comes first
+            (Some("fd00:1::9"), 2, &["fd00:1::/64", "2001:db8:1::/64"]),
+            (
+                Some("2001:db8:1::9"),
+                2,
+                &["2001:db8:1::/64", "fd00:1::/64"],
+            ),
+            // a link we only see through the relay
+            (Some("2001:db8:2::9"), 1, &["2001:db8:2::/64"]),
+            // the longest prefix, also for the addresses of interface 3
+            (Some("2001:db8:2::9"), 3, &["2001:db8:2::/64"]),
+            // not ours: in particular not the networks of the interface
+            (Some("2001:db8:99::9"), 1, &[]),
+        ] {
+            let found: Vec<_> = v6
+                .networks_for_link(link.map(|link| link.parse().unwrap()), ifindex)
+                .iter()
+                .map(|net| net.full_subnet().to_string())
+                .collect();
+            assert_eq!(found, expected, "link {link:?} on interface {ifindex}");
+        }
+
+        // the outer one of two nested networks, if it is configured for the interface
+        let mut v6 = v6_with(
+            &["2001:db8:3::/48", "2001:db8:3:1::/64"],
+            &[&["2001:db8:3:1::1/64"]],
+        );
+        let nested = |v6: &super::Config, link: Option<&str>| -> Vec<_> {
+            v6.networks_for_link(link.map(|link| link.parse().unwrap()), 1)
+                .iter()
+                .map(|net| net.full_subnet().prefix_len())
+                .collect()
+        };
+        assert_eq!(nested(&v6, None), [64]);
+        assert_eq!(nested(&v6, Some("2001:db8:3:1::9")), [64]);
+        assert_eq!(nested(&v6, Some("2001:db8:3:2::9")), [48]);
+        let interfaces = v6.interfaces.clone();
+        let outer = v6.networks.values_mut().next().unwrap();
+        outer.interfaces = Some(interfaces);
+        assert_eq!(nested(&v6, None), [48, 64]);
+        assert_eq!(nested(&v6, Some("2001:db8:3:1::9")), [64]);
+    }
+
+    /// Networks that name the same interface are only reached through it. They are
+    /// on one link if the interface has an address in each of them.
+    #[test]
+    fn relayed_links_are_not_joined_by_interfaces() {
+        let subnets = ["2001:db8:2::/64", "2001:db8:3::/64"];
+        let relayed = |ips: &[&str]| -> Vec<_> {
+            let mut v6 = v6_with(&subnets, &[ips]);
+            let eth1 = v6.interfaces.clone();
+            for net in v6.networks.values_mut() {
+                net.interfaces = Some(eth1.clone());
+            }
+            // a direct message is on the link of both
+            assert_eq!(v6.networks_for_link(None, 1).len(), 2);
+            v6.networks_for_link(Some("2001:db8:3::1".parse().unwrap()), 1)
+                .iter()
+                .map(|net| net.full_subnet().to_string())
+                .collect()
+        };
+        assert_eq!(relayed(&["2001:db8:9::1/64"]), [subnets[1]]);
+        assert_eq!(relayed(&["2001:db8:2::1/64"]), [subnets[1]]);
+        assert_eq!(relayed(&["2001:db8:3::2/64"]), [subnets[1]]);
+        assert_eq!(
+            relayed(&["2001:db8:2::1/64", "2001:db8:3::2/64"]),
+            [subnets[1], subnets[0]]
+        );
+    }
+
+    /// A generated DUID has the hardware address and the time since 2000 (RFC 8415
+    /// §11.2). Without a hardware address it is a random UUID (§11.5).
+    #[test]
+    fn generated_duid_is_well_formed() {
+        let mut interfaces = v6_with(&[], &[&["fe80::1/64"], &["fe80::2/64"], &["fe80::3/64"]])
+            .interfaces()
+            .to_vec();
+        let uuids = [(); 2].map(|()| super::generate_duid(&interfaces).unwrap());
+        for uuid in &uuids {
+            let uuid = uuid.as_ref();
+            assert_eq!((uuid.len(), &uuid[..2]), (18, &[0, 4][..]));
+            assert_eq!((uuid[8] >> 4, uuid[10] >> 6), (4, 2));
+        }
+        assert_ne!(uuids[0], uuids[1]);
+
+        interfaces[0].mac = Some("00:00:00:00:00:00".parse().unwrap());
+        interfaces[1].mac = Some("02:00:00:aa:bb:cc".parse().unwrap());
+        interfaces[2].mac = Some("02:00:00:aa:bb:dd".parse().unwrap());
+        let duid = super::generate_duid(&interfaces).unwrap();
+        let duid = duid.as_ref();
+        assert_eq!(duid.len(), 14);
+        assert_eq!(duid[..4], [0, 1, 0, 1]);
+        assert_eq!(duid[8..], [2, 0, 0, 0xaa, 0xbb, 0xcc]);
+        let time = u32::from_be_bytes(duid[4..8].try_into().unwrap());
+        let since_2000 = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() - 946_684_800;
+        assert!(since_2000 - u64::from(time) < 60, "{time}");
+    }
+
+    /// every server prefers the same network, whatever the order in the config
+    #[test]
+    fn networks_have_a_fixed_order() {
+        let mut subnets: Vec<_> = (1..=8).map(|i| format!("2001:db8:{i}::/64")).collect();
+        let addrs: Vec<_> = (1..=8).map(|i| format!("2001:db8:{i}::1/64")).collect();
+        let addrs: Vec<_> = addrs.iter().map(String::as_str).collect();
+        let expected = subnets.clone();
+        for _ in 0..4 {
+            subnets.rotate_left(3);
+            let subnets: Vec<_> = subnets.iter().map(String::as_str).collect();
+            let v6 = v6_with(&subnets, &[&addrs]);
+            let found: Vec<_> = v6
+                .networks_for_link(None, 1)
+                .iter()
+                .map(|net| net.full_subnet().to_string())
+                .collect();
+            assert_eq!(found, expected);
+            assert_eq!(
+                v6.get_network(1).map(|net| net.full_subnet().to_string()),
+                expected.first().cloned()
+            );
+        }
+    }
+
+    /// only a server id that is neither configured nor in a file is to be stored
+    #[test]
+    fn generated_server_id_is_replaced_by_the_stored_one() {
+        let mut v6 = v6_with(&[], &[]);
+        let has_file = Path::new(super::DEFAULT_SERVER_ID_FILE_PATH).exists();
+        assert_eq!(v6.generated_server_id().is_none(), has_file);
+        let duid = v6.server_id().to_vec();
+        // RFC 8415 §11.1
+        for len in [0, 2, 131] {
+            v6.set_server_id(&vec![1; len]).unwrap_err();
+            assert_eq!(v6.server_id(), duid);
+        }
+        for len in [3, 130] {
+            v6.set_server_id(&vec![1; len]).unwrap();
+            assert_eq!(v6.server_id(), vec![1; len]);
+            assert_eq!(v6.generated_server_id(), None);
+        }
+
+        let configured = Config::new(CONFIG_V6_NO_PERSIST_YAML).unwrap();
+        assert_eq!(configured.v6().unwrap().generated_server_id(), None);
     }
 }

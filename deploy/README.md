@@ -1,128 +1,133 @@
 # Deploying dora on Kubernetes (Cilium)
 
-Kustomize manifests to run dora as four workloads against a shared PostgreSQL,
+Helm chart to run dora as four workloads against a shared PostgreSQL,
 with the DHCP servers behind an **anycast VIP** and the management API on a
-separate **site-local** address. Works on both full Kubernetes and K3s via
-overlays.
+separate **site-local** address. (This chart is the Postgres / split-service
+deployment; for a single host without a database use the `dora-embedded`
+binary or image instead — see [docs/embedded.md](../docs/embedded.md).)
 
-> For a step-by-step deployment walkthrough with `kubectl`, see
-> [docs/kubernetes_deploy.md](../docs/kubernetes_deploy.md). This file is the
-> reference for what the manifests contain.
+## Quick start
+
+```sh
+# Deploy the windep site
+helm install dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml \
+  --set-file db.password=db-password.txt
+
+# Deploy with an external config file instead of a bundled site
+helm install dora deploy/chart/ --set-file doraConfig=path/to/config.yaml \
+  --set-file db.password=db-password.txt
+
+# Upgrade
+helm upgrade dora deploy/chart/ -f deploy/chart/sites/windep/values.yaml \
+  --set-file db.password=db-password.txt
+```
+
+## Site configs
+
+Each site is a directory under `deploy/chart/sites/<site>/` containing:
+
+- **`config.yaml`** — the DHCP config (networks, ranges, options)
+- **`values.yaml`** — site-specific Helm values (VIPs, BGP label, storage class)
+
+The site's `config.yaml` is loaded into the `dora-config` Secret via the
+`site:` value. The site's `values.yaml` is passed with `-f` to override the
+chart defaults.
+
+To add a new site, create a new directory under `deploy/chart/sites/` with both
+files. To use a config file outside the chart, pass it with
+`--set-file doraConfig=path/to/config.yaml`.
+
+## What you MUST edit
+
+1. **VIPs** — `values.yaml` → `vips.ipv4`, `vips.ipv6`, `vips.api`
+2. **DB password** — `db.password`, e.g. `--set-file db.password=<file>`; the chart
+   does not render without it
+3. **DHCP config** — the site config file in `deploy/chart/sites/`
+4. **BGP label** — `values.yaml` → `bgp.advertiseLabel` (must match your
+   `CiliumBGPPeerConfig`'s `advertisements.matchLabels`)
+5. **Storage class** — `values.yaml` → `db.storageClass`
+6. **API token** — create the `dora-api` secret:
+
+   ```sh
+   kubectl -n dora create secret generic dora-api \
+     --from-literal=token="$(openssl rand -hex 32)"
+   ```
 
 ## Architecture
 
-| Workload | k8s name | image / binary | Exposure |
+| Workload | k8s name | Image | Exposure |
 | --- | --- | --- | --- |
-| `usg-dora-v4_server` | `usg-dora-v4-server` | `usg-dora-v4` / `dora-v4` | anycast VIP, UDP/67 |
-| `usg-dora-v6_server` | `usg-dora-v6-server` | `usg-dora-v6` / `dora-v6` | anycast VIP, UDP/547 |
-| `usg-dora-api` | `usg-dora-api` | `usg-dora-api` / `dora-api` | site-local IP, TCP/3333 |
-| `usg-dora-migrate` | `usg-dora-migrate` | `usg-dora-migrate` / `dora-migrate` | run-once `Job`, no network |
-| `usg-dora-db` | `usg-dora-db` | — (PostgreSQL) | in-cluster only |
-
-> **Naming:** Kubernetes object names can't contain `_`, so the workload names
-> use hyphens (`usg-dora-v4-server`). The exact underscore form is preserved on
-> each workload as the `dora.io/workload` label.
-
-Each service is its **own single-binary image**. They share one Postgres
-(`usg-dora-db`) via `DATABASE_URL`, which is how the separate v4/v6/api pods
-share lease state, runtime reservations, operation/audit records, and config
-candidates. The services do **not** migrate on startup. The schema is applied by
-`dora-migrate` (idempotent, advisory-locked): each service Deployment runs it as
-an **initContainer** so the schema is ordered ahead of that pod, and the
-standalone `usg-dora-migrate` `Job` is an explicit pre-rollout migration. (A Job
-and the Deployments applied together have no ordering, so the initContainers are
-what actually guarantee schema-before-serve.)
-
-## Networking (Cilium)
-
-- **Anycast VIP for the DHCP servers.** The v4 and v6 Services are `LoadBalancer`
-  type, drawing from the `dora-anycast` Cilium LB-IPAM pool (one v4 VIP, one v6
-  VIP — different addresses because different families). A `CiliumBGPAdvertisement`
-  advertises those VIPs to your upstream router **through the cluster's existing
-  Cilium BGP peering** (dora does not stand up its own — see below); with the
-  servers spread across nodes (`externalTrafficPolicy: Local` + pod anti-affinity),
-  the router ECMP-load-balances to the nearest ready replica — true anycast. Point
-  your DHCP relays' `helper-address` / server-address at these VIPs.
-- **Site-local IP for the API.** The API Service draws from a separate
-  `dora-site-local` pool, so management traffic uses a distinct, internally
-  routable address — never the DHCP anycast VIP.
-
-### DHCP-over-L3 caveat
-
-Because clients reach the servers through an L3 anycast VIP, DHCP must arrive
-**relayed** (unicast, with `giaddr` / a v6 relay link-address); dora selects the
-network from the relay, not the receiving interface. Enable Cilium **DSR** mode
-(`loadBalancer.mode=dsr`) for the DHCP Services so replies keep the VIP as their
-source address and the relay accepts them.
+| DHCPv4 server | `usg-dora-v4-server` | `usg-dora-v4` | anycast VIP, UDP/67 |
+| DHCPv6 server | `usg-dora-v6-server` | `usg-dora-v6` | anycast VIP, UDP/547 |
+| Management API | `usg-dora-api` | `usg-dora-api` | site-local IP, TCP/3333 |
+| DB migrator | `usg-dora-migrate` | `usg-dora-migrate` | run-once Job |
+| PostgreSQL | `usg-dora-db` | `postgres:16` | in-cluster only |
 
 ## Prerequisites
 
-- **Cilium** as the CNI with:
-  - `kubeProxyReplacement=true`
-  - LB-IPAM enabled (ships with Cilium)
-  - **BGP control plane** enabled (`bgpControlPlane.enabled=true`)
-  - recommended: `loadBalancer.mode=dsr` for the DHCP Services
-  - the **BGP control plane** enabled (`bgpControlPlane.enabled=true`) and an
-    **existing peering** to your upstream router (a `CiliumBGPClusterConfig` +
-    `CiliumBGPPeerConfig`). dora plugs into that peering rather than creating its
-    own — its `CiliumBGPAdvertisement` (`cilium.io/v2`) is picked up by your peer
-    config's `advertisements.matchLabels`. If your cluster has no peering yet,
-    apply `deploy/examples/cilium-bgp-peer.example.yaml` first.
-- An upstream router willing to peer BGP and accept the advertised VIPs.
-
-## What you MUST edit before applying
-
-1. **Images** — default to `ghcr.io/192d-wing/usg-dora-{v4,v6,api,migrate}:latest`
-   (published by the `release.yml` workflow). Pin a version or point at your own
-   mirror via `deploy/base/kustomization.yaml` `images:`, e.g.
-   `kustomize edit set image usg-dora-v4=ghcr.io/192d-wing/usg-dora-v4:v1.2.3`
-   (repeat for `usg-dora-v6`, `usg-dora-api`, `usg-dora-migrate`).
-2. **DB secret** — `deploy/base/db-secret.yaml` (`POSTGRES_PASSWORD`,
-   `DATABASE_URL`). Replace with a real, out-of-band-managed secret.
-3. **dora config** — `deploy/base/dora-config.yaml` (`config.yaml`): your
-   networks, ranges, and options. `interfaces:` must name an interface present
-   in the pod (default `eth0`).
-4. **VIPs** — `deploy/base/vips.yaml` (the `dora-vips` ConfigMap): the three
-   values `ipv4_vip`, `ipv6_vip`, `api_vip`. This is the single source of truth —
-   Kustomize `replacements` copy each into both its Service's requested address
-   (`io.cilium/lb-ipam-ips`) and its Cilium LB-IPAM pool block, so you set each
-   VIP in exactly one place. To vary per environment, patch this ConfigMap's
-   `data` in an overlay.
-5. **BGP advertise label** — in `deploy/base/cilium-bgp.yaml`, set the
-   `advertise:` label to match your `CiliumBGPPeerConfig`'s
-   `spec.families[].advertisements.matchLabels`. Find it with
-   `kubectl get ciliumbgppeerconfig -o yaml | grep -A2 advertisements`. (Default
-   `k3s-pod-cidrs`.) No ASNs/peers to set here — those live in the cluster's
-   existing peering.
-6. **Storage class** — the overlay patch (`standard` for k8s, `local-path` for
-   k3s) to match your cluster.
-
-## Deploy
-
-```sh
-# full Kubernetes
-kubectl apply -k deploy/overlays/k8s
-
-# K3s
-kubectl apply -k deploy/overlays/k3s
-```
-
-Preview the rendered manifests without applying:
-
-```sh
-kubectl kustomize deploy/overlays/k8s
-```
+- **Cilium** as the CNI with `kubeProxyReplacement=true`, LB-IPAM enabled, and
+  the BGP control plane enabled (`bgpControlPlane.enabled=true`)
+- An existing BGP peering to your upstream router (dora's
+  `CiliumBGPAdvertisement` plugs into it)
+- Recommended: `loadBalancer.mode=dsr` for the DHCP Services
 
 ## Securing the API
 
-The API fails closed by default. Configure a **bearer token** by creating the
-`dora-api` secret (the deployment reads it if present):
+The API **fails closed** by default — it will not serve requests without
+authentication configured.
 
-```sh
-kubectl -n dora create secret generic dora-api --from-literal=token="$(openssl rand -hex 32)"
-```
-
-For production prefer **mTLS**: mount a server cert/key and a client-CA bundle
+Configure a **bearer token** by creating the `dora-api` secret (step 6 above).
+For production prefer **mTLS**, which then also is required for every change: mount a server cert/key and a client-CA bundle
 and set `--external-api-tls-cert` / `--external-api-tls-key` /
 `--external-api-tls-client-ca` (see [`docs/management-api.md`](../docs/management-api.md)).
-With a client-CA and no bearer token, mTLS is mandatory.
+
+> With a client-CA configured and no bearer token, mTLS is mandatory — the API
+> will reject any request that does not present a valid client certificate.
+
+## Upgrading
+
+```sh
+helm upgrade dora deploy/chart/ -f <site values> --set-file db.password=db-password.txt
+```
+
+Back up the database and read the [changelog](../CHANGELOG.md) first. Every pod
+applies pending database migrations before it starts, while the pods of the previous
+version keep serving.
+
+### DHCPv6 server identifier
+
+All DHCPv6 pods must have the same server identifier. Without `v6.server_id` in the
+DHCP config, dora generates one and keeps it in the database, which is the simplest
+choice here. If you do set `server_id`, give every field of it: what you leave out is
+generated and kept in a file, and each pod has its own, which is lost with the pod.
+
+### Rolling back to 0.9.0
+
+A pod of an earlier version doesn't start on a database with a newer migration:
+its `migrate` init container fails with `was previously applied but is missing`. To
+go back from a later version to 0.9.0, undo the migration that came after it, then
+roll back at once. If a pod of the newer version starts in between, it applies the
+migration again; then repeat the second command.
+
+```sh
+kubectl -n <namespace> delete job usg-dora-migrate --ignore-not-found
+kubectl -n <namespace> exec usg-dora-db-0 -c postgres -- \
+  psql -U dora -d dora -v ON_ERROR_STOP=1 -c "BEGIN;
+    ALTER TABLE server_state DROP COLUMN server_duid;
+    DELETE FROM _sqlx_migrations WHERE version = 20261223120000;
+    COMMIT;"
+helm rollback dora
+```
+
+Use your `db.user` and `db.name` if you changed them. Leases and reservations are
+not affected. DHCPv6 servers of 0.9.0 generate a new identifier at every start unless
+`server_id` is set, and 0.9.0 can't update or remove DNS names that a newer version
+has converted.
+
+## Uninstalling
+
+```sh
+helm uninstall dora
+```
+
+> The Postgres PVC is not deleted on uninstall. Remove it manually if needed.

@@ -18,9 +18,9 @@ use dora_core::{
     tracing::*,
 };
 use dora_runtime::{
-    Shared, bootstrap, build_runtime, flatten, shutdown_signal, spawn_state_refresher,
+    Shared, bootstrap, build_runtime, flatten, run, shutdown_signal, spawn_state_refresher,
 };
-use leases_v6::LeasesV6;
+use leases_v6::{LeasesV6, init_server_id};
 use message_type::MsgType;
 
 #[cfg(not(target_env = "musl"))]
@@ -31,23 +31,20 @@ use jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() -> Result<()> {
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
-    debug!(?config, ?trace_config);
-    if let Err(err) = dotenv::dotenv() {
-        debug!(?err, ".env file not loaded");
+    // not `config`: the database URL in it may hold a password
+    debug!(?trace_config);
+    match dotenv {
+        Ok(()) => info!("loaded .env from the current directory"),
+        Err(err) => debug!(?err, ".env file not loaded"),
     }
 
     let rt = build_runtime(&config)?;
-    rt.block_on(async move {
-        match tokio::spawn(async move { start(config).await }).await {
-            Err(err) => error!(?err, "failed to start server"),
-            Ok(Err(err)) => error!(?err, "exited with error"),
-            Ok(_) => debug!("exiting..."),
-        }
-    });
-
-    Ok(())
+    rt.block_on(run(start(config)))
 }
 
 async fn start(config: cli::Config) -> Result<()> {
@@ -66,7 +63,7 @@ async fn start(config: cli::Config) -> Result<()> {
     // the (separate-process) management API writes to the database.
     spawn_state_refresher(&shared);
     let Shared {
-        dhcp_cfg,
+        mut dhcp_cfg,
         ip_mgr,
         mode,
         reservations,
@@ -74,6 +71,7 @@ async fn start(config: cli::Config) -> Result<()> {
     } = shared;
 
     info!("starting v6 server");
+    init_server_id(&mut dhcp_cfg, &ip_mgr).await?;
     let mut v6: Server<v6::Message> =
         Server::new(config.clone(), dhcp_cfg.v6().interfaces().to_owned())?;
     info!("starting v6 plugins");
@@ -83,6 +81,11 @@ async fn start(config: cli::Config) -> Result<()> {
     LeasesV6::new(Arc::clone(&dhcp_cfg), Arc::clone(&ip_mgr))
         .with_reservations(reservations.clone())
         .register(&mut v6);
+
+    if dhcp_cfg.forensic_log().is_some_and(|f| f.enabled) {
+        info!("forensic logging enabled");
+        v6.postresponse(forensic_log::ForensicLog);
+    }
 
     flatten(tokio::spawn(v6.start(shutdown_signal(token.clone())))).await
 }

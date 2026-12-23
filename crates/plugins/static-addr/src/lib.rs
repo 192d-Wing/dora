@@ -9,15 +9,19 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![allow(clippy::cognitive_complexity)]
 
-use dora_core::{
-    dhcproto::v4::{Message, MessageType},
-    prelude::*,
-};
+use dora_core::{dhcproto::v4::Message, prelude::*};
 use register_derive::Register;
 
 use config::{DhcpConfig, reservations::RuntimeReservations, v4::Reserved};
 use message_type::{MatchedClasses, MsgType};
 
+/// The reservation that applies to the client. The `Leases` plugin answers with
+/// it, since the address has to be free before the client gets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedReservation(pub Reserved);
+
+/// Finds the client's reservation, if any, and leaves it in the message context
+/// as [`MatchedReservation`].
 #[derive(Debug, Register)]
 #[register(msg(Message))]
 #[register(plugin(MsgType))]
@@ -67,113 +71,15 @@ impl Plugin<Message> for StaticAddr {
             // (by MAC then by option), which wins over the dynamic pool.
             let reserved: Option<Reserved> = self
                 .reservations
-                .lookup_v4(mac, req.opts(), classes)
+                .lookup_v4(net, mac, req.opts(), classes)
                 .or_else(|| mac.and_then(|mac| net.get_reserved_mac(mac, classes).cloned()))
                 .or_else(|| net.search_reserved_opt(req.opts(), classes).cloned());
 
             if let Some(res) = reserved {
-                let bootp = self.cfg.v4().bootp_enabled();
-                return match req.opts().msg_type() {
-                    Some(MessageType::Discover) => self.discover(ctx, &chaddr, classes, &res),
-                    Some(MessageType::Request) => self.request(ctx, &chaddr, classes, &res),
-                    // no message type, but BOOTP enabled
-                    None if bootp => self.bootp(ctx, &chaddr, classes, &res),
-                    // we have a reservation, but not a DISCOVER/REQUEST — drop it
-                    _ => Ok(Action::NoResponse),
-                };
+                debug!(static_ip = ?res.ip(), ?chaddr, "client has a reservation");
+                ctx.set_local(MatchedReservation(res));
             }
         }
-        Ok(Action::Continue)
-    }
-}
-
-impl StaticAddr {
-    fn discover(
-        &self,
-        ctx: &mut MsgContext<Message>,
-        chaddr: &[u8],
-        classes: Option<&[String]>,
-        res: &Reserved,
-    ) -> Result<Action> {
-        let static_ip = res.ip();
-        let (lease, t1, t2) = res.lease().determine_lease(ctx.requested_lease_time());
-        debug!(?static_ip, ?chaddr, "use static requested ip");
-        ctx.resp_msg_mut()
-            .context("response message must be set before static is run")?
-            .set_yiaddr(static_ip);
-        ctx.populate_opts_lease(
-            &self.cfg.v4().collect_opts(res.opts(), classes),
-            lease,
-            t1,
-            t2,
-        );
-        Ok(Action::Continue)
-    }
-
-    /// populate BOOTP response. The 300-byte minimum packet size (RFC 1542)
-    /// some clients/relays require is handled centrally when the response is
-    /// serialized (see `encode_v4_response` in `dora-core`), so no padding is
-    /// needed here.
-    fn bootp(
-        &self,
-        ctx: &mut MsgContext<Message>,
-        chaddr: &[u8],
-        classes: Option<&[String]>,
-        res: &Reserved,
-    ) -> Result<Action> {
-        let static_ip = res.ip();
-        debug!(?static_ip, ?chaddr, "BOOTREPLY using static ip");
-        ctx.resp_msg_mut()
-            .context("response message must be set before static is run")?
-            .set_yiaddr(static_ip);
-        // populate opts with no lease time info
-        ctx.populate_opts(&self.cfg.v4().collect_opts(res.opts(), classes));
-        // remove options that aren't allowed in a BOOTP response
-        ctx.filter_dhcp_opts();
-        Ok(Action::Respond)
-    }
-
-    fn request(
-        &self,
-        ctx: &mut MsgContext<Message>,
-        chaddr: &[u8],
-        classes: Option<&[String]>,
-        res: &Reserved,
-    ) -> Result<Action> {
-        let static_ip = res.ip();
-        // requested ip comes from opts or ciaddr
-        let ip = if let Some(ip) = ctx.requested_ip() {
-            ip
-        } else {
-            ctx.update_resp_msg(MessageType::Nak)
-                .context("failed to set msg type")?;
-            return Ok(Action::Respond);
-        };
-
-        if ip != static_ip {
-            debug!(
-                ?chaddr,
-                ?ip,
-                ?static_ip,
-                "configured static ip does not match"
-            );
-            ctx.update_resp_msg(MessageType::Nak)
-                .context("failed to set msg type")?;
-            return Ok(Action::Respond);
-        }
-
-        let (lease, t1, t2) = res.lease().determine_lease(ctx.requested_lease_time());
-        ctx.resp_msg_mut()
-            .context("response message must be set before static plugin is run")?
-            .set_yiaddr(ip);
-        ctx.populate_opts_lease(
-            &self.cfg.v4().collect_opts(res.opts(), classes),
-            lease,
-            t1,
-            t2,
-        );
-        trace!(?ip, "populating response with static ip");
-
         Ok(Action::Continue)
     }
 }
@@ -190,50 +96,33 @@ mod tests {
 
     static SAMPLE_YAML: &str = include_str!("../../../libs/config/sample/config.yaml");
 
+    /// A reservation is found for every type of message, and the message goes on
+    /// to the plugin that answers it.
     #[tokio::test]
     #[traced_test]
-    async fn test_discover() -> Result<()> {
+    async fn reservation_is_passed_on() -> Result<()> {
+        use v4::MessageType as T;
         let cfg = DhcpConfig::parse_str(SAMPLE_YAML).unwrap();
-        let plugin = StaticAddr::new(Arc::new(cfg.clone()))?;
-        let mut ctx = util::blank_ctx(
-            "192.168.0.1:67".parse()?,
-            "192.168.0.1".parse()?,
-            "192.168.0.1".parse()?,
-            v4::MessageType::Discover,
-        )?;
-        ctx.msg_mut().set_chaddr(&hex::decode(b"aabbccddeeff")?);
-        plugin.handle(&mut ctx).await?;
-
-        assert_eq!(
-            ctx.resp_msg().unwrap().yiaddr(),
-            Ipv4Addr::new(192, 168, 0, 170)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[traced_test]
-    async fn test_request() -> Result<()> {
-        let cfg = DhcpConfig::parse_str(SAMPLE_YAML).unwrap();
-        let plugin = StaticAddr::new(Arc::new(cfg.clone()))?;
-        let mut ctx = util::blank_ctx(
-            "192.168.0.1:67".parse()?,
-            "192.168.0.1".parse()?,
-            "192.168.0.1".parse()?,
-            v4::MessageType::Request,
-        )?;
-        ctx.msg_mut().set_chaddr(&hex::decode(b"aabbccddeeff")?);
-        ctx.msg_mut()
-            .opts_mut()
-            .insert(v4::DhcpOption::RequestedIpAddress(Ipv4Addr::new(
-                192, 168, 0, 170,
-            )));
-        plugin.handle(&mut ctx).await?;
-
-        assert_eq!(
-            ctx.resp_msg().unwrap().yiaddr(),
-            Ipv4Addr::new(192, 168, 0, 170)
-        );
+        let plugin = StaticAddr::new(Arc::new(cfg))?;
+        for msg_type in [T::Discover, T::Request, T::Decline, T::Release] {
+            for (chaddr, expected) in [
+                ("aabbccddeeff", Some(Ipv4Addr::new(192, 168, 0, 170))),
+                ("aabbccddeefe", None),
+            ] {
+                let mut ctx = util::blank_ctx(
+                    "192.168.0.1:67".parse()?,
+                    "192.168.0.1".parse()?,
+                    "192.168.0.1".parse()?,
+                    msg_type,
+                )?;
+                ctx.msg_mut().set_chaddr(&hex::decode(chaddr)?);
+                let action = plugin.handle(&mut ctx).await?;
+                assert!(matches!(action, Action::Continue));
+                assert!(ctx.resp_msg().unwrap().yiaddr().is_unspecified());
+                let matched = ctx.get_local::<MatchedReservation>();
+                assert_eq!(matched.map(|res| res.0.ip()), expected);
+            }
+        }
         Ok(())
     }
 
@@ -255,6 +144,9 @@ mod tests {
                     prefix: None,
                     network: None,
                     match_: ResMatch::V4(Condition::Mac(mac)),
+                    options: Default::default(),
+                    class: None,
+                    lease_time: None,
                 },
                 false,
             )
@@ -270,10 +162,8 @@ mod tests {
         plugin.handle(&mut ctx).await?;
 
         // runtime .171 wins over config .170
-        assert_eq!(
-            ctx.resp_msg().unwrap().yiaddr(),
-            Ipv4Addr::new(192, 168, 0, 171)
-        );
+        let matched = ctx.get_local::<MatchedReservation>().unwrap();
+        assert_eq!(matched.0.ip(), Ipv4Addr::new(192, 168, 0, 171));
         Ok(())
     }
 }

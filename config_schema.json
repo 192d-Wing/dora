@@ -194,6 +194,10 @@
                 "end": { "type": "string", "format": "ipv4" },
                 "config": { "$ref": "#/definitions/config" },
                 "options": { "$ref": "#/definitions/options" },
+                "policy": {
+                    "description": "name of a policy (from `v4.policies`) whose options apply to this range",
+                    "type": "string"
+                },
                 "except": {
                     "type": "array",
                     "items": { "type": "string", "format": "ipv4" }
@@ -227,6 +231,10 @@
                 "ip": { "type": "string", "format": "ipv4" },
                 "config": { "$ref": "#/definitions/config" },
                 "options": { "$ref": "#/definitions/options" },
+                "policy": {
+                    "description": "name of a policy (from `v4.policies`) whose options apply to this reservation",
+                    "type": "string"
+                },
                 "match": { "$ref": "#/definitions/match" },
                 "class": {
                     "description": "restrict this reservation to a matched client class",
@@ -254,6 +262,14 @@
                 "ping_timeout_ms": { "type": "integer" },
                 "authoritative": { "type": "boolean" },
                 "probation_period": { "type": "integer" },
+                "options": {
+                    "description": "network-level options applied to every range/reservation in this network",
+                    "$ref": "#/definitions/options"
+                },
+                "policy": {
+                    "description": "name of a policy (from `v4.policies`) whose options apply to this network",
+                    "type": "string"
+                },
                 "ranges": {
                     "type": "array",
                     "items": { "$ref": "#/definitions/range" }
@@ -265,7 +281,7 @@
             }
         },
         "client_classes": {
-            "description": "client classification (v4 only)",
+            "description": "client classification (DHCPv4). v6 classes live under `v6.client_classes`",
             "type": "object",
             "required": ["v4"],
             "properties": {
@@ -284,6 +300,19 @@
                         }
                     }
                 }
+            }
+        },
+        "v6_client_class": {
+            "description": "a DHCPv6 client class. `assert` supports the protocol-agnostic subset (option[code], member, substring, concat, hexstring, equality); v4-only header atoms are rejected",
+            "type": "object",
+            "required": ["name", "assert"],
+            "properties": {
+                "name": { "type": "string" },
+                "assert": {
+                    "description": "predicate expression evaluated per v6 message",
+                    "type": "string"
+                },
+                "options": { "$ref": "#/definitions/v6_options" }
             }
         },
         "ddns_server": {
@@ -413,6 +442,45 @@
                 },
                 {
                     "additionalProperties": false,
+                    "description": "DNS wire-format domain name(s) (e.g. option 24 Domain Search List)",
+                    "properties": {
+                        "type": { "const": "domain" },
+                        "value": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "additionalProperties": false,
+                    "description": "NTP server IPv6 address(es) (option 56, suboption 1)",
+                    "properties": {
+                        "type": { "const": "ntp_addr" },
+                        "value": {
+                            "oneOf": [
+                                { "type": "string", "format": "ipv6" },
+                                { "type": "array", "items": { "type": "string", "format": "ipv6" } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "additionalProperties": false,
+                    "description": "NTP server FQDN(s) (option 56, suboption 3)",
+                    "properties": {
+                        "type": { "const": "ntp_fqdn" },
+                        "value": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "additionalProperties": false,
                     "properties": {
                         "type": { "const": "hex" },
                         "value": { "type": "string" }
@@ -529,6 +597,10 @@
             "properties": {
                 "config": { "$ref": "#/definitions/v6_network_config" },
                 "options": { "$ref": "#/definitions/v6_options" },
+                "policy": {
+                    "description": "name of a policy (from `v6.policies`) whose options apply to this network",
+                    "type": "string"
+                },
                 "interfaces": {
                     "type": "array",
                     "items": { "type": "string" }
@@ -559,7 +631,20 @@
                     "items": { "type": "string" }
                 },
                 "server_id": { "$ref": "#/definitions/v6_server_id" },
-                "options": { "$ref": "#/definitions/v6_options" },
+                "options": {
+                    "description": "global v6 options applied to every network/range/pd_pool unless overridden",
+                    "$ref": "#/definitions/v6_options"
+                },
+                "policies": {
+                    "description": "named, reusable option-sets referenced by name via a `policy` key",
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/definitions/v6_options" }
+                },
+                "client_classes": {
+                    "description": "DHCPv6 client classes; matched-class options are merged into responses below explicit config",
+                    "type": "array",
+                    "items": { "$ref": "#/definitions/v6_client_class" }
+                },
                 "rapid_commit": {
                     "description": "honor the Rapid Commit option (opt 14): answer a Solicit carrying it with a committing Reply instead of Advertise (default false)",
                     "type": "boolean"
@@ -580,12 +665,17 @@
                     "type": "boolean"
                 },
                 "bootp_enable": {
-                    "description": "enable BOOTP support, RFC 1497 only (default true)",
+                    "description": "enable BOOTP support, RFC 1497 only (default false)",
                     "type": "boolean"
                 },
                 "rapid_commit": {
                     "description": "enable v4 rapid commit, RFC 4039 (default false)",
                     "type": "boolean"
+                },
+                "allowed_relays": {
+                    "description": "relay agents to answer, as CIDR subnets matched against `giaddr`; messages forwarded by others are dropped (default: all are answered)",
+                    "type": "array",
+                    "items": { "type": "string" }
                 },
                 "cache_threshold": {
                     "description": "percent (0-100) of lease time during which a renew returns the existing lease rather than extending it (default 0)",
@@ -607,6 +697,15 @@
                     "type": "array",
                     "items": { "type": "string" }
                 },
+                "options": {
+                    "description": "global v4 options applied to every network/range/reservation unless overridden",
+                    "$ref": "#/definitions/options"
+                },
+                "policies": {
+                    "description": "named, reusable option-sets referenced by name via a `policy` key",
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/definitions/options" }
+                },
                 "networks": {
                     "description": "v4 networks keyed by subnet, e.g. \"192.168.1.0/24\"",
                     "type": "object",
@@ -621,6 +720,23 @@
     "additionalProperties": false,
     "properties": {
         "v4": { "$ref": "#/definitions/v4" },
-        "v6": { "$ref": "#/definitions/v6" }
+        "v6": { "$ref": "#/definitions/v6" },
+        "forensic_log": {
+            "description": "Forensic/legal logging. Produces compliance-grade audit logs of every DHCP lease lifecycle event. Set DORA_FORENSIC_LOG_PATH to write events to a dedicated file with daily rotation.",
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "description": "Whether forensic logging is active (default true when this section is present)",
+                    "type": "boolean",
+                    "default": true
+                },
+                "format": {
+                    "description": "Log format: \"json\" (default, machine-parseable) or \"text\" (human-readable)",
+                    "type": "string",
+                    "enum": ["json", "text"],
+                    "default": "json"
+                }
+            }
+        }
     }
 }

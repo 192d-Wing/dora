@@ -15,20 +15,35 @@
 use icmp_ping::{Icmpv4, Icmpv6, Listener, NeighborSolicitor, PingReply};
 
 use async_trait::async_trait;
-use chrono::DateTime;
-use chrono::{SecondsFormat, offset::Utc};
+use config::reservations::{RuntimeReservation, RuntimeReservations};
+use ipnet::Ipv6Net;
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
 
+// Backend-neutral test suite. Declared first so its `macro_rules!` are in
+// textual scope for the backend modules that instantiate it.
+#[cfg(test)]
+#[macro_use]
+mod storage_tests;
+
+// only the backends use these helpers
+#[cfg_attr(not(any(feature = "postgres", feature = "redb")), allow(dead_code))]
+pub(crate) mod common;
+#[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "redb")]
+pub mod redb;
+#[doc(hidden)]
+pub mod testing;
+pub mod url;
 
 mod pool;
 pub use pool::{NetworkParams, Pool};
 
 use core::fmt;
 use std::{
-    collections::HashSet,
-    net::{IpAddr, Ipv6Addr},
+    collections::{HashSet, VecDeque},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
     sync::{
         Arc,
@@ -40,7 +55,7 @@ use std::{
 const PING_TTL: u64 = 60;
 pub type ClientId = Option<Vec<u8>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClientInfo {
     ip: IpAddr,
     id: ClientId,
@@ -125,6 +140,29 @@ pub trait Storage: Send + Sync + 'static {
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<(), Self::Error>;
+    /// Atomically claim a delegated prefix for `id`, but only when it is free,
+    /// expired, or already owned by `id`. Returns `true` if claimed, `false` if
+    /// a live binding held by a different client blocked it. Unlike
+    /// `get_pd` + `upsert_pd`, this is a single statement, so two concurrent
+    /// claimers cannot both be handed the same prefix.
+    async fn claim_pd(
+        &self,
+        prefix: IpAddr,
+        prefix_len: u8,
+        network: IpAddr,
+        id: &[u8],
+        expires_at: SystemTime,
+        state: Option<IpState>,
+    ) -> Result<bool, Self::Error>;
+    /// Up to `limit` prefixes of length `prefix_len` based in `range` that are
+    /// unexpired and held by a client other than `id`, in ascending order.
+    async fn taken_pds(
+        &self,
+        range: RangeInclusive<Ipv6Addr>,
+        prefix_len: u8,
+        id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Ipv6Addr>, Self::Error>;
     /// look up a client's delegated prefix (base + length) by DUID+IAID identity
     async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error>;
     /// extend an unexpired delegated prefix if the id matches
@@ -146,15 +184,55 @@ pub trait Storage: Send + Sync + 'static {
     async fn release_ip(&self, ip: IpAddr, id: &[u8]) -> Result<Option<ClientInfo>, Self::Error>;
     async fn delete(&self, ip: IpAddr) -> Result<(), Self::Error>;
 
+    /// The unexpired v4 entries in `range` held by `id`, in ascending order.
+    async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>, Self::Error>;
+    /// Release the unexpired v4 entries in `range` held by `id`, except `keep`:
+    /// only its unconfirmed offers, or its leases too if `leases` is set.
+    /// Returns the released addresses.
+    async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>, Self::Error>;
+
+    // ---- DNS records --------------------------------------------------------
+    /// Atomically replace the DNS record remembered for `ip` with `new` (`None`
+    /// forgets it) and return the previous one if it was different.
+    async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, Self::Error>;
+    /// Forget and return up to `limit` DNS records whose address no longer has
+    /// an unexpired lease.
+    async fn take_stale_dns_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, Self::Error>;
+
+    /// Atomically take over the lowest address in `range` that is expired or
+    /// already owned by `id`, skipping `exclusions`: an address excluded (or
+    /// reserved) after it was leased must not be handed out again.
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
+        exclusions: &HashSet<IpAddr>,
         network: IpAddr,
         id: &[u8],
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<Option<IpAddr>, Self::Error>;
 
+    /// Allocate an address in `range` that has no entry yet: the one after the
+    /// highest entry or, when that is at the end of the range, the lowest gap.
+    /// The gap search matters because a client chooses the address it requests:
+    /// one entry at the end of a range must not make the rest unreachable.
     async fn insert_max_in_range(
         &self,
         range: RangeInclusive<IpAddr>,
@@ -221,8 +299,17 @@ pub trait Storage: Send + Sync + 'static {
         &self,
         candidate_id: &str,
     ) -> Result<Option<ConfigCandidateRecord>, Self::Error>;
-    /// list config candidates, newest first
-    async fn list_config_candidates(&self) -> Result<Vec<ConfigCandidateRecord>, Self::Error>;
+    /// Up to `limit` config candidates after the first `offset`, newest first,
+    /// and how many there are in total. Their `document` is left empty: each may
+    /// be large.
+    async fn list_config_candidates(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize), Self::Error>;
+    /// Delete all but the newest `keep` of the candidates that were never
+    /// activated. Returns how many were deleted.
+    async fn prune_config_candidates(&self, keep: usize) -> Result<usize, Self::Error>;
     /// the currently active candidate (status `activated`), if any
     async fn active_config_candidate(&self) -> Result<Option<ConfigCandidateRecord>, Self::Error>;
     /// atomically supersede the current active candidate and mark `candidate_id`
@@ -239,6 +326,26 @@ pub trait Storage: Send + Sync + 'static {
     async fn get_server_mode(&self) -> Result<Option<String>, Self::Error>;
     /// persist the cluster server mode (its snake_case string form)
     async fn set_server_mode(&self, mode: &str) -> Result<(), Self::Error>;
+
+    // ---- server DUID --------------------------------------------------------
+    /// Atomically store `candidate` as the DUID shared by all DHCPv6 servers of
+    /// this database, unless there is one already. Returns the stored one.
+    async fn server_duid_or_insert(&self, candidate: &[u8]) -> Result<Vec<u8>, Self::Error>;
+}
+
+/// The DNS records registered for a leased IPv4 address: what is needed to
+/// remove them again, which the DHCID proves we may do (RFC 4703 §5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "redb", derive(serde::Serialize, serde::Deserialize))]
+pub struct DnsRecord {
+    /// fully qualified name
+    pub name: String,
+    /// DHCID identifier type code (RFC 4701 §3.3)
+    pub dhcid_type: u8,
+    /// the client identity the DHCID digest is computed from
+    pub dhcid: Vec<u8>,
+    /// whether the forward (A) record is ours, or only the PTR
+    pub forward: bool,
 }
 
 /// A persisted staged config candidate (one row of `config_candidates`).
@@ -265,6 +372,12 @@ pub struct RuntimeReservationRecord {
     pub prefix: Option<String>,
     pub network: Option<String>,
     pub match_json: String,
+    /// serialized v4 options (`{"values": {...}}`), v4 reservations only
+    pub options_json: Option<String>,
+    /// client-class restriction, v4 reservations only
+    pub class: Option<String>,
+    /// lease-time override in seconds, v4 reservations only
+    pub lease_time: Option<i64>,
     pub created_at: SystemTime,
 }
 
@@ -447,20 +560,35 @@ where
         }
         let timeout = network.ping_timeout();
         let iface = network.iface_index();
-        let fut = async {
-            let in_use = match ip {
-                IpAddr::V4(_) => self.addr_in_use(ip, timeout).await.is_ok(),
-                IpAddr::V6(v6) => self.dad_v6(v6, iface, timeout).await,
-            };
-            if in_use {
-                // stop handing this address out
-                if let Err(err) = self.store.delete(ip).await {
-                    error!(?err, "error attempting to delete in-use ip");
+        // Cache only the DAD probe *result*. The probation write below must run
+        // on every in-use detection -- including ping-cache hits -- so it lives
+        // OUTSIDE `get_with`, whose future runs only on a cache miss. If the
+        // write lived inside, an address already known to be in use (cache hit)
+        // would never be marked occupied, so `reserve_first` would re-pick it
+        // forever (infinite loop).
+        let in_use = self
+            .ping_cache
+            .get_with(ip, async {
+                match ip {
+                    IpAddr::V4(_) => self.addr_in_use(ip, timeout).await.is_ok(),
+                    IpAddr::V6(v6) => self.dad_v6(v6, iface, timeout).await,
                 }
+            })
+            .await;
+        if in_use {
+            // Hold the in-use address out of rotation for the full probation
+            // period (with the client_id cleared) instead of DELETEing it. A
+            // delete only kept it out for the ping-cache TTL (60s), after which
+            // it became allocatable again -- long before the configured probation
+            // period elapsed.
+            let probation = SystemTime::now() + network.probation_period();
+            if let Err(err) = self
+                .store
+                .update_ip(ip, IpState::Probate, None, probation)
+                .await
+            {
+                error!(?err, "error probating in-use ip");
             }
-            in_use
-        };
-        if self.ping_cache.get_with(ip, fut).await {
             Err(IpError::AddrInUse(ip))
         } else {
             Ok(())
@@ -547,25 +675,53 @@ where
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<IpAddr, IpError<T::Error>> {
+        self.reserve_first_except(range, network, id, expires_at, state, HashSet::new())
+            .await
+    }
+
+    /// [`reserve_first`], also skipping the addresses in `reserved` (held for
+    /// other clients by runtime reservations, which the range doesn't know of).
+    /// If storage keeps failing, that is the error: it says nothing about whether
+    /// the range has a free address.
+    ///
+    /// [`reserve_first`]: IpManager::reserve_first
+    pub async fn reserve_first_except<P: Pool + fmt::Debug, N: NetworkParams>(
+        &self,
+        range: &P,
+        network: &N,
+        id: &[u8],
+        expires_at: SystemTime,
+        state: Option<IpState>,
+        reserved: HashSet<IpAddr>,
+    ) -> Result<IpAddr, IpError<T::Error>> {
         const MAX_ATTEMPTS: usize = 2;
+        // Every address that answers the probe is put on probation, so without a
+        // limit one request could take a whole range out of service.
+        const MAX_IN_USE: usize = 3;
         let subnet = network.subnet();
         // family-neutral exclusion set for the storage layer
-        let exclusions: HashSet<IpAddr> = range.exclusions();
+        let mut exclusions: HashSet<IpAddr> = range.exclusions();
+        exclusions.extend(reserved);
         // allocation can lose a race under high contention (two clients picking
         // the same candidate address), so we make a few attempts to get an address.
         let mut attempts = 0;
+        let mut in_use = 0;
+        let mut db_error = None;
         loop {
             let ip_range = range.start()..=range.end();
-            if attempts > MAX_ATTEMPTS {
+            if attempts > MAX_ATTEMPTS || in_use >= MAX_IN_USE {
+                if let Some(err) = db_error {
+                    return Err(IpError::DbError(err));
+                }
                 return Err(IpError::MaxAttempts {
                     range: ip_range,
-                    attempts,
+                    attempts: attempts + in_use,
                 });
             }
             // find the min expired IP or where id matches
             let ip = match self
                 .store
-                .next_expired(ip_range.clone(), subnet, id, expires_at, state)
+                .next_expired(ip_range.clone(), &exclusions, subnet, id, expires_at, state)
                 .await
             {
                 Ok(Some(ip)) => ip,
@@ -588,39 +744,28 @@ where
                     Err(err) => {
                         attempts += 1;
                         warn!(?err, "error grabbing new IP-- retrying");
+                        db_error = Some(err);
                         continue;
                     }
                 },
                 Err(err) => {
                     attempts += 1;
                     warn!(?err, "error grabbing next expired IP-- retrying");
+                    db_error = Some(err);
                     continue;
                 }
             };
+            db_error = None;
             if range.contains(ip) {
-                // ping_check will delete the expired entry if it's in use
+                // ping_check probates the entry (holding it out for the full
+                // probation period) if it's found in use.
                 match self.ping_check(ip, network).await {
                     Ok(()) => return Ok(ip),
-                    // ping success so insert probated IP
                     Err(err) => {
-                        let probation_time = SystemTime::now() + network.probation_period();
-                        info!(
-                            ?err,
-                            probation_time = %DateTime::<Utc>::from(probation_time).to_rfc3339_opts(SecondsFormat::Secs, true),
-                            "ping succeeded. address is in use. marking IP on probation"
-                        );
-                        // update regardless of expiry/id because something is using the IP
-                        if let Err(err) = self
-                            .store
-                            .update_ip(ip, IpState::Probate, None, probation_time)
-                            .await
-                        {
-                            attempts += 1;
-                            error!(?err, "failed to probate IP on ping success");
-                            // not returning error because we must give client an IP
-                        } else {
-                            debug!("IP put on probation, trying next");
-                        }
+                        // already probated inside ping_check; move to the next
+                        // candidate address.
+                        info!(?err, ?ip, "address in use, probated; trying next");
+                        in_use += 1;
                         continue;
                     }
                 }
@@ -655,25 +800,109 @@ where
         state: Option<IpState>,
     ) -> Result<(), IpError<T::Error>> {
         // TODO: there may be a way to remove this .get also
-        if self.store.get(ip).await?.is_some() {
+        if let Some(existing) = self.store.get(ip).await? {
+            // Recycling a DIFFERENT client's expired row: DAD-probe before
+            // handing it over, matching the fresh-insert path below. We must NOT
+            // probe when the row is the client's own (id matches) or unexpired --
+            // the client may already have the address plumbed and answer its own
+            // probe, which would false-positive and needlessly NAK a renewal.
+            let recycling_other = {
+                let info = existing.as_ref();
+                info.expires_at() < SystemTime::now() && info.id() != Some(id)
+            };
             return if self.store.update_expired(ip, state, id, expires_at).await? {
                 debug!(
                     ?ip,
                     ?id,
                     "set reserved, found ip/id for this client or expired"
                 );
+                if recycling_other {
+                    // probates the address (via ping_check) if it's in use
+                    self.ping_check(ip, network).await?;
+                }
                 Ok(())
             } else {
                 debug!("IP not updated, couldn't find ip/id or in use");
                 Err(IpError::AddrInUse(ip))
             };
         };
-        // if the entry doesn't exist yet & ping fails, insert it
+        // brand-new entry: insert speculatively, then DAD-probe. If the address
+        // answers, ping_check probates the row (and this returns AddrInUse via
+        // `?`); otherwise the insert stands as the client's reservation.
         self.store.insert(ip, subnet, id, expires_at, state).await?;
-        // not marking for probation because request IP can be sent at any time
         self.ping_check(ip, network).await?;
 
         Ok(())
+    }
+
+    /// Claim a specific address for a client it is reserved for, if it is free,
+    /// expired or already theirs: an address is not reallocated while its lease
+    /// runs (RFC 2131 §2.2). The entry is kept under `key`; `also` is another
+    /// identifier the same client may hold the address under.
+    /// Returns
+    ///     `Err(AddrInUse)` if another client holds the address
+    ///     `Err(DbError)` if storage failed
+    pub async fn claim_ip(
+        &self,
+        ip: IpAddr,
+        subnet: IpAddr,
+        key: &[u8],
+        also: Option<&[u8]>,
+        expires_at: SystemTime,
+        state: Option<IpState>,
+    ) -> Result<(), IpError<T::Error>> {
+        let mut retried = false;
+        // each write is atomic, so of several replicas only one can succeed
+        loop {
+            if self
+                .store
+                .update_expired(ip, state, key, expires_at)
+                .await?
+            {
+                return Ok(());
+            }
+            if let Some(also) = also
+                && self
+                    .store
+                    .update_unexpired(
+                        ip,
+                        state.unwrap_or(IpState::Reserve),
+                        also,
+                        expires_at,
+                        Some(key),
+                    )
+                    .await?
+                    .is_some()
+            {
+                debug!(
+                    ?ip,
+                    ?key,
+                    ?also,
+                    "client holds the address under its other id"
+                );
+                return Ok(());
+            }
+            let Err(err) = self.store.insert(ip, subnet, key, expires_at, state).await else {
+                return Ok(());
+            };
+            let Some(existing) = self.store.get(ip).await? else {
+                return Err(IpError::DbError(err));
+            };
+            let info = existing.as_ref();
+            let ours = info.id().is_some_and(|id| id == key || Some(id) == also);
+            // the backends compare whole seconds
+            let expired =
+                common::systime_epoch(info.expires_at()) < common::systime_epoch(SystemTime::now());
+            if !ours && !expired {
+                debug!(?ip, ?key, "address is held by another client");
+                return Err(IpError::AddrInUse(ip));
+            }
+            // it expired, or became ours, since the first statement
+            if retried {
+                return Err(IpError::DbError(err));
+            }
+            retried = true;
+        }
     }
 
     /// select all leases in array, returning as a vec
@@ -723,6 +952,39 @@ where
         Ok(self.store.list_reservations().await?)
     }
 
+    /// Replace the contents of the in-memory `reservations` with what is stored.
+    /// They are kept if that can't be read.
+    pub async fn load_reservations(
+        &self,
+        reservations: &RuntimeReservations,
+    ) -> Result<(), IpError<T::Error>> {
+        let records = self.list_reservations().await?;
+        let loaded: Vec<_> = records
+            .iter()
+            .filter_map(|r| {
+                RuntimeReservation::from_parts(
+                    &r.family,
+                    &r.ip,
+                    r.prefix.as_deref(),
+                    r.network.clone(),
+                    &r.match_json,
+                    r.options_json.as_deref(),
+                    r.class.clone(),
+                    // out-of-range (negative / >u32) degrades to the default
+                    // lease rather than a wrapped value
+                    r.lease_time.and_then(|l| u32::try_from(l).ok()),
+                )
+                .inspect_err(
+                    |err| warn!(?err, ip = %r.ip, "skipping malformed runtime reservation"),
+                )
+                .ok()
+            })
+            .collect();
+        debug!(count = loaded.len(), "loaded runtime reservations");
+        reservations.load(loaded);
+        Ok(())
+    }
+
     /// read the persisted cluster server mode (`None` if unset)
     pub async fn get_server_mode(&self) -> Result<Option<String>, IpError<T::Error>> {
         Ok(self.store.get_server_mode().await?)
@@ -731,6 +993,14 @@ where
     /// persist the cluster server mode (its snake_case string form)
     pub async fn set_server_mode(&self, mode: &str) -> Result<(), IpError<T::Error>> {
         Ok(self.store.set_server_mode(mode).await?)
+    }
+
+    /// the server DUID in storage, which is `candidate` if there was none
+    pub async fn server_duid_or_insert(
+        &self,
+        candidate: &[u8],
+    ) -> Result<Vec<u8>, IpError<T::Error>> {
+        Ok(self.store.server_duid_or_insert(candidate).await?)
     }
 
     /// insert or replace a config candidate
@@ -749,11 +1019,19 @@ where
         Ok(self.store.get_config_candidate(candidate_id).await?)
     }
 
-    /// list config candidates, newest first
+    /// a page of config candidates without their documents, newest first, and
+    /// the total number
     pub async fn list_config_candidates(
         &self,
-    ) -> Result<Vec<ConfigCandidateRecord>, IpError<T::Error>> {
-        Ok(self.store.list_config_candidates().await?)
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<ConfigCandidateRecord>, usize), IpError<T::Error>> {
+        Ok(self.store.list_config_candidates(offset, limit).await?)
+    }
+
+    /// delete all but the newest `keep` candidates that were never activated
+    pub async fn prune_config_candidates(&self, keep: usize) -> Result<usize, IpError<T::Error>> {
+        Ok(self.store.prune_config_candidates(keep).await?)
     }
 
     /// the currently active config candidate, if any
@@ -838,12 +1116,14 @@ where
     }
 
     /// Delegate a prefix from `pool` for this binding id (IA_PD). Reuses the
-    /// client's existing delegation if it has one, otherwise scans the pool for
-    /// the first prefix that is free, expired, or already ours. `network` is the
-    /// subnet recorded against the binding.
+    /// client's existing delegation if it has one, otherwise takes the first
+    /// prefix that is free, expired, or already ours. `network` is the subnet
+    /// recorded against the binding; `reserved` prefixes are held for other
+    /// clients and never delegated.
     ///
     /// The scan is bounded (`MAX_PD_SCAN`); a pool wider than that will only
-    /// allocate from its first `MAX_PD_SCAN` prefixes.
+    /// allocate from its first `MAX_PD_SCAN` prefixes. Taken prefixes are read in
+    /// pages, so a full pool costs a statement per page, not per prefix.
     pub async fn allocate_pd(
         &self,
         pool: &config::v6::PdPool,
@@ -851,9 +1131,17 @@ where
         id: &[u8],
         expires_at: SystemTime,
         state: IpState,
+        reserved: &[Ipv6Net],
     ) -> Result<Option<(Ipv6Addr, u8)>, IpError<T::Error>> {
         const MAX_PD_SCAN: usize = 65_536;
+        const PAGE: usize = 1_000;
+        // claims lost to concurrent clients before giving up
+        const MAX_LOST: usize = 64;
         let dlen = pool.delegated_len();
+        let is_reserved = |base: Ipv6Addr| {
+            Ipv6Net::new(base, dlen)
+                .is_ok_and(|net| reserved.iter().any(|r| r.contains(&net) || net.contains(r)))
+        };
 
         // reuse an existing delegation for this client, but only if it belongs to
         // this pool (the client may have roamed to a network with different
@@ -861,28 +1149,46 @@ where
         if let Some((IpAddr::V6(base), len)) = self.store.get_id_pd(id).await?
             && len == dlen
             && pool.prefix().contains(&base)
+            && !is_reserved(base)
+            && self
+                .store
+                .claim_pd(IpAddr::V6(base), len, network, id, expires_at, Some(state))
+                .await?
         {
-            self.store
-                .upsert_pd(IpAddr::V6(base), len, network, id, expires_at, Some(state))
-                .await?;
             return Ok(Some((base, len)));
         }
 
-        let now = SystemTime::now();
+        let end = pool.prefix().broadcast();
+        let mut taken = VecDeque::new();
+        let mut last_page = false;
+        let mut lost = 0;
         for base in pool.iter_prefixes().take(MAX_PD_SCAN) {
-            let claimable = match self.store.get_pd(IpAddr::V6(base), dlen).await? {
-                None => true,
-                // reuse if the existing binding is expired or already this client's
-                Some(existing) => {
-                    let info = existing.as_ref();
-                    info.expires_at() < now || info.id() == Some(id)
-                }
-            };
-            if claimable {
-                self.store
-                    .upsert_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
-                    .await?;
+            while taken.front().is_some_and(|t| *t < base) {
+                taken.pop_front();
+            }
+            if taken.is_empty() && !last_page {
+                taken = self
+                    .store
+                    .taken_pds(base..=end, dlen, id, PAGE)
+                    .await?
+                    .into();
+                last_page = taken.len() < PAGE;
+            }
+            if taken.front() == Some(&base) || is_reserved(base) {
+                continue;
+            }
+            // Atomic claim: succeeds only if `base` is still free, expired, or
+            // ours, so two concurrent clients can't both be handed it.
+            if self
+                .store
+                .claim_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
+                .await?
+            {
                 return Ok(Some((base, dlen)));
+            }
+            lost += 1;
+            if lost == MAX_LOST {
+                break;
             }
         }
         Ok(None)
@@ -901,18 +1207,14 @@ where
         expires_at: SystemTime,
         state: IpState,
     ) -> Result<Option<(Ipv6Addr, u8)>, IpError<T::Error>> {
-        let now = SystemTime::now();
-        let claimable = match self.store.get_pd(IpAddr::V6(base), dlen).await? {
-            None => true,
-            Some(existing) => {
-                let info = existing.as_ref();
-                info.expires_at() < now || info.id() == Some(id)
-            }
-        };
-        if claimable {
-            self.store
-                .upsert_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
-                .await?;
+        // Atomic claim (free / expired / already ours), same race-free path as
+        // `allocate_pd`'s scan -- never steal a live delegation from another
+        // client, and never double-write under concurrency.
+        if self
+            .store
+            .claim_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
+            .await?
+        {
             Ok(Some((base, dlen)))
         } else {
             Ok(None)
@@ -974,10 +1276,27 @@ where
                 debug!(
                     ?ip,
                     ?id,
-                    "no IP with this id found or expired. authoritative, trying insert"
+                    "no live IP with this id found. authoritative, trying to reclaim/insert"
                 );
 
-                // this will ACK even if there was no prior DISCOVER
+                // First try to reclaim an EXPIRED row: `update_unexpired` above
+                // only matched our OWN live binding, so an expired row left
+                // behind by a *different* client would make the insert below hit
+                // a primary-key conflict and wrongly NAK an address we are
+                // entitled to hand out. `update_expired` claims an expired row
+                // regardless of its previous owner.
+                if self
+                    .store
+                    .update_expired(ip, Some(IpState::Lease), id, expires_at)
+                    .await?
+                {
+                    trace!(?ip, ?id, "reclaimed expired IP for authoritative lease");
+                    return Ok(());
+                }
+
+                // No row yet (or the row is unexpired and held by someone else):
+                // insert. This will ACK even with no prior DISCOVER; a PK
+                // conflict means it's genuinely in use by another client.
                 match self
                     .store
                     .insert(ip, network.subnet(), id, expires_at, Some(IpState::Lease))
@@ -1015,6 +1334,46 @@ where
     ) -> Result<Option<ClientInfo>, IpError<T::Error>> {
         // TODO: this deletes the entry, but we don't really need to
         Ok(self.store.release_ip(ip, id).await?)
+    }
+
+    /// The unexpired v4 entries `id` holds in `range`.
+    pub async fn held_in_range(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+    ) -> Result<Vec<State>, IpError<T::Error>> {
+        Ok(self.store.held_in_range(range, id).await?)
+    }
+
+    /// Release what `id` holds in `range` besides `keep`, so that one client
+    /// identifier occupies one address: its other offers, and with `leases` its
+    /// other leases too.
+    pub async fn release_others(
+        &self,
+        range: RangeInclusive<Ipv4Addr>,
+        id: &[u8],
+        keep: Ipv4Addr,
+        leases: bool,
+    ) -> Result<Vec<Ipv4Addr>, IpError<T::Error>> {
+        Ok(self.store.release_others(range, id, keep, leases).await?)
+    }
+
+    /// Replace the DNS record remembered for `ip`, returning the previous one if
+    /// it was different.
+    pub async fn swap_dns_record(
+        &self,
+        ip: Ipv4Addr,
+        new: Option<DnsRecord>,
+    ) -> Result<Option<DnsRecord>, IpError<T::Error>> {
+        Ok(self.store.swap_dns_record(ip, new).await?)
+    }
+
+    /// Forget and return DNS records whose lease has ended.
+    pub async fn take_stale_dns_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, IpError<T::Error>> {
+        Ok(self.store.take_stale_dns_records(limit).await?)
     }
 
     /// Will mark IP for probation if it is un-expired and ip/id match
@@ -1070,742 +1429,4 @@ pub enum IpError<E> {
         range: RangeInclusive<IpAddr>,
         attempts: usize,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use std::net::Ipv4Addr;
-
-    use super::*;
-    use crate::postgres::PostgresDb;
-    use config::LeaseTime;
-    use config::v4::{NetRange, Network};
-    use tracing_test::traced_test;
-
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-    // get multiple first-available IPs in a range
-    // this mimics what happens when multiple clients simultaneously 'DISCOVER'
-    #[tokio::test]
-    #[traced_test]
-    async fn test_first_available() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-
-        let client_id = &[2, 2, 3, 4, 5, 6];
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101))
-        );
-
-        let client_id = &[3, 2, 3, 4, 5, 6];
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 102)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 102))
-        );
-
-        let client_id = &[4, 2, 3, 4, 5, 6];
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 103)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 103))
-        );
-
-        Ok(())
-    }
-
-    //
-    #[tokio::test]
-    #[traced_test]
-    async fn test_reserve_first() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        // Expiry is stored at 1-second granularity and looked up with a strict
-        // `expires_at > now`, so a 1s lease reserved just before a second boundary
-        // can read back as already-expired (lookup_id -> Unreserved). Use a few
-        // seconds so the immediate lookup is reliable; the sleep below still
-        // outlives it to exercise the expired-entry cleanup.
-        let expires_at = SystemTime::now() + Duration::from_secs(3);
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-
-        // outlive the 3s lease above so the entry is expired for the next reserve
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        // try another range with the same client id-- should delete previous expired
-        // entry
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 5, 100)..=Ipv4Addr::new(192, 168, 5, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.5.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        // long lease: this is the final lookup, so it just needs to stay valid
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 5, 100)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 100))
-        );
-
-        Ok(())
-    }
-
-    // DISCOVER - ACK
-    // get lease on discover like in a rapid commit response
-    #[tokio::test]
-    #[traced_test]
-    async fn test_first_available_ack() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        // go straight to lease
-        let ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-        assert_eq!(
-            mgr.lookup_id(client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-
-        Ok(())
-    }
-
-    // do reserve and lease in 2 steps like usual
-    #[tokio::test]
-    #[traced_test]
-    async fn test_lease() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        let expires_at = SystemTime::now() + Duration::from_secs(5);
-        // reserve from range
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-
-        // make lease
-        mgr.try_lease([192, 168, 1, 100].into(), client_id, expires_at, &network)
-            .await?;
-        let ip = mgr.lookup_id(client_id).await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-
-        Ok(())
-    }
-
-    // add some leases then select *
-    #[tokio::test]
-    #[traced_test]
-    async fn test_select_all() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-        let mut res = vec![];
-
-        let expires_at = SystemTime::now() + Duration::from_secs(30);
-        for i in 0..5 {
-            let client_id = &[1, 1, 1, 1, 1, 1 + i];
-            // reserve from range
-            let ip = mgr
-                .reserve_first(&range, &network, client_id, expires_at, None)
-                .await?;
-            assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100 + i)));
-
-            // make lease
-            mgr.try_lease(ip, client_id, expires_at, &network).await?;
-            let state = mgr.get(ip).await?.expect("not found");
-            assert_eq!(
-                state.as_ref().ip(),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100 + i))
-            );
-            assert_eq!(state.as_ref().id().unwrap(), &[1, 1, 1, 1, 1, 1 + i]);
-
-            res.push(State::Leased(ClientInfo {
-                ip: state.as_ref().ip(),
-                id: Some(client_id.to_vec().clone()),
-                // systtime we get back has no nano seconds
-                expires_at: state.as_ref().expires_at(),
-                network: network.subnet().into(),
-            }));
-        }
-
-        let leases = mgr.select_all().await?;
-        assert_eq!(
-            leases.into_iter().collect::<HashSet<_>>(),
-            res.into_iter().collect()
-        );
-
-        Ok(())
-    }
-
-    // do reserve and lease in 2 steps like usual
-    #[tokio::test]
-    #[traced_test]
-    async fn test_lease_authoritative() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()])
-            .set_authoritative(true);
-        let client_id = &[1, 2, 3, 4, 5, 6];
-        let expires_at = SystemTime::now() + Duration::from_secs(1);
-        // reserve from range, expires in 1s
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-
-        // different client makes a lease using just a REQUEST
-        let client_id = &[1, 2, 3, 4, 5, 7];
-        mgr.try_lease(
-            [192, 168, 1, 101].into(),
-            client_id,
-            SystemTime::now() + Duration::from_secs(5),
-            &network,
-        )
-        .await?;
-        let ip = mgr.lookup_id(client_id).await?;
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)));
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-
-        // client 1's reserve expired, reserve it again
-        let client_id = &[1, 2, 3, 4, 5, 8];
-        let ip = mgr
-            .reserve_first(&range, &network, client_id, expires_at, None)
-            .await?;
-        // ip 100 available now since client 1 never claimed it
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-
-        Ok(())
-    }
-
-    // reserve 2 ips then ack them both
-    #[tokio::test]
-    #[traced_test]
-    async fn test_multiple_ranges() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range_a = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let range_b = NetRange::new(
-            Ipv4Addr::new(10, 10, 1, 100)..=Ipv4Addr::new(10, 10, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network_a = Network::default();
-        network_a
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range_a.clone()]);
-        let mut network_b = Network::default();
-        network_b
-            .set_subnet("10.10.1.0/24".parse()?)
-            .set_ranges(vec![range_b.clone()]);
-        // reserve from range a
-        {
-            let client_id = &[1, 2, 3, 4, 5, 6];
-            let expires_at = SystemTime::now() + Duration::from_secs(5);
-            let ip = mgr
-                .reserve_first(&range_a, &network_a, client_id, expires_at, None)
-                .await?;
-            assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)));
-        }
-        // reserve from range b
-        {
-            let client_id = &[2, 2, 3, 4, 5, 6];
-            let expires_at = SystemTime::now() + Duration::from_secs(5);
-            let ip = mgr
-                .reserve_first(&range_b, &network_b, client_id, expires_at, None)
-                .await?;
-            assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(10, 10, 1, 100)));
-        }
-        mgr.try_lease(
-            [192, 168, 1, 100].into(),
-            &[1, 2, 3, 4, 5, 6],
-            SystemTime::now() + Duration::from_secs(60),
-            &network_a,
-        )
-        .await?;
-        assert_eq!(
-            mgr.lookup_id(&[1, 2, 3, 4, 5, 6]).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-        // make other range lease
-        mgr.try_lease(
-            [10, 10, 1, 100].into(),
-            &[2, 2, 3, 4, 5, 6],
-            SystemTime::now() + Duration::from_secs(60),
-            &network_b,
-        )
-        .await?;
-        assert_eq!(
-            mgr.lookup_id(&[2, 2, 3, 4, 5, 6]).await?,
-            IpAddr::V4(Ipv4Addr::new(10, 10, 1, 100))
-        );
-
-        Ok(())
-    }
-
-    // programmatically fill a range
-    #[tokio::test]
-    #[traced_test]
-    async fn test_fill_range() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-
-        // fill up range with new clients
-        for range_ip in range.iter() {
-            let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-            let expires_at = SystemTime::now() + Duration::from_secs(60);
-            let ip = mgr
-                .reserve_first(&range, &network, &client_id, expires_at, None)
-                .await?;
-            assert_eq!(range_ip, ip);
-            assert_eq!(mgr.lookup_id(&client_id).await?, range_ip);
-        }
-
-        // range is empty, should error
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let ip = mgr
-            .reserve_first(&range, &network, &[2, 3, 4, 6, 6], expires_at, None)
-            .await;
-        assert!(ip.is_err());
-
-        Ok(())
-    }
-
-    // test RELEASE
-    #[tokio::test]
-    #[traced_test]
-    async fn test_release_ip() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-
-        // lease an IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                &client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(mgr.lookup_id(&client_id).await?, ip);
-
-        // release IP
-        let info = mgr.release_ip(ip, &client_id).await?;
-        assert_eq!(
-            info.unwrap().ip,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-
-        // try a new client, should get the same IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let _ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                &client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(
-            mgr.lookup_id(&client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
-        );
-        Ok(())
-    }
-
-    // test DECLINE
-    #[tokio::test]
-    #[traced_test]
-    async fn test_probate_ip() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()]);
-
-        // lease an IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                &client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(mgr.lookup_id(&client_id).await?, ip);
-
-        // probate IP
-        mgr.probate_ip(ip, &client_id, SystemTime::now() + Duration::from_secs(180))
-            .await?;
-        assert!(mgr.lookup_id(&client_id).await.is_err());
-
-        // try a new client, should skip probated IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let _ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                &client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(
-            mgr.lookup_id(&client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101))
-        );
-        Ok(())
-    }
-
-    // test ping failure
-    #[tokio::test]
-    #[traced_test]
-    async fn test_ping_fail() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()])
-            .set_ping_check(true);
-        // mark this IP as in-use in the DAD cache
-        let ip = Ipv4Addr::new(192, 168, 1, 100);
-        mgr.ping_insert(ip.into(), true).await;
-        // lease an IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-        let expires_at = SystemTime::now() + Duration::from_secs(60);
-        let _ip = mgr
-            .reserve_first(
-                &range,
-                &network,
-                &client_id,
-                expires_at,
-                Some(IpState::Lease),
-            )
-            .await?;
-        assert_eq!(
-            mgr.lookup_id(&client_id).await?,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101))
-        );
-        Ok(())
-    }
-
-    // test bad lookup
-    #[tokio::test]
-    #[traced_test]
-    async fn test_bad_lookup() -> Result<()> {
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let range = NetRange::new(
-            Ipv4Addr::new(192, 168, 1, 100)..=Ipv4Addr::new(192, 168, 1, 255),
-            LeaseTime::new(
-                Duration::from_secs(5),
-                Duration::from_secs(3),
-                Duration::from_secs(10),
-            ),
-        );
-        let mut network = Network::default();
-        network
-            .set_subnet("192.168.1.0/24".parse()?)
-            .set_ranges(vec![range.clone()])
-            .set_ping_check(true);
-
-        // lease an IP
-        let client_id = (1..6).map(|_| rand::random()).collect::<Vec<u8>>();
-
-        assert!(mgr.lookup_id(&client_id).await.is_err());
-        Ok(())
-    }
-
-    // the generalized allocator hands out v6 addresses from a v6 config pool
-    // through the same reserve_first path used by v4.
-    #[tokio::test]
-    #[traced_test]
-    async fn test_v6_reserve_first_generalized() -> Result<()> {
-        use config::DhcpConfig;
-        let cfg = DhcpConfig::parse_str(include_str!("../../config/sample/config_v6_pools.yaml"))
-            .unwrap();
-        let (_subnet, net) = cfg.v6().get_first().expect("a v6 network");
-        let range = &net.ranges()[0];
-
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let exp = SystemTime::now() + Duration::from_secs(60);
-
-        // first two clients get sequential addresses from the pool start
-        let a = mgr
-            .reserve_first(range, net, &[1, 1, 1], exp, Some(IpState::Reserve))
-            .await?;
-        assert_eq!(a, IpAddr::V6("2001:db8:1::100".parse()?));
-        let b = mgr
-            .reserve_first(range, net, &[2, 2, 2], exp, Some(IpState::Reserve))
-            .await?;
-        assert_eq!(b, IpAddr::V6("2001:db8:1::101".parse()?));
-
-        // the reserved v6 binding is found by DUID+IAID identity, and not by the
-        // v4 identity lookup
-        assert_eq!(mgr.lookup_id_v6(&[1, 1, 1]).await?, a);
-        assert!(mgr.lookup_id(&[1, 1, 1]).await.is_err());
-
-        // commit the lease (Request/Reply) and confirm it persists as Leased
-        mgr.try_lease(a, &[1, 1, 1], exp, net).await?;
-        assert!(matches!(mgr.get(a).await?, Some(State::Leased(_))));
-        Ok(())
-    }
-
-    // renew() extends an existing binding but never creates one (Renew/Rebind)
-    #[tokio::test]
-    #[traced_test]
-    async fn test_renew_extends_only_existing() -> Result<()> {
-        use config::DhcpConfig;
-        let cfg = DhcpConfig::parse_str(include_str!("../../config/sample/config_v6_pools.yaml"))
-            .unwrap();
-        let (_subnet, net) = cfg.v6().get_first().expect("a v6 network");
-        let range = &net.ranges()[0];
-
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let now = SystemTime::now();
-        let ip = mgr
-            .reserve_first(
-                range,
-                net,
-                &[7, 7, 7],
-                now + Duration::from_secs(60),
-                Some(IpState::Lease),
-            )
-            .await?;
-
-        // existing (ip,id) -> extended
-        let later = now + Duration::from_secs(120);
-        assert_eq!(mgr.renew(ip, &[7, 7, 7], later).await?, Some(ip));
-        // wrong id -> no binding created/extended
-        assert_eq!(mgr.renew(ip, &[9, 9, 9], later).await?, None);
-        // address we don't hold -> None (no insert)
-        let other = IpAddr::V6("2001:db8:1::105".parse()?);
-        assert_eq!(mgr.renew(other, &[7, 7, 7], later).await?, None);
-        assert!(
-            mgr.get(other).await?.is_none(),
-            "renew must not create a binding"
-        );
-        Ok(())
-    }
-
-    // IA_PD: delegate /64s from a /56 pool, reuse per client, renew, release
-    #[tokio::test]
-    #[traced_test]
-    async fn test_allocate_pd() -> Result<()> {
-        use config::DhcpConfig;
-        let cfg = DhcpConfig::parse_str(include_str!("../../config/sample/config_v6_pools.yaml"))
-            .unwrap();
-        let (_subnet, net) = cfg.v6().get_first().expect("a v6 network");
-        let pool = &net.pd_pools()[0]; // 2001:db8:100::/56 delegating /64
-        let subnet = IpAddr::V6(net.full_subnet().network());
-
-        let mgr = IpManager::new(PostgresDb::new_test().await?)?;
-        let exp = SystemTime::now() + Duration::from_secs(60);
-
-        // sequential clients get consecutive /64s from the pool start
-        let (p1, len) = mgr
-            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease)
-            .await?
-            .unwrap();
-        assert_eq!(len, 64);
-        assert_eq!(p1, "2001:db8:100::".parse::<Ipv6Addr>()?);
-        let (p2, _) = mgr
-            .allocate_pd(pool, subnet, &[2, 2, 2], exp, IpState::Lease)
-            .await?
-            .unwrap();
-        assert_eq!(p2, "2001:db8:100:1::".parse::<Ipv6Addr>()?);
-
-        // same client reuses its delegation
-        let (p1b, _) = mgr
-            .allocate_pd(pool, subnet, &[1, 1, 1], exp, IpState::Lease)
-            .await?
-            .unwrap();
-        assert_eq!(p1b, p1);
-
-        // renew extends, release frees
-        let later = exp + Duration::from_secs(60);
-        assert_eq!(
-            mgr.renew_pd(IpAddr::V6(p1), 64, &[1, 1, 1], later).await?,
-            Some(IpAddr::V6(p1))
-        );
-        assert!(
-            mgr.release_pd(IpAddr::V6(p1), 64, &[1, 1, 1])
-                .await?
-                .is_some()
-        );
-        // renewing a released prefix returns None (no binding)
-        assert_eq!(
-            mgr.renew_pd(IpAddr::V6(p1), 64, &[1, 1, 1], later).await?,
-            None
-        );
-        Ok(())
-    }
 }

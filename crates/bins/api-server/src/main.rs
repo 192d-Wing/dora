@@ -15,7 +15,7 @@ use dora_core::{
     tokio::{self, signal},
     tracing::*,
 };
-use dora_runtime::{Shared, bootstrap, build_runtime};
+use dora_runtime::{Shared, bootstrap, build_runtime, flatten, run, spawn_state_refresher};
 use external_api::{ExternalApi, Health};
 
 #[cfg(not(target_env = "musl"))]
@@ -26,33 +26,33 @@ use jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 fn main() -> Result<()> {
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
-    debug!(?config, ?trace_config);
-    if let Err(err) = dotenv::dotenv() {
-        debug!(?err, ".env file not loaded");
+    // not `config`: the database URL in it may hold a password
+    debug!(?trace_config);
+    match dotenv {
+        Ok(()) => info!("loaded .env from the current directory"),
+        Err(err) => debug!(?err, ".env file not loaded"),
     }
 
     let rt = build_runtime(&config)?;
-    rt.block_on(async move {
-        match tokio::spawn(async move { start(config).await }).await {
-            Err(err) => error!(?err, "failed to start server"),
-            Ok(Err(err)) => error!(?err, "exited with error"),
-            Ok(_) => debug!("exiting..."),
-        }
-    });
-
-    Ok(())
+    rt.block_on(run(start(config)))
 }
 
 async fn start(config: cli::Config) -> Result<()> {
+    let shared = bootstrap(&config).await?;
+    // see the changes made through other replicas
+    spawn_state_refresher(&shared);
     let Shared {
         dhcp_cfg,
         ip_mgr,
         mode,
         reservations,
         token,
-    } = bootstrap(&config).await?;
+    } = shared;
 
     let mut api = ExternalApi::new(
         config.external_api,
@@ -61,34 +61,14 @@ async fn start(config: cli::Config) -> Result<()> {
     )
     .with_mode(mode.clone())
     .with_reservations(reservations.clone());
-    // enable in-process TLS (+ optional mTLS) when a cert/key pair is configured
-    match (
+    // in-process TLS (+ optional mTLS)
+    if let Some(tls) = external_api::tls::TlsConfig::from_options(
         config.external_api_tls_cert.clone(),
         config.external_api_tls_key.clone(),
-    ) {
-        (Some(cert), Some(key)) => {
-            api = api.with_tls(external_api::tls::TlsConfig {
-                cert,
-                key,
-                client_ca: config.external_api_tls_client_ca.clone(),
-                // recomputed inside with_tls based on whether a bearer token is set
-                require_client_auth: false,
-                reload_interval: std::time::Duration::from_secs(
-                    config.external_api_tls_reload_secs,
-                ),
-            });
-        }
-        (None, None) => {
-            if config.external_api_tls_client_ca.is_some() {
-                warn!(
-                    "--external-api-tls-client-ca set without --external-api-tls-cert/-key; \
-                     mTLS is ignored and the API serves plaintext"
-                );
-            }
-        }
-        _ => warn!(
-            "only one of --external-api-tls-cert / --external-api-tls-key set; serving plaintext"
-        ),
+        config.external_api_tls_client_ca.clone(),
+        std::time::Duration::from_secs(config.external_api_tls_reload_secs),
+    )? {
+        api = api.with_tls(tls);
     }
     debug!("changing health to good");
     api.sender()
@@ -107,9 +87,5 @@ async fn start(config: cli::Config) -> Result<()> {
         });
     }
 
-    let guard = api.start(token.clone());
-    if let Err(err) = guard.await {
-        error!(?err, "error waiting for web server API");
-    }
-    Ok(())
+    flatten(api.start(token.clone())).await
 }

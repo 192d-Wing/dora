@@ -17,18 +17,31 @@ use dora_core::{
 use ip_manager::postgres::PostgresDb;
 
 fn main() -> Result<()> {
+    // BEFORE clap parses: the `env` attributes read the process environment at
+    // parse time (#64). The outcome is logged once tracing is up.
+    let dotenv = cli::load_dotenv();
     let config = cli::Config::parse();
     let trace_config = trace::Config::parse(&config.dora_log)?;
-    debug!(?config, ?trace_config);
-    if let Err(err) = dotenv::dotenv() {
-        debug!(?err, ".env file not loaded");
+    // not `config`: the database URL in it may hold a password
+    debug!(?trace_config);
+    match dotenv {
+        Ok(()) => info!("loaded .env from the current directory"),
+        Err(err) => debug!(?err, ".env file not loaded"),
     }
 
     // A single-threaded runtime is plenty: connect, migrate, drop.
     let rt = Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let database_url = config.database_url.clone();
-        info!(?database_url, "running migrations");
+        // Postgres only: an embedded redb store migrates itself in-process.
+        let database_url = config
+            .database_url
+            .parse::<ip_manager::url::StorageUrl>()
+            .context("invalid DATABASE_URL / --database-url")?
+            .into_postgres()?;
+        info!(
+            database_url = %ip_manager::url::redact_url(&database_url),
+            "running migrations"
+        );
         PostgresDb::migrate(&database_url)
             .await
             .context("failed to run migrations")?;

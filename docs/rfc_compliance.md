@@ -23,8 +23,12 @@ remaining gaps, in order of impact, are:
 1. **DHCPv6 IA_TA and Reconfigure** are not implemented (both niche — SLAAC
    privacy addresses dominate over IA_TA, and Reconfigure needs the §20 key
    auth). (Relay and Neighbor-Solicitation DAD are now supported.)
-2. **A few §4.1 / §4.3 edge behaviors are simplified** — notably the broadcast
-   flag on replies to DHCPREQUEST.
+2. **Some edge behaviors are simplified.** They are listed as known deviations for
+   [DHCPv4](#known-deviations), [DDNS](#known-deviations-ddns) and
+   [DHCPv6](#known-deviations-dhcpv6).
+
+Upgrading from 0.9.0 changes what some clients see:
+[Upgrading from 0.9.0](#upgrading-from-090).
 
 ---
 
@@ -32,17 +36,17 @@ remaining gaps, in order of impact, are:
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases` |
-| DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases` |
-| DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period` |
-| DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse` |
-| DHCPINFORM | ✅ | Authoritative networks answer with local config regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
-| Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with ACK |
-| BOOTP (RFC 951 / 1542) | ✅ | Supported when `bootp_enabled`; responses padded to the 300-byte minimum (`encode_v4_response`) |
-| Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` |
-| Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors requested lease time (opt 51) |
-| Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK |
-| Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr` |
+| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again and keeps the lease meanwhile (§4.3.1). A client holds one address per network: taking another releases the previous one. A reserved address is claimed in storage before it is offered, see [Reservations](#reservations) |
+| DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases`. If storage fails, there is no reply. Exceptions: [Known deviations](#known-deviations) |
+| DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period`, reserved addresses included; for those a warning is logged |
+| DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse`. Works for reserved addresses too |
+| DHCPINFORM | ✅ | Authoritative networks answer with the options of the range, the config-file reservation or the network, regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
+| Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with an ACK that carries option 80, for the full lease time |
+| BOOTP (RFC 951 / 1542) | 🟡 | Supported when `bootp_enable` is set (off by default), for requests with the RFC 1497 magic cookie. Replies carry the configured ones of options 1 to 18, 28 and 42, and are padded to the 300-byte minimum (`encode_v4_response`). See [Known deviations](#known-deviations) |
+| Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` (off by default). A reserved address is probed only on DISCOVER, and only if another client had it last |
+| Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors a requested lease time (opt 51) within the configured `min` and `max` |
+| Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK. A client may name any address of the configured interfaces or any network's `server_id`, and gets it back; a message that names another server is ignored |
+| Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr`. A NAK without a relay is broadcast; one to a relay has the broadcast flag set (§4.3.2) |
 | Renew/rebind lease-extension | ✅ | Renew threshold cache in `plugins/leases` |
 
 ### DHCPREQUEST client states (§4.3.2)
@@ -52,33 +56,129 @@ remaining gaps, in order of impact, are:
 applies the per-state rules:
 
 - **SELECTING** (server-id present) — commit the offered address, creating the
-  lease when authoritative; NAK if it can't be honored.
+  lease if there is none; NAK if it can't be honored, or no reply if no range
+  has the address.
 - **INIT-REBOOT** (no server-id, opt 50, `ciaddr` 0) — verify a cached address:
   NAK only when the address is positively on the wrong network; **stay silent**
   when the client is unknown (RFC 2131 §4.3.2, for coexistence of
-  non-communicating servers); never create a new lease.
+  non-communicating servers); never create a new lease. An address that is
+  reserved for another client gets a NAK as well, if the network is
+  `authoritative`.
 - **RENEWING / REBINDING** (no server-id, `ciaddr` set) — extend the lease, or
   NAK/stay-silent per `authoritative`. The two are split best-effort on the
   datagram's destination and handled the same.
 
+A client with a reservation gets a NAK if it asks for another address while the
+reserved one is free for it, also on a network that is not `authoritative`: it is
+a client the server knows.
+
+### Reservations
+
+A reservation, from the config file or the management API, applies on the network
+its address belongs to and inherits that network's options. The reserved address
+is a lease like any other: it is claimed in storage before an OFFER or ACK, so two
+clients never hold it at once.
+
+- While another client holds a lease of the address, the client it is reserved for
+  is served from the pool, or not at all if the network has no range it can use. The
+  other client's next renewal is refused, and the reserved client gets the address
+  once that lease has ended.
+- If one address is reserved for two hardware addresses, for example the wired and
+  the wireless interface of a laptop, only one of them has it at a time. The other
+  is served from the pool, or not at all without one.
+- After a reservation is removed, the client keeps the address as long as it
+  renews it, if a range contains it. If it sends a DISCOVER instead, it can be
+  offered another address; the old one then stays taken until its lease ends.
+- If a class is added to a reservation on `chaddr` while the address is leased, the
+  lease stays shared by all clients on that hardware address until one that is in
+  the class renews it.
+
+#### Reservations on option 82
+
+A client that got its address through a reservation on option 82 can renew it
+without the option, as renewals often bypass the relay agent (RFC 3046 §2.1). It
+must still hold the lease, and still be in the class if the reservation has one.
+
+Such a reservation chooses an address for a port, but does not lock the address to
+the port: the client keeps it for as long as it renews. If a device is replaced,
+the new one gets a pool address, or none without a pool, until the lease of the old
+one ends. `POST /v1/actions/release-lease` ends it at once. If the reservation is
+changed to another option 82 value, the client gets a NAK at its next renewal and
+starts over.
+
+#### Declined reserved addresses
+
+A client that declines its reserved address (DHCPDECLINE) takes it out of service
+for the network's `probation_period`, a day by default. Until then the client is
+served from the pool, or not at all without one. The log has the warning `client
+declined a reserved address`. Set a shorter `probation_period` where reserved
+clients must not be without their address for that long.
+
+#### Firmware and operating system on one machine
+
+Boot firmware and the operating system often send different client identifiers
+(option 61), which makes them two clients (RFC 2131 §4.2). They share a reserved
+address, and its lease, only if the reservation is on `chaddr` without a class.
+
+With a reservation on option 82, on another option, or with a class, the first of
+them holds the address. The other gets one from the pool, or no answer if the
+network has none, until that lease ends or is released. For machines that boot from
+the network, reserve on `chaddr` without a class, or give the reservation a short
+`lease_time`. In 0.9.0 both got the reserved address.
+
 ### Known deviations
 
-#### Broadcast flag forced on DHCPREQUEST replies (§4.1)
+#### Broadcast flag forced on DHCPREQUEST replies (§4.3.1)
 
 The `message-type` plugin sets the broadcast flag on every non-relayed
-DHCPREQUEST reply. The server is meant to *honor* the client's broadcast flag,
-not set it. In practice `resp_addr` still unicasts to `ciaddr` when present, so
-renewing clients are reached, but the reply carries a flag the client did not
-request. Should be narrowed to the SELECTING/INIT-REBOOT case where the client
-cannot yet receive unicast.
+DHCPREQUEST reply, where it should return the client's own flag (Table 3).
+Delivery isn't affected: `resp_addr` goes by the flag in the request.
+
+#### Client states
+
+- INIT-REBOOT with a wrong address on the right network: no reply, also if the
+  server has another lease of this client. The client starts over after a timeout.
+- INIT-REBOOT from an unknown client for an address that is reserved for another:
+  NAK, where another server on the link might know the client.
+- SELECTING for an address that is in no range any more: no reply instead of a NAK.
+- A client that has moved to another directly attached network and broadcasts a
+  renewal (REBINDING) of its old address is not told that it is wrong.
+- A returning client whose lease has expired is not given preference for its
+  previous address unless it asks for it.
+
+#### Fields and options of replies
+
+- `siaddr` is always the address of dora itself. There is no setting for another
+  boot server; use option 66 for clients that honor it.
+- `hops` is copied from the request instead of being 0.
+- A NAK has no `message` option (56); the reason is in the debug log.
+- Options are sent in the order of their codes, not in the order the client asked
+  for.
+- Router and Static Routes, if configured, are sent also to clients that get
+  Classless Static Routes (RFC 3442).
+- A configured option whose value doesn't fit its type is left out without an
+  error. Check the config with `dora-cfg`.
+
+#### BOOTP
+
+- A request without the RFC 1497 magic cookie is dropped.
+- `ciaddr` is 0 in replies, and a server name in the request is ignored.
+- A BOOTP lease is stored for 3360 days, about 9 years, and then ends. With a
+  reservation on an option other than 61 it is stored for the reservation's
+  `lease_time`.
+- A reservation on `chaddr` with a class belongs to one client identifier. If boot
+  firmware gets it with BOOTP, an operating system that sends option 61 doesn't
+  get it until it is released through the management API. Match BOOTP devices on
+  `chaddr` without a class.
 
 ### DHCPINFORM (§4.3.5)
 
 An `authoritative` network answers INFORM with the client's local configuration
 regardless of pool coverage: options come from the range containing the client's
-address if there is one, otherwise from class / interface-derived config. The
-reply sets `yiaddr = 0` and never includes a lease time (opt 51). A
-non-authoritative network still ignores INFORM (intentional, for coexistence).
+address if there is one, otherwise from the config-file reservation of that address
+or from its network, plus those of matching classes. Options of a reservation made
+through the management API are not used. The reply sets `yiaddr = 0` and never
+includes a lease time (opt 51). A non-authoritative network still ignores INFORM (intentional, for coexistence).
 
 ---
 
@@ -86,16 +186,17 @@ non-authoritative network still ignores INFORM (intentional, for coexistence).
 
 | RFC | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 2132 | Standard options, Parameter Request List (opt 55) | ✅ | `populate_opts` honors the PRL |
+| 2132 | Standard options, Parameter Request List (opt 55) | ✅ | `populate_opts` sends what the client asks for, if it is configured, and always subnet mask and router. A client without a request list gets the configured ones of: subnet mask (1), router (3), DNS servers (6), host name (12), domain name (15), broadcast address (28), NTP servers (42). No router is sent unless one is configured. The mask comes from the network, and a requested broadcast address from the interface, if not configured |
 | 2132 | Option Overload (opt 52) | ✅ | Incoming `sname`/`file` overload decoded (dhcproto); outgoing options spill into `sname`/`file` when needed (`encode_v4_response`) |
-| 2132 | Maximum DHCP Message Size (opt 57) | ✅ | Response bounded by the client's opt 57, using option overload to fit (`encode_v4_response`) |
+| 2132 | Maximum DHCP Message Size (opt 57) | 🟡 | Response bounded by the client's opt 57, using option overload to fit (`encode_v4_response`). Values below 576 count as 576. The limit is applied without the 28 bytes of IP and UDP headers. There is none if the client sends no option 57, and it can be exceeded if `server_name` or `file_name` is set or overload isn't enough |
+| 3396 | Long options in several parts | 🟡 | Parts are joined if they follow each other. Only a partial name in option 81 is also joined from separate places |
 | 1497 | BOOTP vendor extensions | ✅ | |
-| 3046 | Relay Agent Information (opt 82) echo | ✅ | Echoed into response in `populate_opts` |
-| 3011 | Subnet Selection option | ✅ | `relay_subnet` |
+| 3046 | Relay Agent Information (opt 82) echo | ✅ | Echoed in every reply, NAKs included, as the last option of the main field (`echo_opts`, `encode_v4_response`). If the client's message size leaves no room for it, the reply is sent without it (§2.2) and counted in `dhcpv4_relay_info_omitted_count`. The option is encoded again: sub-options come back in the order of their codes, a repeated or malformed one is not kept |
+| 3011 | Subnet Selection option | ✅ | `relay_subnet`; returned in every reply (`echo_opts`) |
 | 3527 | Link Selection sub-option (precedence over 3011) | ✅ | `relay_subnet` |
-| 4578 | Client System Architecture / PXE options | ✅ | Via option passthrough |
-| 4093 / 6842 | Client Identifier echo | ✅ | `populate_opts` copies opt 61 |
-| 5107 | Server Identifier Override sub-option | ✅ | `RespServerId` |
+| 4578 | Client System Architecture / PXE options | 🟡 | Usable in client classes and reservations. Options 93, 94 and 97 of the request are not returned |
+| 6842 | Client Identifier echo | ✅ | `echo_opts` copies opt 61 into every reply, NAKs included. Without option 61 the hardware address identifies the client; an option 61 of 6 bytes that isn't the sender's own hardware address is kept apart from those. Longer than 255 bytes: dropped |
+| 5107 | Server Identifier Override sub-option | 🟡 | `resp_server_id`: used in the reply to every relayed message (`giaddr` set) that carries it. It is not remembered for later messages without it (§4): a client that then reaches dora directly gets dora's own address |
 
 ---
 
@@ -103,11 +204,23 @@ non-authoritative network still ignores INFORM (intentional, for coexistence).
 
 | RFC | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 4701 | DHCID RR rdata | ✅ | `libs/ddns/src/dhcid.rs` |
-| 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns` |
-| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs` |
+| 4701 | DHCID RR rdata | ✅ | `libs/ddns/src/dhcid.rs`. A client identifier that contains a DUID (RFC 4361) counts as that DUID (§3.5). Without option 61 the hardware type is always taken to be Ethernet |
+| 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns`; names a client may not have are answered with N=1 (and O=1 if the client sent S=1) and not registered. Partial names are completed with the network's domain name; without one they are refused. Names in the old ASCII encoding (E=0) are ignored. Clients with a reservation are included. Updates are sent after the reply, so the flags state intent (§4) |
+| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs`; if the DNS server refuses the forward update, no PTR record is sent (§5.4); see below for the exceptions. Records are removed when the lease ends (§5.5): the address first, the DHCID once no address is left |
 
 See [ddns.md](./ddns.md) for configuration and details.
+
+### Known deviations (DDNS)
+
+- The reply has S=1 also if no `forward` server matches the name. Then no A record
+  is sent, only the PTR record.
+- The PTR record is also sent if the DNS server doesn't answer the forward update.
+- OFFERs, and ACKs from the renew cache (`cache_threshold`), have no option 81.
+- A fully qualified name is returned in lower case.
+- If a client's old name is removed at the same moment as its new address is
+  registered under it, the registration can fail. The next renewal repeats it.
+- TSIG with `hmac-md5` or `hmac-sha1` is accepted in the config but can't sign, so
+  every such update fails.
 
 ---
 
@@ -115,19 +228,21 @@ See [ddns.md](./ddns.md) for configuration and details.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Information-Request → Reply (stateless, RFC 3736) | ✅ | `message-type` v6 handler |
-| Server DUID | ✅ | `libs/config/src/v6.rs` |
+| Information-Request → Reply (stateless, RFC 3736) | ✅ | `message-type` v6 handler; options of the client's link. For a relayed message from a link without a network: the global options, or no answer if there are none |
+| Server DUID | ✅ | `libs/config/src/v6.rs`, `init_server_id`. In this order: `server_id` in the config, the file `/var/lib/dora/server_id`, the database. If there is none, the first server to start generates one and stores it in the database, where all servers find it: a DUID-LLT (§11.2), or a DUID-UUID (§11.5) if no interface has a hardware address. If the database can't be read, the server doesn't start |
+| Client DUID length (§11.1) | ✅ | Longer than 130 bytes: dropped |
 | ORO (option request) handling, client-id echo | ✅ | `MsgContext::<v6>::populate_opts` |
-| Solicit → Advertise → Request → Reply | ✅ | `plugins/leases-v6` |
+| Solicit → Advertise → Request → Reply | ✅ | `plugins/leases-v6`. If storage fails, there is no reply to this or any other stateful message |
 | IA_NA address assignment | ✅ | `plugins/leases-v6`; pools in v6 `ranges` |
 | IA_PD prefix delegation | ✅ | `plugins/leases-v6`; pools in v6 `pd_pools` |
-| Renew / Rebind | ✅ | extend-only; NoBinding when unknown |
-| Confirm | ✅ | on-link check → Success / NotOnLink |
+| Renew / Rebind | ✅ | Extend only. A lease that doesn't belong on the client's link by the config is returned with lifetimes of 0: an address outside every subnet of the link, or a prefix outside every `pd_pool` of it (in a Rebind only if dora delegated it). An unknown lease on the link gets NoBinding in Renew. All IAs of a Reply have the same T1 and T2 |
+| Confirm | ✅ | on-link check against all networks of the link → Success / NotOnLink. No answer for a link that isn't served |
 | Release / Decline (IA) | ✅ | Release frees; Decline → probation |
 | Rapid Commit (option 14) | ✅ | v6 `rapid_commit` flag (default off) |
-| Status Codes (option 13) | ✅ | NoAddrsAvail / NoPrefixAvail / NoBinding / NotOnLink |
+| Status Codes (option 13) | ✅ | NoAddrsAvail / NoPrefixAvail / NoBinding / UseMulticast / NotOnLink (Confirm only) |
+| Unicast (§16, §18.4) | ✅ | Solicit, Confirm, Rebind and Information-request sent to a unicast address are dropped. Request, Renew, Release and Decline get UseMulticast, unless option 12 is configured for the link. Relayed messages are exempt |
 | Duplicate Address Detection | ✅ | Neighbor Solicitation (RFC 4861) when a raw socket + interface are available, else ICMPv6 echo; per-network `ping_check` |
-| RelayForw / RelayRepl (§19) | ✅ | `dora-core/server/relay.rs`; nested relays, link-address subnet select, Interface-ID echo |
+| RelayForw / RelayRepl (§19) | ✅ | `dora-core/server/relay.rs`; nested relays, Interface-ID echo. The innermost link-address that isn't zero selects the network (RFC 6221); stateful messages from a link without one get no answer. The server joins ff02::1:2 and ff05::1:3 |
 | IA_TA (temporary addresses) | ❌ | rarely used; out of scope |
 | Reconfigure | ❌ | requires Reconfigure Key auth; out of scope |
 
@@ -136,9 +251,143 @@ with the full Solicit/Request/Renew/Rebind/Confirm/Release/Decline lifecycle
 (RFC 8415), implemented in `plugins/leases-v6`, plus relay-agent support
 (RelayForw/RelayRepl). IA_TA and Reconfigure remain unimplemented.
 
-> Relay support depends on additions to the `usg-dhcproto` fork (a `RelayMessage`
-> constructor and a raw-bytes Relay-Message option), wired via `[patch.crates-io]`
-> to a local checkout until those land in a published release.
+### Which network a client is on
+
+| Message | Networks |
+| --- | --- |
+| Relayed, with a link-address | The network that contains the link-address. If one of the server's own interfaces has an address in it, also the others that interface has an address in |
+| Direct, or relayed with only zero link-addresses | Those the receiving interface has an address in, and those that list it under `interfaces` |
+| Direct, sent to a unicast address from an address that isn't link-local | As for a link-address, going by the source address |
+
+If networks are nested, an address belongs to the one with the longest prefix.
+`interfaces` on a network is for clients directly on that interface. Leave it out
+for networks behind relay agents: it doesn't join relayed links, and direct clients
+could get addresses of that network.
+
+### Known deviations (DHCPv6)
+
+#### Links and networks
+
+- **Several prefixes on one relayed link.** The config can't say that two networks
+  are on the same link if dora sees that link only through relay agents. The network
+  with the link-address counts as the link, and addresses of the other prefix are
+  withdrawn (lifetimes of 0) at Renew and Rebind. All relay agents on a link must use
+  link-addresses from the same prefix.
+- **Nested networks on different links.** On a link of the outer network, an address
+  of the inner one counts as on-link. A client that moves there keeps it, with
+  Confirm answered by Success, until its next Renew, which gets NoBinding.
+- **Networks that are only bound by `interfaces`.** For direct clients they can come
+  before the network the interface has an address in, since all are sorted by prefix.
+
+#### Messages
+
+- A Request for addresses that are not on the link gets other addresses, not
+  NotOnLink.
+- A Rebind for an address on the link that dora has no record of gets no answer, or
+  a Reply without that IA, instead of NoBinding.
+- IA_TA options are ignored without a status code.
+- Only the first 8 IA_NA and 8 IA_PD options of a message are handled, and 8 leases
+  in each. The rest are ignored without a status code.
+- Preference (7) and Server Unicast (12) can be configured, but are sent only if the
+  client asks for them, which clients must not do. So they have no effect on
+  conforming clients, except that option 12 makes dora accept unicast messages.
+- The limits of the timer options 32, 82 and 83 are not checked.
+- With an infinite preferred lifetime, T1 and T2 are finite.
+
+#### Addresses and transport
+
+- Addresses are assigned in ascending order, and reserved interface identifiers are
+  not skipped. Don't start a range at the first address of a subnet, which is the
+  subnet-router anycast address.
+- A Relay-reply goes to the port the relay agent sent from, not always to 547.
+- The source address and interface of replies are left to the routing table.
+- Neighbor Solicitations have no source link-layer address option, so a slow host
+  may not answer in time to be detected.
+- A DUID generated from a `server_id` section of type LLT or LL contains an IPv6
+  address instead of the hardware address. Clients treat it as opaque.
+
+---
+
+## Upgrading from 0.9.0
+
+Back up the database first. For `dora-embedded` see also
+[embedded.md](./embedded.md#upgrades-and-the-schema-version), for Kubernetes
+[kubernetes_deploy.md](./kubernetes_deploy.md#upgrading).
+
+### Before the upgrade
+
+- **Default router.** dora no longer announces itself as default router. In 0.9.0,
+  clients on a network the server has an address in got that address as router if
+  none was configured. Set option 3 wherever clients need a default route, or they
+  lose it at the next renewal.
+- **Options for clients without a parameter request list.** These clients, and BOOTP
+  clients, now get the configured ones of: subnet mask (1), router (3), DNS servers
+  (6), host name (12), domain name (15), broadcast address (28) and NTP servers
+  (42). BOOTP clients also get the other configured options from 1 to 18. Check that
+  the values suit them.
+- **Reservations.** Check for [one address reserved for two hardware
+  addresses](#reservations), where 0.9.0 answered both. For machines that boot from
+  the network, see
+  [Firmware and operating system on one machine](#firmware-and-operating-system-on-one-machine).
+- **DHCPv6 relay agents.** Check that every link-address is in a configured network.
+  Clients on other links get no answer; 0.9.0 used the network of the server's own
+  interface. Only an Information-request is still answered, with the global options
+  if there are any.
+- **Several DHCPv6 prefixes on one link.** Networks behind relay agents are not
+  joined by `interfaces`. See [Links and networks](#links-and-networks).
+- **DHCPv6 unicast.** Messages that clients send directly to a unicast address are
+  no longer served, unless option 12 is configured. Relay agents may use unicast.
+
+### What changes for clients
+
+- **Reserved addresses are leases now.** They appear in the lease list, survive a
+  restart and are given to one client at a time. A client that already uses its
+  reserved address gets a stored lease at its next renewal. If another client holds a
+  lease of the address then, the reserved client is served from the pool until that
+  lease has ended.
+- **DNS.** With DDNS configured, clients with a reservation are now registered too
+  (not BOOTP clients).
+- **DHCPv6 server identifier.** Without `server_id` in the config and without a
+  `server_id` file, 0.9.0 generated a new one at each start. It changes one last time
+  with the upgrade, then stays the same and is shared by all servers of the database.
+  As after a restart of 0.9.0, a Renew with the old identifier gets no answer, and
+  the client goes on to Rebind. A configured or saved identifier doesn't change.
+- **Withdrawn DHCPv6 leases.** Addresses outside every configured subnet of the
+  client's link, and prefixes outside its `pd_pools`, are returned with lifetimes of
+  0 at the next Renew or Rebind, so clients stop using them at once. This includes a
+  second prefix on a relayed link. Bring the config up to date with the addresses in
+  use before you upgrade.
+- **DHCID records.** Names of clients whose client identifier contains a DUID are
+  converted at the next renewal. Machines cloned from one image can have the same
+  DUID; if they also use the same host name, they now take the DNS name from each
+  other. See [ddns.md](./ddns.md#names-and-clients).
+
+### While 0.9.0 and the new version run side by side
+
+`dora-migrate` adds one column, and running 0.9.0 servers go on working. Keep this
+time short:
+
+- **Replace every 0.9.0 DHCPv4 server.** 0.9.0 answers clients with a reservation
+  without looking at the leases, so that only one client has a reserved address is
+  certain once the last one is gone.
+- A 0.9.0 pod that is created after the migration doesn't start: its `dora-migrate`
+  refuses a database with a migration it doesn't know. 0.9.0 servers that already
+  have their pod can restart. How to go back to 0.9.0 is in
+  [deploy/README.md](../deploy/README.md#rolling-back-to-090).
+- `dora-v6` doesn't start before the migration has run.
+- A RELEASE that reaches a 0.9.0 server doesn't free an address that is reserved on
+  `chaddr` without a class, on option 61 or on option 82. With option 82, a device
+  that replaces the client on that port gets a pool address until the lease ends.
+- A client that got its option 82 reservation from 0.9.0 can renew without the option
+  only after it has got a lease through the relay agent from a new server. Until then
+  it gets a NAK, as in 0.9.0.
+- If you remove a reservation on `chaddr` without a class or on option 82, 0.9.0
+  servers refuse its client until a new server has renewed the lease.
+- Create a second reservation on another value of the same option only when all
+  servers are replaced: 0.9.0 uses just one of them.
+- A 0.9.0 server can't update or remove a DNS name whose DHCID record a new server
+  has written for a client identifier with a DUID. It logs an error, and the name
+  keeps its address.
 
 ---
 

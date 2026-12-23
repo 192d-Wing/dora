@@ -42,11 +42,11 @@ jobs:
       image: ${{ steps.filter.outputs.image }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Filter paths
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             image:
@@ -65,16 +65,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@beta
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # beta
+        with:
+          toolchain: beta
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run cargo check
         run: cargo check --all-features
+
+      # the storage trait and the runtime bootstrap must build with no
+      # backend selected (what a non-Postgres binary links against)
+      - name: Check feature-gated builds
+        run: |
+          cargo check -p ip-manager --no-default-features
+          cargo check -p ip-manager --no-default-features --features redb
+          cargo check -p dora-runtime --no-default-features
 
   test:
     name: Test Suite
@@ -85,7 +95,7 @@ jobs:
     # committed sqlx-data.json; only the running tests need this service.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_USER: dora
           POSTGRES_PASSWORD: dora
@@ -101,16 +111,20 @@ jobs:
       DATABASE_URL: postgres://dora:dora@localhost:5432/dora
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # stable
+        with:
+          toolchain: stable
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # nextest
+        with:
+          tool: nextest
 
       - name: Allow ICMP socket creation
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
@@ -129,17 +143,73 @@ jobs:
       - name: Run doctests
         run: cargo test --all-features --workspace --exclude register_derive_impl --doc
 
+  # The embedded redb backend needs no external service: run its conformance
+  # suite with only that feature enabled, with no Postgres around, to prove
+  # the store (and the plugin/API tests that use `ip_manager::testing`) are
+  # self-contained.
+  redb:
+    name: redb backend (no Postgres)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # stable
+        with:
+          toolchain: stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # nextest
+        with:
+          tool: nextest
+
+      - name: Allow ICMP socket creation
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+
+      - name: Run redb conformance suite
+        run: cargo nextest run -p ip-manager --no-default-features --features redb
+
+      # dora-embedded must not link sqlx when built on its own (feature
+      # unification only kicks in for workspace-wide invocations)
+      - name: Build dora-embedded without sqlx
+        run: |
+          cargo build -p embedded --bin dora-embedded
+          if cargo tree -p embedded -e normal -i sqlx >/dev/null 2>&1; then
+            echo "::error::sqlx is linked into dora-embedded"; exit 1
+          fi
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # nextest
+        with:
+          tool: cargo-audit
+
+      # exceptions, with reasons, are in .cargo/audit.toml
+      - name: Run cargo audit
+        run: cargo audit
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # rustfmt does not compile the crate, so no build cache is needed here.
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # stable
         with:
+          toolchain: stable
           components: rustfmt
 
       - name: Run cargo fmt
@@ -150,28 +220,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # stable
         with:
+          toolchain: stable
           components: clippy
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run cargo clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+      # on its own, the embedded binary resolves ip-manager with redb only
+      - name: Run cargo clippy (dora-embedded standalone)
+        run: cargo clippy -p embedded --all-targets -- -D warnings
 
   openapi:
     name: OpenAPI validate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
 
@@ -189,7 +264,7 @@ jobs:
     # same service and DATABASE_URL.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
         env:
           POSTGRES_USER: dora
           POSTGRES_PASSWORD: dora
@@ -206,21 +281,26 @@ jobs:
       DATABASE_URL: postgres://dora:dora@localhost:5432/dora
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1dfa1d84cb685b345c08c8bb875473522ce83b1f # stable
         with:
+          toolchain: stable
           components: llvm-tools-preview
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # cargo-llvm-cov
+        with:
+          tool: cargo-llvm-cov
 
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@43c8d7be833b07f6d7fd3db4af035ffd154242c4 # nextest
+        with:
+          tool: nextest
 
       - name: Allow ICMP socket creation
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
@@ -244,7 +324,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path lcov.info
 
       - name: Coveralls upload
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path-to-lcov: lcov.info
@@ -269,7 +349,7 @@ jobs:
       fail-fast: false
       matrix:
         # one single-binary image per service, built for each architecture
-        service: [v4, v6, api, migrate]
+        service: [v4, v6, api, migrate, embedded]
         platform: [linux/amd64, linux/arm64]
         # attach the arch label + native runner to each platform
         include:
@@ -281,14 +361,14 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Iron Bank
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: registry1.dso.mil
           username: ${{ secrets.REPO1_USER }}
@@ -302,7 +382,7 @@ jobs:
       # incremental state, falling back to the most recent prior cache.
       - name: Cache Rust build artifacts
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             buildkit-cache/cargo-registry
@@ -313,7 +393,7 @@ jobs:
             buildkit-rust-${{ matrix.arch }}-
 
       - name: Inject build cache into BuildKit
-        uses: reproducible-containers/buildkit-cache-dance@v3.4.0
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
         with:
           builder: ${{ steps.buildx.outputs.name }}
           cache-map: |
@@ -324,7 +404,7 @@ jobs:
             }
 
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: infra-build/Containerfile

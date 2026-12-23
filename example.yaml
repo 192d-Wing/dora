@@ -1,5 +1,20 @@
 # dora configuration. DHCPv4 settings live under "v4:" and DHCPv6 under "v6:".
 
+# Forensic/legal logging (optional). Produces compliance-grade audit logs of
+# every DHCP lease lifecycle event. Each log entry is self-contained and
+# includes: timestamp, message type, client MAC/DUID, assigned IP, lease
+# duration, relay info, and hostname.
+#
+# Events are emitted to the "forensic_log" tracing target. To write them to a
+# dedicated file with daily rotation, set the DORA_FORENSIC_LOG_PATH environment
+# variable (e.g. DORA_FORENSIC_LOG_PATH=/var/log/dora/forensic.log). When the
+# env var is unset, forensic events go to the main log output.
+#
+# forensic_log:
+#     enabled: true
+#     # Log format: "json" (default, machine-parseable) or "text" (human-readable)
+#     format: json
+
 v4:
     # (default false) Normally, client id is determined by (opt 61) client identifier option,
     # or the DHCP header field `chaddr`. Sometimes, we want to configure
@@ -8,16 +23,30 @@ v4:
     #
     # chaddr_only: false
     #
-    # (default true) enable/disable BOOTP support. Dora supports only RFC1497. BOOTP clients
+    # (default false) enable/disable BOOTP support, including reservations for BOOTP clients.
+    # BOOTP leases are kept for about 9 years, so enable it only if you have BOOTP clients. Dora supports only RFC1497. BOOTP clients
     # will be assigned an IP based on their chaddr, they don't have client-ids.
-    # The `lease_time` property of a reservation will be ignored
+    # The `lease_time` property of a reservation is not sent to a BOOTP client. If the reservation matches on
+    # `chaddr` or on option 61 it is ignored and the client keeps the address. Otherwise it keeps the address only
+    # for that time after each boot: then another client that matches the reservation can get it, even if the first
+    # one still uses it. So match BOOTP clients on `chaddr` without a `class`, or set a long `lease_time`. With a `class`
+    # the address belongs to one client identifier: if boot firmware gets it with BOOTP, an operating system that
+    # sends option 61 doesn't, until the lease is released through the management API.
     #
     # bootp_enable: true
     #
-    # (default false) enable/disable rapid commit RFC4093. If enabled, and a message is received with the
+    # (default false) enable/disable rapid commit RFC4039. If enabled, and a message is received with the
     # rapid commit option, then dora will attempt a 1-step lease instead of 2.
     #
     # rapid_commit: false
+    #
+    # (default: any) The relay agents to answer, as subnets that `giaddr` must be in.
+    # Replies to a relayed message go to `giaddr`, which the sender can choose freely,
+    # so list your relays if others can reach the server.
+    #
+    # allowed_relays:
+    #     - 10.0.0.1/32
+    #     - 10.1.0.0/24
     #
     # (default off) The DHCP flood attack protection enables the DHCP device to detect DHCP
     # flood attacks according to the DHCP packet rate threshold on a per-MAC basis.
@@ -42,6 +71,29 @@ v4:
     #
     # interfaces:
     #   - enp6s0
+    #
+    # Global options (optional). These are applied to every network, range and
+    # reservation as the lowest-priority layer. Any option set at a more specific
+    # level (a referenced `policy`, a network's `options`, or a range/reservation's
+    # `options`) overrides the same option code here.
+    #
+    # options:
+    #     values:
+    #         domain_name_servers:
+    #             type: ip
+    #             value: [9.9.9.9]
+    #
+    # Policies (optional): named, reusable option-sets. Reference one by name with
+    # a `policy:` key on a network, range, or reservation to apply its options.
+    # A policy's options sit above global but below anything set at the level that
+    # references it. See sample/config_v4_policies.yaml for a worked example.
+    #
+    # policies:
+    #     corp:
+    #         values:
+    #             domain_name:
+    #                 type: domain
+    #                 value: corp.example
     #
     networks:
         192.168.5.0/24:
@@ -129,7 +181,7 @@ v4:
                             1: # subnet mask (if not specified, comes from `interfaces`)
                                 type: ip
                                 value: 255.255.255.0
-                            3: # router (if not specified, will come from `interfaces`)
+                            3: # router (if not specified, none is sent)
                                 type: ip
                                 value:
                                     - 192.168.5.1
@@ -137,7 +189,7 @@ v4:
                                 type: ip
                                 value:
                                     - 8.8.8.8
-                            28: # broadcast addr (if not specified, comes from `interfaces`)
+                            28: # broadcast addr (if not specified but requested, comes from `interfaces`)
                                type: ip
                                value: 192.168.5.255
                     # you can add exceptions each range
@@ -181,6 +233,8 @@ v4:
     
                     # Reservations are supported based on `chaddr`, or `options`. Currently, only a single
                     # options may be specified for a match. There is no AND/OR logic for matching on options.
+                    # The address goes to one client at a time. What that means for option 82, for a `class` and for
+                    # machines that boot from the network is in docs/rfc_compliance.md, "Reservations".
                     match:
                         chaddr: f8:1a:67:1f:c9:7d
                         # OR match using an option
@@ -199,6 +253,9 @@ v4:
     #
     # Example Client Classifier
     #
+    # A class named DROP drops the packets it matches, and malformed ones it can't be evaluated for. Clients
+    # choose what they send, so classes sort clients but don't keep any out: the others never match a
+    # packet they can't be evaluated for. An absent option counts as empty and equals nothing.
     # We define in the dora config a client_classes section, where each class has a predicate whose syntax
     # is identical to Kea's expression syntax. At least initially, all client classes will be evaluated when a packet is received.
     # The classes will be evaluated in topological order, according to their dependencies. Option precedence will still be
@@ -233,12 +290,12 @@ v4:
     #    - Dora uses subnet selection logic to determine which top level network
     #       a given message should get its IP from (giaddr/ iaddr and opts like subnet select & relay agent info).
     #    - Dora checks to see if any static IP reservations exist with matching client classes, if so it uses that reservation,
-    #       potentially with option/config data from the client class. Precedence for option data goes to the reservation
-    #       over any client class data.
+    #       potentially with option/config data from the client class. Precedence for option data goes to the client class
+    #       over the reservation data.
     #    - Dora iterates ranges in the network and if any client class is defined for the range, it checks
     #       to see that the packet evaluated a match for that client class-- i.e. the packet’s matching classes
     #       must contain the range’s class if it exists. Range precedence is set by index in the range list.
-    #       Precedence for option data goes to the range over any client class option data.
+    #       Precedence for option data goes to the client class over any range option data.
     #    - If, during iterating through ranges, there are classless ranges, we attempt to assign an IP
     #       from the classless range. If the packet has classes associated with it, it may get
     #       option data from those classes, but it can still have an IP assigned from a classless range.
@@ -309,7 +366,7 @@ v4:
     #
     #   Attaching `my_vendor_class` to a range/reservation will provide the defined opt 43 vendor options.
     client_classes:
-        # only v4 supported at the moment
+        # only v4 lives here; v6 client classes live under `v6.client_classes`
         v4:
             -
               # class name
@@ -344,13 +401,14 @@ v4:
         # map of tsig keys. DNS servers reference these by name
         tsig_keys:
             key_foo:
-              algorithm: "hmac-sha1"
+              # hmac-sha512 or hmac-sha384. hmac-sha256 works too, hmac-sha1 and hmac-md5 don't
+              algorithm: "hmac-sha512"
               # b64 key data
               data: "<keydata>"
 
 # DHCPv6
-# v6 support is largely experimental and unfinished. There is some early support for
-# responding to INFOREQ.
+# Addresses (IA_NA), prefix delegation (IA_PD) and stateless configuration are supported.
+# docs/rfc_compliance.md lists what is missing.
 v6:
     # optional, interfaces to bind
     # interfaces:
@@ -358,7 +416,10 @@ v6:
     # optional (default false). Honor the Rapid Commit option (14): answer a
     # Solicit that carries it with a committing Reply instead of Advertise.
     rapid_commit: false
-    # Optional, if server_id is not specified, we will generate an server identifer or use previous generated server identifier(if exists). Addtionally, if all settings are the same as previous settings, we will also use previous generated server identifier.
+    # Optional. If server_id is not specified, the one in /var/lib/dora/server_id is used if that file exists. If not, one is
+    # generated at the first start and kept in the database, where every server finds the same one.
+    # If it is specified, what you leave out is generated and kept in the file at `path`, as long as the settings stay the same.
+    # So if that file doesn't survive a restart, e.g. in a container without a volume, leave server_id out or give every field.
     server_id:
         type: LLT # LLT (default) | LL | EN | UUID
         identifier: fe80::c981:b769:461a:bfb4 # Optional, set blank or remove to auto-generate link-layer address. For LLT and LL, it must be a valid link-layer address.
@@ -367,7 +428,9 @@ v6:
         #enterprise_id: 1 # Optional, set blank or remove to auto-generate enterprise id. For EN, it must be a valid u32 enterprise id
         persist: true # Optional, default value is true. set false to generate a new DUID every time the server is restarted.
         path: ./server_id # optional. default is /var/lib/dora/server_id
-    # global options (optional)
+    # global options (optional): applied to every network unless the network
+    # (or its referenced `policy`) sets the same option code. NOTE: per-range and
+    # per-pd_pool options are not applied on the v6 response path.
     options:
         values:
             # dns
@@ -376,20 +439,48 @@ v6:
                 value:
                     - 2001:db8::1
                     - 2001:db8::2
+    # policies (optional): named, reusable v6 option-sets. Reference one by name
+    # with a `policy:` key on a network. A policy's options sit above global but
+    # below the network's own `options`. See sample/config_v6_policies.yaml for a
+    # worked example.
+    #
+    # policies:
+    #     corp:
+    #         values:
+    #             23:
+    #                 type: ip_list
+    #                 value:
+    #                     - 2001:db8::53
+    # DHCPv6 client classes (optional). Only the protocol-agnostic subset of the
+    # assert language is supported: option[code], member(...),
+    # substring/concat/hexstring, equality, exists (v4-only header atoms like
+    # pkt4.mac / relay4[..] are rejected). v6 option codes are numeric only.
+    # Matched-class options take priority over range/network/policy/global config.
+    # See sample/config_v6_client_classes.yaml for a worked example.
+    #
+    # client_classes:
+    #     - name: has_vendor
+    #       assert: "option[16].exists"
+    #       options:
+    #             values:
+    #                 23:
+    #                     type: ip_list
+    #                     value: [ 2001:db8::abcd ]
     # optional
     networks:
         # subnet selection:
-        # we will attempt to match first the IP of the `interfaces` field below to determine
-        # which subnet to apply, if none is specified we will use the link-local, then the global IP
-        # of the interface we received the message on.
-        # (this method should be double checked, I'm not sure it's correct)
+        # A relayed message belongs to the network that contains the link-address of the relay agent. If there is
+        # none, the client gets no address. A message sent directly belongs to the networks that the receiving
+        # interface has an address in, and to those that list it under `interfaces` below.
+        # Of nested networks, the one with the longest prefix counts for an address.
         #
         # https://kea.readthedocs.io/en/kea-1.6.0/arm/dhcp6-srv.html#dhcp6-config-subnets
         # https://datatracker.ietf.org/doc/html/rfc8415#section-13.1
         # https://techhub.hpe.com/eginfolib/networking/docs/switches/5130ei/5200-3942_l3-ip-svcs_cg/content/483572577.htm
         #
         2001:db8:1::/64: # https://en.wikipedia.org/wiki/IPv6_address#Documentation
-            # optional - what interfaces we will apply to this network
+            # optional - interfaces whose directly connected clients are on this network, if the interface has no
+            # address in it. Leave it out for networks behind relay agents: direct clients could get their addresses.
             interfaces:
                 # - enp6s0
             config:

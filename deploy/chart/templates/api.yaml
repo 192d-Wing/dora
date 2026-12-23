@@ -1,0 +1,131 @@
+{{- if not (or .Values.api.tls.secretName .Values.api.allowPlaintext) -}}
+{{- fail "the management API would send its bearer token unencrypted: set api.tls.secretName, or accept that with api.allowPlaintext=true" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usg-dora-api
+  namespace: {{ .Release.Namespace }}
+  labels: &labels
+    {{- include "dora.labels" . | nindent 4 }}
+    app.kubernetes.io/name: usg-dora-api
+    app.kubernetes.io/component: api
+    dora.io/workload: usg-dora-api
+spec:
+  replicas: {{ .Values.replicas.api }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: usg-dora-api
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      automountServiceAccountToken: false
+      # lets the unprivileged user read the mounted Secrets
+      securityContext:
+        fsGroup: 65532
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: usg-dora-api
+                topologyKey: kubernetes.io/hostname
+      initContainers:
+        {{- include "dora.initMigrate" . | nindent 8 }}
+      containers:
+        - name: dora
+          image: {{ include "dora.image" (dict "root" . "image" .Values.image.api) }}
+          {{- include "dora.unprivilegedSecurityContext" . | nindent 10 }}
+          args:
+            - "-c"
+            - "/etc/dora/config.yaml"
+            - "--external-api"
+            - "0.0.0.0:3333"
+            {{- if .Values.api.tls.secretName }}
+            - "--external-api-tls-cert"
+            - "/etc/dora-api-tls/tls.crt"
+            - "--external-api-tls-key"
+            - "/etc/dora-api-tls/tls.key"
+            {{- if .Values.api.tls.clientCa }}
+            - "--external-api-tls-client-ca"
+            - "/etc/dora-api-tls/ca.crt"
+            {{- end }}
+            {{- end }}
+          env:
+            {{- include "dora.envCommon" . | nindent 12 }}
+            - name: DORA_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dora-api
+                  key: token
+          ports:
+            - name: http
+              containerPort: 3333
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/dora
+              readOnly: true
+            {{- with include "dora.dbCaMount" . }}{{ . | trim | nindent 12 }}{{ end }}
+            {{- if .Values.api.tls.secretName }}
+            - name: api-tls
+              mountPath: /etc/dora-api-tls
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+              {{- if .Values.api.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+              {{- if .Values.api.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources.api | nindent 12 }}
+      volumes:
+        - name: config
+          secret:
+            secretName: dora-config
+            defaultMode: 0440
+        {{- with include "dora.dbCaVolume" . }}{{ . | trim | nindent 8 }}{{ end }}
+        {{- if .Values.api.tls.secretName }}
+        - name: api-tls
+          secret:
+            secretName: {{ .Values.api.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usg-dora-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dora.labels" . | nindent 4 }}
+    app.kubernetes.io/name: usg-dora-api
+    dora.io/lb-pool: site-local
+  annotations:
+    io.cilium/lb-ipam-ips: {{ .Values.vips.api | quote }}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: usg-dora-api
+  ports:
+    - name: http
+      port: 3333
+      targetPort: http
+      protocol: TCP

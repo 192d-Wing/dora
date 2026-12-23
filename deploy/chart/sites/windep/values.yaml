@@ -1,0 +1,19 @@
+site: windep
+
+vips:
+    ipv4: "203.0.113.10"
+    ipv6: "2001:db8:a11::10"
+    api: "10.201.0.10"
+
+bgp:
+    advertiseLabel: k3s-pod-cidrs
+
+db:
+    # password: required, pass it with --set-file db.password=<file>
+    storageClass: local-path
+    # TODO: create a certificate Secret and set tls.secretName instead
+    allowPlaintext: true
+
+api:
+    # TODO: create a certificate Secret and set tls.secretName instead
+    allowPlaintext: true

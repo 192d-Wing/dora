@@ -6,6 +6,9 @@ pub mod cli {
     /// default dhcpv6 multicast group
     pub static ALL_DHCP_RELAY_AGENTS_AND_SERVERS: Ipv6Addr =
         Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+    /// dhcpv6 multicast group of all servers in the site, where relay agents send
+    /// to by default (RFC 8415 §7.1, §19)
+    pub static ALL_DHCP_SERVERS: Ipv6Addr = Ipv6Addr::new(0xff05, 0, 0, 0, 0, 0, 1, 3);
     // pub static ALL_ROUTERS_MULTICAST: &str = "[ff01::2]";
     // pub static ALL_NODES_MULTICAST: &str = "[ff01::1]";
     /// Default dhcpv4 addr
@@ -40,6 +43,9 @@ pub mod cli {
     /// default database connection string (Postgres). Override in production via
     /// `--database-url` / `DATABASE_URL` (e.g. `postgres://usg-dora-db/dora`).
     pub const DEFAULT_DATABASE_URL: &str = "postgres://dora:dora@localhost/dora";
+    /// default store for the single-process `dora-embedded` binary: an embedded
+    /// redb file (`redb:///abs/path`, three slashes).
+    pub const DEFAULT_EMBEDDED_DATABASE_URL: &str = "redb:///var/lib/dora/dora.redb";
     /// default dora id
     pub const DEFAULT_DORA_ID: &str = "dora_id";
     /// default log level. Can use this argument or DORA_LOG env var
@@ -51,12 +57,22 @@ pub mod cli {
         time::Duration,
     };
 
-    pub use clap::Parser;
+    pub use clap::{CommandFactory, FromArgMatches, Parser};
     use dhcproto::{v4, v6};
+
+    /// Load `.env` from the current directory into the environment, without
+    /// overriding variables that are already set.
+    ///
+    /// Parent directories are not searched: the file can switch off the
+    /// management API's authentication, and a parent (`/tmp`, say) may be
+    /// writable by others.
+    pub fn load_dotenv() -> Result<(), dotenvy::Error> {
+        dotenvy::from_path(".env")
+    }
 
     #[derive(Parser, Debug, Clone, PartialEq, Eq)]
     #[clap(author, name = "dora", bin_name = "dora", about, long_about = None)]
-    /// parses from cli & environment var. dora will load `.env` in the same dir as the binary as well
+    /// parses from cli & environment var. Each binary calls [`load_dotenv`] first.
     pub struct Config {
         /// path to dora's config
         #[clap(
@@ -112,10 +128,11 @@ pub mod cli {
         /// set the log level. All valid RUST_LOG arguments are accepted
         #[clap(long, env, value_parser, default_value = DEFAULT_DORA_LOG)]
         pub dora_log: String,
-        /// Postgres connection string for the lease/state store, e.g.
-        /// `postgres://user:pass@host:5432/dbname`. dora runs the embedded
-        /// migrations against it on startup.
-        #[clap(short, env, value_parser, default_value = DEFAULT_DATABASE_URL)]
+        /// Lease/state store URL. The scheme selects the backend:
+        /// `postgres://user:pass@host:5432/dbname` for the split services
+        /// (schema applied by `dora-migrate`), or `redb:///abs/path/dora.redb`
+        /// for the single-process `dora-embedded` binary.
+        #[clap(short, long, env, value_parser, default_value = DEFAULT_DATABASE_URL)]
         pub database_url: String,
     }
 
@@ -135,12 +152,28 @@ pub mod cli {
             self.v6_addr.port() == v6::SERVER_PORT
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn database_url_short_and_long_flags() {
+            let short = Config::try_parse_from(["dora", "-d", "redb:///tmp/a.redb"]).unwrap();
+            assert_eq!(short.database_url, "redb:///tmp/a.redb");
+            let long =
+                Config::try_parse_from(["dora", "--database-url", "postgres://u@h/d"]).unwrap();
+            assert_eq!(long.database_url, "postgres://u@h/d");
+            // (no default assertion: CI exports DATABASE_URL, which clap picks up)
+        }
+    }
 }
 
 pub mod trace {
     //! tracing configuration
     use anyhow::Result;
     use tracing_subscriber::{
+        Layer,
         filter::EnvFilter,
         fmt::{
             self,
@@ -150,7 +183,7 @@ pub mod trace {
         util::SubscriberInitExt,
     };
 
-    use std::str;
+    use std::{path::Path, str};
 
     use crate::env::parse_var_with_err;
 
@@ -162,6 +195,26 @@ pub mod trace {
     pub struct Config {
         /// formatting to apply to logs
         pub log_frmt: String,
+    }
+
+    fn forensic_layer<S>() -> Option<impl Layer<S>>
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        let path_str = std::env::var("DORA_FORENSIC_LOG_PATH").ok()?;
+        let path = Path::new(&path_str);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let filename = path
+            .file_name()
+            .unwrap_or(std::ffi::OsStr::new("forensic.log"));
+        let file_appender = tracing_appender::rolling::daily(dir, filename);
+        let filter = EnvFilter::new("forensic_log=info");
+        Some(
+            fmt::layer()
+                .json()
+                .with_writer(file_appender)
+                .with_filter(filter),
+        )
     }
 
     impl Config {
@@ -179,6 +232,7 @@ pub mod trace {
                     tracing_subscriber::registry()
                         .with(filter)
                         .with(fmt::layer().json())
+                        .with(forensic_layer())
                         .init();
                 }
                 "pretty" => {
@@ -191,12 +245,14 @@ pub mod trace {
                                 )
                                 .fmt_fields(PrettyFields::new()),
                         )
+                        .with(forensic_layer())
                         .init();
                 }
                 _ => {
                     tracing_subscriber::registry()
                         .with(filter)
                         .with(fmt::layer())
+                        .with(forensic_layer())
                         .init();
                 }
             }

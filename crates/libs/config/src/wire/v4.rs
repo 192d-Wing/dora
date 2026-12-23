@@ -77,6 +77,17 @@ pub struct Config {
     pub bootp_enable: bool,
     #[serde(default = "default_rapid_commit")]
     pub rapid_commit: bool,
+    /// relay agents (`giaddr`) to answer; any if absent
+    #[serde(default)]
+    pub allowed_relays: Option<Vec<Ipv4Net>>,
+    /// global DHCPv4 options: applied to every network/range/reservation unless
+    /// a more specific level sets the same option code.
+    #[serde(default)]
+    pub options: Option<Options>,
+    /// named, reusable option-sets ("policies"). Reference one by name via the
+    /// `policy` key on a network, range, or reservation to apply its options.
+    #[serde(default)]
+    pub policies: HashMap<String, Options>,
     #[serde(default)]
     pub networks: HashMap<Ipv4Net, Net>,
     pub client_classes: Option<ClientClasses>,
@@ -92,6 +103,9 @@ impl Default for Config {
             cache_threshold: default_cache_threshold(),
             bootp_enable: default_bootp_enable(),
             rapid_commit: default_rapid_commit(),
+            allowed_relays: None,
+            options: None,
+            policies: HashMap::new(),
             networks: HashMap::new(),
             client_classes: None,
             ddns: None,
@@ -102,6 +116,15 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Net {
     pub server_id: Option<Ipv4Addr>,
+    /// network-level options: applied to every range/reservation in this network
+    /// unless the range/reservation sets the same option code. Overrides the
+    /// referenced `policy` and global options.
+    #[serde(default)]
+    pub options: Option<Options>,
+    /// name of a policy (see [`Config::policies`]) whose options apply to this
+    /// network. Overridden by `options` set at any level within the network.
+    #[serde(default)]
+    pub policy: Option<String>,
     #[serde(default)]
     pub ranges: Vec<IpRange>,
     #[serde(default)]
@@ -129,7 +152,12 @@ pub struct IpRange {
     // RangeInclusive includes `start`/`end` so flatten will parse those fields
     #[serde(flatten)]
     pub range: RangeInclusive<Ipv4Addr>,
+    #[serde(default)]
     pub options: Options,
+    /// name of a policy (see [`Config::policies`]) whose options apply to this
+    /// range. Overridden by this range's own `options`.
+    #[serde(default)]
+    pub policy: Option<String>,
     #[serde(default)]
     pub config: NetworkConfig,
     #[serde(default)]
@@ -170,6 +198,10 @@ impl From<Options> for DhcpOptions {
 pub struct ReservedIp {
     pub ip: Ipv4Addr,
     pub options: Options,
+    /// name of a policy (see [`Config::policies`]) whose options apply to this
+    /// reservation. Overridden by this reservation's own `options`.
+    #[serde(default)]
+    pub policy: Option<String>,
     #[serde(rename = "match")]
     pub condition: Condition,
     #[serde(default)]
@@ -181,6 +213,18 @@ pub struct ReservedIp {
 pub enum Condition {
     Mac(MacAddr),
     Options(Options),
+}
+
+impl Condition {
+    /// The option this matches on, if it isn't a hardware address.
+    // TODO: we only support matching on a single option currently.
+    // A reservation can match on chaddr OR a single option value.
+    pub fn match_option(&self) -> Option<&DhcpOption> {
+        match self {
+            Condition::Mac(_) => None,
+            Condition::Options(opts) => opts.values.0.iter().next().map(|(_, opt)| opt),
+        }
+    }
 }
 
 // The `match` wire form is a single-key map: `chaddr: <mac>` or
@@ -642,11 +686,21 @@ pub mod ddns {
         pub ip: SocketAddr,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
     pub struct TsigKey {
         #[serde(with = "tsig_algo")]
         pub algorithm: TsigAlgorithm,
         pub data: String,
+    }
+
+    // the config is logged at debug level; the key must not be
+    impl std::fmt::Debug for TsigKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TsigKey")
+                .field("algorithm", &self.algorithm)
+                .field("data", &"<redacted>")
+                .finish()
+        }
     }
 
     mod tsig_algo {
