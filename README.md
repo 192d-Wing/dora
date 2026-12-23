@@ -2,7 +2,7 @@
 
 ![](dora.jpg)
 
-`dora` is a DHCP server written in Rust using tokio. It is built on the [`dhcproto`](https://github.com/bluecatengineering/dhcproto) library. Lease and management state is stored in **PostgreSQL** (split services) or in an **embedded [redb](https://github.com/cberner/redb) file** (`dora-embedded`, for routers and other single hosts — see [docs/embedded.md](./docs/embedded.md)). The goal of `dora` is to provide a complete, performant, and correct implementation of DHCPv4, and eventually DHCPv6. Dora supports duplicate address detection, ping, binding multiple interfaces, static addresses, client classes, DDNS (**new!**), metrics and leases HTTP API [see example.yaml for all options](./example.yaml).
+`dora` is a DHCP server written in Rust using tokio. It is built on the [`dhcproto`](https://github.com/bluecatengineering/dhcproto) library. Lease and management state is stored in **PostgreSQL** (split services) or in an **embedded [redb](https://github.com/cberner/redb) file** (`dora-embedded`, for routers and other single hosts — see [docs/embedded.md](./docs/embedded.md)). The goal of `dora` is to provide a complete, performant, and correct implementation of DHCPv4 and DHCPv6; [docs/rfc_compliance.md](./docs/rfc_compliance.md) lists what is implemented and where it deviates from the RFCs. Dora supports duplicate address detection, ping, binding multiple interfaces, static addresses, client classes, DDNS (**new!**), metrics and leases HTTP API [see example.yaml for all options](./example.yaml).
 
 It is, however, in development and may contain bugs. We hope to build a community around this project. To that end, PRs, issues, and constructive comments are welcome.
 
@@ -70,6 +70,8 @@ cargo run --bin dora-v4 -- --help
 [To build and run dora in docker see docs/docker.md](./docs/docker.md)
 
 [To deploy dora on Kubernetes/K3s with Cilium see docs/kubernetes_deploy.md](./docs/kubernetes_deploy.md)
+
+[Before you upgrade from 0.9.0 see docs/rfc_compliance.md](./docs/rfc_compliance.md#upgrading-from-090)
 
 `dora` requires a config file to start. See [example.yaml](./example.yaml) for all available options.
 
@@ -252,15 +254,18 @@ Every response carries an `X-Request-ID` header; errors use the envelope
 
 ### RFCs implemented in dora
 
+Some only in part, see [docs/rfc_compliance.md](./docs/rfc_compliance.md).
+
 #### v4
 
+-   [v4 RFC951](https://datatracker.ietf.org/doc/html/rfc951) and [RFC1542](https://datatracker.ietf.org/doc/html/rfc1542) (BOOTP)
 -   [v4 RFC1497](https://datatracker.ietf.org/doc/html/rfc1497)
 -   [v4 RFC2131](https://datatracker.ietf.org/doc/html/rfc2131)
 -   [v4 RFC2132](https://datatracker.ietf.org/doc/html/rfc2132)
 -   [v4 RFC3011](https://datatracker.ietf.org/doc/html/rfc3011)
 -   [v4 RFC3527](https://datatracker.ietf.org/doc/html/rfc3527)
 -   [v4 RFC4578](https://datatracker.ietf.org/doc/html/rfc4578)
--   [v4 RFC4093](https://datatracker.ietf.org/doc/html/rfc4093)
+-   [v4 RFC4039](https://datatracker.ietf.org/doc/html/rfc4039)
 -   [v4 RFC6842](https://datatracker.ietf.org/doc/html/rfc6842)
 -   [v4 RFC3046](https://datatracker.ietf.org/doc/html/rfc3046)
 -   [v4 RFC5107](https://datatracker.ietf.org/doc/html/rfc5107)
@@ -272,6 +277,7 @@ Every response carries an `X-Request-ID` header; errors use the envelope
 
 #### v6
 
+-   [v6 RFC8415](https://datatracker.ietf.org/doc/html/rfc8415) (IA_NA, IA_PD, relay agents)
 -   [v6 RFC3736](https://www.rfc-editor.org/rfc/rfc3736.html)
 
 ## Performance
@@ -309,4 +315,4 @@ See [PI setup](./docs/pi_setup.md)
 
 If you find a bug, or see something that doesn't look right, please open an issue and let us know. We welcome any and all constructive feedback.
 
-We're still actively working on this. Some of the things we'd like to add in the future include: DDNS updates, stateful DHCPv6, HA & Client classification.
+We're still actively working on this. What is missing or simplified is listed in [docs/rfc_compliance.md](./docs/rfc_compliance.md).

@@ -42,6 +42,9 @@ impl DhcpConfig {
     pub fn v6(&self) -> &v6::Config {
         self.v4.v6().unwrap() // v6 existence checked before starting plugins
     }
+    pub fn v6_mut(&mut self) -> Option<&mut v6::Config> {
+        self.v4.v6_mut()
+    }
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

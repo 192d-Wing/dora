@@ -99,7 +99,13 @@ For production, manage the password out of band (SealedSecrets / External Secret
 Edit the site config file at `deploy/chart/sites/<site>/config.yaml` to describe
 your networks, ranges, and options. Keep `interfaces:` naming an interface that
 exists in the pod (default `eth0`); DHCP arrives relayed, and dora selects the
-network from the relay, not the receiving NIC.
+network from the relay, not the receiving NIC. Leave `interfaces` out of the
+individual networks under `v6.networks`: there it is for clients directly on that
+interface.
+
+Leave `v6.server_id` out too, or give all of its fields. Without it, all DHCPv6 pods
+share an identifier from the database. If only some fields are set, the rest is
+generated and kept in a file, which a new pod doesn't have.
 
 ## Step 4 — Set the VIPs
 
@@ -251,6 +257,13 @@ Check out the new version, whose chart uses its images, and upgrade the release:
 helm upgrade dora deploy/chart/ -n dora \
   -f deploy/chart/sites/<site>/values.yaml
 ```
+
+Read [Upgrading from 0.9.0](./rfc_compliance.md#upgrading-from-090) first and back up
+the database. Then make sure that all pods have been replaced
+(`kubectl -n dora rollout status deploy/usg-dora-v4-server`, the same for
+`usg-dora-v6-server` and `usg-dora-api`): once the schema is migrated, new pods of the
+old version can't start. [deploy/README.md](../deploy/README.md#rolling-back-to-090)
+describes how to go back.
 
 New pods run the embedded migrations on startup, so schema changes apply
 automatically. Config changes: edit `deploy/chart/sites/<site>/config.yaml`,

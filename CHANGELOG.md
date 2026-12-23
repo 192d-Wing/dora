@@ -7,11 +7,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+dora now follows the DHCP, DHCPv6 and DNS update RFCs in many places where it did
+not. Some networks relied on the old behavior: read the entries marked
+**Breaking**, then "Upgrading from 0.9.0" below, before you upgrade.
+
 ### Changed
 
+- **Breaking: dora no longer announces itself as the default router.** Without a
+  configured router (option 3), clients on its own network used to get dora's own
+  address as their gateway. Now they get none. If clients need a gateway, set
+  option 3 before upgrading, or they lose their default route at the next renewal.
+  The subnet mask is still derived from the interface.
+- **Breaking: clients that don't ask for specific options get a standard set.** If
+  a client sends no parameter request list (option 55), the reply has those of these
+  options that you configured: subnet mask, router, DNS servers, host name, domain
+  name, broadcast address and NTP servers. BOOTP clients also get the configured
+  options 1 to 18. Before, such clients got only the mask and the router.
+- **Breaking: a reserved DHCPv4 address is now stored as a lease**, and never given
+  to its client while another client still has a lease of it. Until that lease ends,
+  the reserved client gets an address from the pool, or no answer in a network
+  without ranges. The other client is refused at its next renewal, which frees the
+  address.
+- **Breaking: one address reserved for two hardware addresses**, such as the wired
+  and the wireless interface of a laptop, goes to one of them at a time. The other
+  gets a pool address until that lease ends or is released. 0.9.0 answered both.
+- **Breaking: boot firmware and operating system share a reserved address only if
+  the reservation is by hardware address and has no class.** This concerns machines
+  whose firmware and operating system send different client identifiers. With any
+  other reservation (option 82, another option, or a class) the second one gets a
+  pool address, or no answer in a network without ranges, until the first one's
+  lease ends or is released. Reserve such machines by hardware address without a
+  class, or use a short lease time.
+- **Breaking: DHCPv6 requests from a relay agent on an unknown link stay
+  unanswered.** If no configured network contains the relay agent's link-address,
+  dora no longer falls back to the network of its own interface. Configure a network
+  for every relayed link. An Information-request still gets the global options, if
+  there are any.
+- **Breaking: networks behind a DHCPv6 relay agent are no longer joined by
+  `interfaces`.** That setting is for networks directly on the interface. Relay
+  agents on the same link must use link-addresses from the same prefix.
+- **Breaking: DHCPv6 clients must use multicast**, except for Request, Renew, Release
+  and Decline if the Server Unicast option (12) is configured for their network.
+  Relay agents may still use unicast.
+- DHCPv6 addresses that don't belong to the client's link are withdrawn: a Renew or
+  Rebind returns them with a lifetime of 0, so that the client asks for a new one at
+  once. This happens after renumbering or when a client moves.
+- Without `v6.server_id` in the config, the DHCPv6 server identifier is generated
+  once, kept in the database and shared by all servers. It used to change at every
+  start. An existing `/var/lib/dora/server_id` file is still used.
+- Clients with a reservation are registered in DNS, if `ddns` is configured.
+- DNS names belong to the DUID in a client identifier of the RFC 4361 kind, which
+  many Linux systems send, and no longer also to the network interface. Names that
+  0.9.0 registered are converted when the client next renews. Give machines cloned
+  from one image their own DUID, or they count as the same client.
+- A partial host name in option 81 is completed with the network's domain name
+  (option 15). Without a domain name it is not registered.
+- A reservation made through the management API applies only in the network its
+  address belongs to, and inherits that network's options and the global ones.
+- DHCPRELEASE and DHCPDECLINE of a reserved address are honored. A declined address
+  is out of use for the `probation_period` (a day by default), and dora logs a
+  warning. Consider a shorter period for networks with reserved servers.
+- With `bootp_enable`, a BOOTP client keeps a reserved address for good only if the
+  reservation is by hardware address or client identifier, otherwise for the lease
+  time after each boot. Reserve BOOTP clients by hardware address without a class.
+- In the management API, the `client_id` of some leases of reserved addresses is a
+  longer key than the client identifier. See `docs/openapi.yaml`.
+- If the database can't be reached, clients get no answer instead of a refusal, and
+  try again.
 - Update to `sqlx` 0.9, `redb` 5, `syn` 3, `jsonschema` 0.66, `parking_lot` 0.13,
-  `phf` 0.14 and `base64` 0.23. Databases need no migration: PostgreSQL and
-  `dora-embedded` data from 0.9.0 opens unchanged.
+  `phf` 0.14 and `base64` 0.23. These need no database migration.
+
+### Added
+
+- The metric `dhcpv4_relay_info_omitted_count` counts DHCPv4 replies sent without the
+  relay agent information (option 82) because it did not fit.
+
+### Fixed
+
+DHCPv4:
+
+- Several reservations can match on different values of the same option, such as
+  option 82. Before, only the last one worked.
+- A client whose reservation matches on option 82 can renew its lease directly,
+  without the relay agent adding the option.
+- A refusal (DHCPNAK) reaches clients that can't use their address: it is broadcast,
+  also by relay agents. It returns the client identifier and option 82.
+- Option 82 is always the last option and is never moved to other fields of the
+  message, where relay agents don't look for it. The subnet selection option (118)
+  is returned.
+- The server address set by a relay agent (option 82, suboption 11) is used in every
+  reply to a relayed message that has it.
+- Requests that name any of dora's own addresses as the server are accepted.
+- Rapid commit replies have the Rapid Commit option, which clients require.
+- DHCPINFORM from an address outside every range gets the options of its network.
+- A maximum message size below the legal minimum of 576 counts as 576.
+
+DHCPv6:
+
+- Clients behind a relay agent that sends no link-address of its own, such as a
+  switch, get addresses from the right network.
+- If a link has several networks, all of them are used, in the same order by every
+  server. Of nested networks, the most specific one counts.
+- dora also listens on the multicast address for all DHCP servers (ff05::1:3), which
+  some relay agents use.
+- All addresses and prefixes in a reply have the same renewal times.
+- Domain search lists are no longer compressed, which some clients could not read.
+- A reply to an Information-request always has the client identifier.
+
+### Upgrading from 0.9.0
+
+- Back up the database. The upgrade adds one column to the PostgreSQL schema. The
+  file of `dora-embedded` can still be opened by 0.9.0.
+- Set option 3 wherever clients need a gateway, and check that every relayed DHCPv6
+  link has a network.
+- Replace every 0.9.0 DHCPv4 server. Running 0.9.0 servers go on working during a
+  rolling update, but they answer clients with a reservation without checking for
+  other leases. A reserved address is only guaranteed to go to one client at a time
+  once the last of them is gone.
+- Until then, don't add a second reservation on the same option, and don't remove
+  reservations: 0.9.0 can refuse a client whose reservation is gone.
+- The DHCPv6 server identifier may change one last time. Clients keep their
+  addresses and learn the new identifier when they next rebind. A `server_id` that
+  gives every field stays the same. What you leave out of it is kept in a file, which
+  Kubernetes pods lose: there, omit `server_id` or give every field.
+- A 0.9.0 server can't change or remove a DNS name that has been converted.
+- **Rollback:** a new 0.9.0 pod can't start on the upgraded database, because its
+  `dora-migrate` step refuses a schema it doesn't know. Undo the migration first, as
+  described in `deploy/README.md`. After a rollback, converted DNS names have to be
+  removed by hand when they are no longer in use. `dora-embedded` needs no such step.
 
 ## [0.9.0] - 2026-12-22
 

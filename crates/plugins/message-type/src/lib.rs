@@ -21,7 +21,10 @@ use dora_core::{
     tracing::warn,
 };
 use register_derive::Register;
-use std::{fmt::Debug, net::Ipv4Addr};
+use std::{
+    fmt::Debug,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use config::{DhcpConfig, client_classes};
 
@@ -167,9 +170,7 @@ impl Plugin<Message> for MsgType {
         let mut resp = util::new_msg(req, cfg_server_id, sname, fname);
 
         // determine the server id to use in the response message
-        let resp_server_id = RespServerId::new(cfg_server_id, req);
-
-        if let Some(server_id) = resp_server_id.get() {
+        if let Some(server_id) = resp_server_id(self.cfg.v4(), cfg_server_id, req) {
             // add the correct server identifier to response
             resp.opts_mut()
                 .insert(DhcpOption::ServerIdentifier(server_id));
@@ -203,6 +204,8 @@ impl Plugin<Message> for MsgType {
             Some(MessageType::Discover) if rapid_commit => {
                 resp.opts_mut()
                     .insert(DhcpOption::MessageType(MessageType::Ack));
+                // MUST be in this ACK (RFC 4039 §4)
+                resp.opts_mut().insert(DhcpOption::RapidCommit);
             }
             Some(MessageType::Discover) => {
                 resp.opts_mut()
@@ -224,8 +227,11 @@ impl Plugin<Message> for MsgType {
             // client already holds an address, so yiaddr stays 0 and no lease
             // time is added (populate_opts, not populate_opts_lease). Options
             // come from the range containing the client's address if there is
-            // one, otherwise from class / interface-derived local config.
-            Some(MessageType::Inform) if matches!(network, Some(net) if net.authoritative()) => {
+            // one, otherwise from its reservation or its network.
+            Some(MessageType::Inform)
+                if let Some(net) = network
+                    && net.authoritative() =>
+            {
                 // a DROP class silences the client entirely -- INFORM included.
                 // (The shared tail below runs this check for other message types,
                 // but INFORM returns early, so it must be repeated here.)
@@ -243,11 +249,13 @@ impl Plugin<Message> for MsgType {
                         debug!(
                             "INFORM address not in any configured range; answering with local config"
                         );
-                        // a reserved address carries its own options; for any
-                        // other, the global ones still apply
-                        let opts = network
-                            .and_then(|net| net.get_reservations().find(|res| res.ip() == addr))
-                            .map_or(self.cfg.v4().global_opts(), |res| res.opts());
+                        // a reserved address carries its own options, any other
+                        // gets those of its network
+                        let net = self.cfg.v4().network(addr).unwrap_or(net);
+                        let opts = net
+                            .get_reservations()
+                            .find(|res| res.ip() == addr)
+                            .map_or(net.opts(), |res| res.opts());
                         self.cfg.v4().collect_opts(opts, matched.as_deref())
                     }
                 };
@@ -295,46 +303,31 @@ impl Plugin<Message> for MsgType {
     }
 }
 
-/// supports 3 variants:
-/// CfgServerId - the server id retrieved from the config
-/// ServerIdOverride - the server id override retrieved from the RAI in the message
-/// None - no valid server id, we should not process the message
-enum RespServerId {
-    CfgServerId(Ipv4Addr),
-    ServerIdOverride(Ipv4Addr),
-    None,
-}
-
-impl RespServerId {
-    /// returns either the server id override or the server id from the config (RFC 5107)
-    fn new(cfg_server_id: Ipv4Addr, req: &Message) -> Self {
-        // get the server id and server id override from the message
-        let server_id_override = util::get_server_id_override(req.opts());
-        let msg_server_id_opt = req.opts().get(OptionCode::ServerIdentifier);
-
-        if let Some(&DhcpOption::ServerIdentifier(msg_id)) = msg_server_id_opt {
-            // if the server override matches the msg server id, we should respond
-            if let Some(override_id) = server_id_override
-                && override_id == msg_id
-            {
-                return Self::ServerIdOverride(override_id);
-            }
-            // we should not respond if the server id from the config does not match the msg server id and
-            // the msg server id is not unspecified
-            if cfg_server_id != msg_id && !msg_id.is_unspecified() {
-                return Self::None;
-            }
-        }
-        Self::CfgServerId(cfg_server_id)
+/// The server identifier for the response, or `None` if the message is for
+/// another server and must not be processed.
+///
+/// That is the Server Identifier Override of the relay agent, if there is one
+/// (RFC 5107 §4): without `giaddr` the message came from none. Otherwise it is
+/// what the client sent, which can be any address of this server (RFC 2131 §4.1),
+/// or `cfg_server_id` if it sent none.
+fn resp_server_id(
+    cfg: &config::v4::Config,
+    cfg_server_id: Ipv4Addr,
+    req: &Message,
+) -> Option<Ipv4Addr> {
+    let server_id_override =
+        util::get_server_id_override(req.opts()).filter(|_| !req.giaddr().is_unspecified());
+    let msg_id = match req.opts().get(OptionCode::ServerIdentifier) {
+        Some(DhcpOption::ServerIdentifier(id)) if !id.is_unspecified() => Some(*id),
+        _ => None,
+    };
+    if let Some(id) = msg_id
+        && server_id_override != Some(id)
+        && !cfg.is_server_id(id)
+    {
+        return None;
     }
-
-    fn get(&self) -> Option<Ipv4Addr> {
-        match self {
-            Self::CfgServerId(addr) => Some(*addr),
-            Self::ServerIdOverride(addr) => Some(*addr),
-            Self::None => None,
-        }
-    }
+    server_id_override.or(msg_id).or(Some(cfg_server_id))
 }
 
 pub mod util {
@@ -415,7 +408,7 @@ pub mod util {
             }))
     }
 
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::SocketAddr;
 
     use anyhow::Result;
     use dhcproto::{Encodable, v4};
@@ -599,6 +592,14 @@ impl Plugin<v6::Message> for MsgType {
         resp.opts_mut()
             .insert(v6::DhcpOption::ServerId(server_id.to_vec()));
 
+        // Clients send to a multicast address. A relay agent may use unicast, and
+        // without a known destination we can't tell.
+        let unicast = ctx.relay().is_none()
+            && matches!(meta.dst_ip, Some(IpAddr::V6(dst)) if !dst.is_multicast());
+        // the networks on the client's link
+        let link = ctx.client_link();
+        let networks = self.cfg.v6().networks_for_link(link, meta.ifindex);
+
         match msg_type {
             // discard if it has these types but NO server id
             // https://www.rfc-editor.org/rfc/rfc8415#section-16.6
@@ -610,19 +611,65 @@ impl Plugin<v6::Message> for MsgType {
             {
                 return Ok(Action::NoResponse);
             }
+            // discard these if sent to a unicast address
+            // https://www.rfc-editor.org/rfc/rfc8415#section-16
+            MessageType::Solicit
+            | MessageType::Confirm
+            | MessageType::Rebind
+            | MessageType::InformationRequest
+                if unicast =>
+            {
+                debug!(?msg_type, "discarding message sent to a unicast address");
+                return Ok(Action::NoResponse);
+            }
+            // and have the client send these again by multicast, unless it was
+            // told that it can use unicast. The reply has no other options.
+            // https://www.rfc-editor.org/rfc/rfc8415#section-18.4
+            MessageType::Request
+            | MessageType::Renew
+            | MessageType::Decline
+            | MessageType::Release
+                if unicast
+                    && !networks
+                        .iter()
+                        .any(|net| net.opts().get(v6::OptionCode::ServerUnicast).is_some()) =>
+            {
+                // without a Client Identifier it is invalid (§16.4 to §16.9)
+                let Some(client_id) = req.opts().get(v6::OptionCode::ClientId) else {
+                    return Ok(Action::NoResponse);
+                };
+                debug!(?msg_type, "message sent to a unicast address");
+                resp.opts_mut().insert(client_id.clone());
+                resp.opts_mut()
+                    .insert(v6::DhcpOption::StatusCode(v6::StatusCode {
+                        status: v6::Status::UseMulticast,
+                        msg: String::new(),
+                    }));
+                ctx.set_resp_msg(resp);
+                return Ok(Action::Respond);
+            }
             MessageType::InformationRequest => {
-                if let Some(opts) = self.cfg.v6().get_opts(meta.ifindex) {
-                    // matched-class options fill in codes not set by config opts
-                    let opts = self.cfg.v6().collect_opts(opts, matched_v6.as_deref());
-                    ctx.set_resp_msg(resp);
-                    ctx.populate_opts(&opts);
-                    return Ok(Action::Respond);
-                }
-
-                warn!(
-                    ?msg_type,
-                    "couldn't match any options with INFORMATION-REQUEST message"
+                let global = self.cfg.v6().global_opts();
+                let opts = match networks.first() {
+                    Some(net) => Some(net.opts()),
+                    // a link we have nothing for (RFC 8415 §13.1)
+                    None if link.is_some() && global.is_none() => {
+                        debug!(?link, "no v6 network for relay link");
+                        return Ok(Action::NoResponse);
+                    }
+                    // without a network only the global options are left
+                    None => global,
+                };
+                // matched-class options fill in codes not set by config opts
+                let opts = self.cfg.v6().collect_opts(
+                    opts.unwrap_or(&v6::DhcpOptions::new()),
+                    matched_v6.as_deref(),
                 );
+                ctx.set_resp_msg(resp);
+                // also without any options: it adds the Client Identifier, which
+                // the Reply MUST have (RFC 8415 §16.10)
+                ctx.populate_opts(&opts);
+                return Ok(Action::Respond);
             }
             // Solicit: Advertise an address, unless Rapid Commit turns this into a
             // committing Reply. The leases-v6 plugin fills the IA_NA.
@@ -925,6 +972,52 @@ mod tests {
         Ok(())
     }
 
+    /// INFORM from outside every range gets the options of its network, those of
+    /// its policy, the global ones and the mask (RFC 2131 §4.3.1, §4.3.5).
+    #[tokio::test]
+    #[traced_test]
+    async fn inform_outside_every_range_gets_the_network_options() -> Result<()> {
+        use v4::{DhcpOption, OptionCode};
+        let cfg = DhcpConfig::parse_str(
+            r#"
+v4:
+    options: { values: { 6: { type: ip, value: 9.9.9.9 }, 15: { type: str, value: global.example } } }
+    policies:
+        lan: { values: { 3: { type: ip, value: 192.168.0.254 }, 15: { type: str, value: lan.example } } }
+    networks:
+        192.168.0.0/25:
+            policy: lan
+            options: { values: { 6: { type: ip, value: 192.168.0.53 } } }
+"#,
+        )?;
+        let plugin = MsgType::new(Arc::new(cfg))?;
+        let mut ctx = inform_ctx("192.168.0.60")?;
+        let action = plugin.handle(&mut ctx).await?;
+        assert!(matches!(action, Action::Respond));
+        let opts = ctx.resp_msg().unwrap().opts();
+        for (code, expected) in [
+            (
+                OptionCode::SubnetMask,
+                DhcpOption::SubnetMask(Ipv4Addr::new(255, 255, 255, 128)),
+            ),
+            (
+                OptionCode::Router,
+                DhcpOption::Router(vec![Ipv4Addr::new(192, 168, 0, 254)]),
+            ),
+            (
+                OptionCode::DomainNameServer,
+                DhcpOption::DomainNameServer(vec![Ipv4Addr::new(192, 168, 0, 53)]),
+            ),
+            (
+                OptionCode::DomainName,
+                DhcpOption::DomainName(b"lan.example".to_vec()),
+            ),
+        ] {
+            assert_eq!(opts.get(code), Some(&expected));
+        }
+        Ok(())
+    }
+
     /// A non-authoritative network still ignores INFORM (unchanged gating).
     #[tokio::test]
     #[traced_test]
@@ -1076,6 +1169,461 @@ v4:
         // when the the server id in the message matches neither the server id override nor our server
         // id, we must not respond
         assert_eq!(res, Action::NoResponse);
+        Ok(())
+    }
+
+    /// a message from the relay agent 192.168.0.1 with these options
+    fn relayed_ctx(
+        msg_type: v4::MessageType,
+        opts: impl IntoIterator<Item = DhcpOption>,
+    ) -> Result<MsgContext<Message>> {
+        let mut ctx = util::blank_ctx(
+            "192.168.0.1:67".parse()?,
+            "192.168.0.1".parse()?,
+            "192.168.0.1".parse()?,
+            msg_type,
+        )?;
+        for opt in opts {
+            ctx.msg_mut().opts_mut().insert(opt);
+        }
+        Ok(ctx)
+    }
+
+    /// the server id of the response, `None` if there is no response
+    async fn answered_with(
+        cfg: &Arc<DhcpConfig>,
+        mut ctx: MsgContext<Message>,
+    ) -> Result<Option<Ipv4Addr>> {
+        // a new one each time, because of the flood protection
+        let plugin = MsgType::new(Arc::clone(cfg))?;
+        if plugin.handle(&mut ctx).await? == Action::NoResponse {
+            return Ok(None);
+        }
+        match ctx
+            .resp_msg()
+            .and_then(|resp| resp.opts().get(OptionCode::ServerIdentifier))
+        {
+            Some(DhcpOption::ServerIdentifier(id)) => Ok(Some(*id)),
+            opt => panic!("no server identifier: {opt:?}"),
+        }
+    }
+
+    /// The Server Identifier Override is what the client gets, also if it sent no
+    /// server identifier (RFC 5107 §4).
+    #[tokio::test]
+    async fn override_used_for_discover_and_renew() -> Result<()> {
+        use v4::MessageType as T;
+        let cfg = DhcpConfig::parse_str(SAMPLE_YAML)?;
+        let own = cfg.v4().find_network(1).context("no loopback")?.ip();
+        let cfg = Arc::new(cfg);
+        let id: Ipv4Addr = "10.0.0.1".parse()?;
+        let mut info = relay::RelayAgentInformation::default();
+        info.insert(relay::RelayInfo::ServerIdentifierOverride(id));
+
+        for (msg_type, sent, expected) in [
+            (T::Discover, None, Some(id)),
+            // RENEWING
+            (T::Request, None, Some(id)),
+            // SELECTING, also if it has our own address from before
+            (T::Request, Some(id), Some(id)),
+            (T::Request, Some(own), Some(id)),
+            (T::Request, Some("10.0.0.10".parse()?), None),
+        ] {
+            let ctx = || -> Result<_> {
+                let mut ctx = relayed_ctx(
+                    msg_type,
+                    [DhcpOption::RelayAgentInformation(info.clone())]
+                        .into_iter()
+                        .chain(sent.map(DhcpOption::ServerIdentifier)),
+                )?;
+                ctx.msg_mut().set_ciaddr([192, 168, 0, 100]);
+                Ok(ctx)
+            };
+            let answer = answered_with(&cfg, ctx()?).await?;
+            assert_eq!(answer, expected, "{msg_type:?} {sent:?}");
+
+            // only a relay agent can override it, and there is none
+            let mut direct = ctx()?;
+            direct.msg_mut().set_giaddr(Ipv4Addr::UNSPECIFIED);
+            let answer = answered_with(&cfg, direct).await?;
+            let expected = match sent {
+                None => Some(own),
+                Some(sent) => (sent == own).then_some(own),
+            };
+            assert_eq!(answer, expected, "no relay agent: {msg_type:?} {sent:?}");
+        }
+        Ok(())
+    }
+
+    /// All addresses of the server identify it (RFC 2131 §4.1), and the client
+    /// gets the one it used.
+    #[tokio::test]
+    async fn accepts_any_own_server_id() -> Result<()> {
+        use v4::MessageType as T;
+        let cfg = DhcpConfig::parse_str(SAMPLE_YAML)?;
+        let default = cfg.v4().find_network(1).context("no loopback")?.ip();
+        // `server_id` of another network, and the addresses of all interfaces
+        let mut own = vec!["192.168.1.1".parse()?];
+        own.extend(cfg.v4().interfaces().iter().flat_map(|int| {
+            int.ips.iter().filter_map(|ip| match ip.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+        }));
+        let cfg = Arc::new(cfg);
+        for id in own {
+            let ctx = relayed_ctx(T::Request, [DhcpOption::ServerIdentifier(id)])?;
+            assert_eq!(answered_with(&cfg, ctx).await?, Some(id));
+        }
+        // none, or an unspecified one
+        for opt in [None, Some(Ipv4Addr::UNSPECIFIED)] {
+            let ctx = relayed_ctx(T::Request, opt.map(DhcpOption::ServerIdentifier))?;
+            assert_eq!(answered_with(&cfg, ctx).await?, Some(default));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_foreign_server_id() -> Result<()> {
+        let cfg = Arc::new(DhcpConfig::parse_str(SAMPLE_YAML)?);
+        // in a network of ours, but not our address
+        for id in ["192.168.1.2", "192.0.2.1", "255.255.255.255"] {
+            let ctx = relayed_ctx(
+                v4::MessageType::Request,
+                [DhcpOption::ServerIdentifier(id.parse()?)],
+            )?;
+            assert_eq!(answered_with(&cfg, ctx).await?, None, "{id}");
+        }
+        Ok(())
+    }
+
+    /// The ACK to a DISCOVER has the Rapid Commit option (RFC 4039 §4), and
+    /// nothing else has.
+    #[tokio::test]
+    async fn rapid_commit_ack_has_the_option() -> Result<()> {
+        use v4::MessageType as T;
+        let on = SAMPLE_YAML.replacen("v4:\n", "v4:\n    rapid_commit: true\n", 1);
+        for (yaml, msg_type, answer, rapid) in [
+            (on.as_str(), T::Discover, T::Ack, true),
+            (on.as_str(), T::Request, T::Ack, false),
+            (SAMPLE_YAML, T::Discover, T::Offer, false),
+        ] {
+            let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(yaml)?))?;
+            let mut ctx = relayed_ctx(msg_type, [DhcpOption::RapidCommit])?;
+            plugin.handle(&mut ctx).await?;
+            let opts = ctx.resp_msg().unwrap().opts();
+            assert!(opts.has_msg_type(answer));
+            assert_eq!(opts.contains(OptionCode::RapidCommit), rapid);
+        }
+        Ok(())
+    }
+
+    const CLIENT_ID: [u8; 4] = [0, 2, 0xaa, 0xbb];
+
+    /// How a DHCPv6 message gets here.
+    #[derive(Debug, Clone, Copy)]
+    enum Via {
+        /// directly, to this destination
+        Direct(Option<&'static str>),
+        /// directly, from this address to a unicast address
+        Unicast(&'static str),
+        /// from a relay agent that uses unicast, with this link-address
+        Relay(&'static str),
+    }
+
+    /// Two networks with their own DNS server, the first on every link of this
+    /// host, the second behind a relay agent. `global` are the global options.
+    fn v6_config(first: &str, global: &str) -> Result<DhcpConfig> {
+        DhcpConfig::parse_str(v6_yaml(first, global))
+    }
+
+    fn v6_yaml(first: &str, global: &str) -> String {
+        let network = |subnet: &str, dns: &str| {
+            format!(
+                "
+        {subnet}:
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+            options:
+                values:
+                    23:
+                        type: ip_list
+                        value: [ {dns} ]"
+            )
+        };
+        format!(
+            "
+v6:
+    server_id:
+        type: LL
+        identifier: fe80::1
+        persist: false
+    options:
+        values: {global}
+    networks:{}{}
+",
+            network(first, "2001:db8:1::53"),
+            network("2001:db8:2::/64", "2001:db8:2::53"),
+        )
+    }
+
+    fn v6_ctx(
+        cfg: &DhcpConfig,
+        msg_type: v6::MessageType,
+        with_client_id: bool,
+        via: Via,
+    ) -> Result<MsgContext<v6::Message>> {
+        use dora_core::{
+            dhcproto::Encodable,
+            server::{msg::SerialMsg, state::State},
+            unix_udp_sock::RecvMeta,
+        };
+        use v6::{DhcpOption, MessageType, ORO, OptionCode, RelayMessage};
+
+        // an interface with a link-local address
+        let ifindex = cfg
+            .v6()
+            .interfaces()
+            .iter()
+            .map(|int| int.index)
+            .find(|index| cfg.v6().get_interface_link_local(*index).is_some())
+            .context("this test needs an interface with a link-local address")?;
+        let mut msg = v6::Message::new(msg_type);
+        if with_client_id {
+            msg.opts_mut()
+                .insert(DhcpOption::ClientId(CLIENT_ID.to_vec()));
+        }
+        msg.opts_mut().insert(DhcpOption::ORO(ORO {
+            opts: vec![OptionCode::DomainNameServers],
+        }));
+        if matches!(
+            msg_type,
+            MessageType::Request | MessageType::Renew | MessageType::Release | MessageType::Decline
+        ) {
+            msg.opts_mut()
+                .insert(DhcpOption::ServerId(cfg.v6().server_id().to_vec()));
+        }
+        let mut src = "fe80::5";
+        let (bytes, dst_ip) = match via {
+            Via::Direct(dst) => (msg.to_vec()?, dst),
+            Via::Unicast(addr) => {
+                src = addr;
+                (msg.to_vec()?, Some("2001:db8::1"))
+            }
+            Via::Relay(link) => {
+                let mut relay =
+                    RelayMessage::new(MessageType::RelayForw, 0, link.parse()?, "fe80::5".parse()?);
+                relay.opts_mut().insert(DhcpOption::RelayMsg(msg.to_vec()?));
+                (relay.to_vec()?, Some("2001:db8::1"))
+            }
+        };
+        let addr = std::net::SocketAddr::new(src.parse()?, 546);
+        let meta = RecvMeta {
+            addr,
+            ifindex,
+            dst_ip: dst_ip.map(str::parse).transpose()?,
+            ..RecvMeta::default()
+        };
+        Ok(MsgContext::new(
+            SerialMsg::new(bytes.into(), addr),
+            meta,
+            Arc::new(State::new(10)),
+        )?)
+    }
+
+    fn dns_of(ctx: &MsgContext<v6::Message>) -> Option<String> {
+        match ctx
+            .resp_msg()?
+            .opts()
+            .get(v6::OptionCode::DomainNameServers)?
+        {
+            v6::DhcpOption::DomainNameServers(ips) => Some(ips[0].to_string()),
+            _ => None,
+        }
+    }
+
+    const GLOBAL_DNS: &str = "{ 23: { type: ip_list, value: [ 2001:db8::53 ] } }";
+    /// a subnet that contains an address of every interface
+    const ON_LINK: &str = "fe80::/64";
+    const OFF_LINK: &str = "2001:db8:1::/64";
+
+    /// The options are those of the client's link (RFC 8415 §13.1).
+    #[tokio::test]
+    async fn relayed_inforeq_uses_link_network() -> Result<()> {
+        for (first, global, via, dns) in [
+            (
+                ON_LINK,
+                Via::Direct(Some("ff02::1:2")),
+                Some("2001:db8:1::53"),
+            ),
+            (ON_LINK, Via::Relay("2001:db8:2::1"), Some("2001:db8:2::53")),
+            // a relay agent that doesn't say which link: that of the interface
+            (ON_LINK, Via::Relay("::"), Some("2001:db8:1::53")),
+            // a link without a network: global options
+            (ON_LINK, Via::Relay("2001:db8:99::1"), Some("2001:db8::53")),
+            (
+                OFF_LINK,
+                Via::Direct(Some("ff02::1:2")),
+                Some("2001:db8::53"),
+            ),
+        ]
+        .map(|(first, via, dns)| (first, GLOBAL_DNS, via, dns))
+        .into_iter()
+        // and if there are none, no response
+        .chain([(ON_LINK, "{}", Via::Relay("2001:db8:99::1"), None)])
+        {
+            let cfg = v6_config(first, global)?;
+            let mut ctx = v6_ctx(&cfg, v6::MessageType::InformationRequest, true, via)?;
+            let action = MsgType::new(Arc::new(cfg))?.handle(&mut ctx).await?;
+            let expected = match dns {
+                Some(_) => Action::Respond,
+                None => Action::NoResponse,
+            };
+            assert_eq!(action, expected, "{first} {via:?}");
+            assert_eq!(dns_of(&ctx).as_deref(), dns, "{first} {via:?}");
+        }
+        Ok(())
+    }
+
+    /// A Reply has the client's identifier, if it sent one, also if there is no
+    /// option for it (RFC 8415 §16.10).
+    #[tokio::test]
+    async fn inforeq_without_options_echoes_client_id() -> Result<()> {
+        for with_client_id in [true, false] {
+            let cfg = v6_config(OFF_LINK, "{}")?;
+            let mut ctx = v6_ctx(
+                &cfg,
+                v6::MessageType::InformationRequest,
+                with_client_id,
+                Via::Direct(Some("ff02::1:2")),
+            )?;
+            let action = MsgType::new(Arc::new(cfg))?.handle(&mut ctx).await?;
+            assert_eq!(action, Action::Respond);
+            let opts = ctx.resp_msg().unwrap().opts();
+            assert_eq!(
+                opts.get(v6::OptionCode::ClientId),
+                with_client_id
+                    .then(|| v6::DhcpOption::ClientId(CLIENT_ID.to_vec()))
+                    .as_ref()
+            );
+            assert_eq!(opts.iter().count(), 1 + usize::from(with_client_id));
+        }
+        Ok(())
+    }
+
+    /// Whether a client may use unicast is up to the network of its own link, not
+    /// that of the interface (RFC 8415 §13.1, §18.4).
+    #[tokio::test]
+    async fn unicast_is_allowed_by_the_network_of_the_client() -> Result<()> {
+        // Server Unicast goes next to the DNS server of one of the networks
+        let unicast_on = |dns: &str| {
+            let dns = format!("[ {dns} ]");
+            let option = " 12: { type: ip, value: 2001:db8::1 }";
+            let indent = " ".repeat(19);
+            v6_yaml(ON_LINK, "{}").replace(&dns, &format!("{dns}\n{indent}{option}"))
+        };
+        let (first, second) = (unicast_on("2001:db8:1::53"), unicast_on("2001:db8:2::53"));
+        for (yaml, src, served) in [
+            (&first, "fe80::5", true),
+            (&first, "2001:db8:2::100", false),
+            (&second, "fe80::5", false),
+            (&second, "2001:db8:2::100", true),
+            // no network of ours
+            (&first, "2001:db8:99::1", false),
+        ] {
+            let cfg = DhcpConfig::parse_str(yaml)?;
+            let mut ctx = v6_ctx(&cfg, v6::MessageType::Renew, true, Via::Unicast(src))?;
+            let action = MsgType::new(Arc::new(cfg))?.handle(&mut ctx).await?;
+            let status = ctx.resp_msg().unwrap().opts();
+            let status = status.get(v6::OptionCode::StatusCode);
+            let expected = match served {
+                true => Action::Continue,
+                false => Action::Respond,
+            };
+            assert_eq!(action, expected, "{src} {yaml}");
+            assert_eq!(status.is_none(), served, "{src} {yaml}");
+        }
+        Ok(())
+    }
+
+    /// Which messages may be sent to a unicast address (RFC 8415 §16, §18.4).
+    #[tokio::test]
+    async fn unicast_is_discarded_or_answered_with_use_multicast() -> Result<()> {
+        use v6::MessageType as T;
+        let unicast_allowed = "{ 12: { type: ip, value: 2001:db8::1 }, 23: { type: ip_list, value: [ 2001:db8::53 ] } }";
+        // the rest of the plugins, or this one, answer it
+        let served = |t| match t {
+            T::InformationRequest => Action::Respond,
+            _ => Action::Continue,
+        };
+        for msg_type in [
+            T::Solicit,
+            T::Request,
+            T::Confirm,
+            T::Renew,
+            T::Rebind,
+            T::Release,
+            T::Decline,
+            T::InformationRequest,
+        ] {
+            let discarded = matches!(
+                msg_type,
+                T::Solicit | T::Confirm | T::Rebind | T::InformationRequest
+            );
+            for (global, via, with_client_id, served) in [
+                ("{}", Via::Direct(Some("ff02::1:2")), true, true),
+                ("{}", Via::Direct(Some("ff05::1:3")), true, true),
+                ("{}", Via::Direct(None), true, true),
+                ("{}", Via::Relay("2001:db8:2::1"), true, true),
+                ("{}", Via::Direct(Some("2001:db8::1")), true, false),
+                ("{}", Via::Direct(Some("fe80::1")), true, false),
+                ("{}", Via::Direct(Some("fe80::1")), false, false),
+                // Server Unicast is configured
+                (
+                    unicast_allowed,
+                    Via::Direct(Some("2001:db8::1")),
+                    true,
+                    !discarded,
+                ),
+            ]
+            .map(|(global, via, id, ok)| (global, via, id, ok.then(|| served(msg_type))))
+            {
+                let case = format!("{msg_type:?} {via:?} {global} {with_client_id}");
+                let cfg = v6_config(ON_LINK, global)?;
+                let mut ctx = v6_ctx(&cfg, msg_type, with_client_id, via)?;
+                let server_id = cfg.v6().server_id().to_vec();
+                let action = MsgType::new(Arc::new(cfg))?.handle(&mut ctx).await?;
+                if let Some(served) = served {
+                    assert_eq!(action, served, "{case}");
+                    let opts = ctx.resp_msg().unwrap().opts();
+                    assert!(opts.get(v6::OptionCode::StatusCode).is_none(), "{case}");
+                } else if discarded || !with_client_id {
+                    assert_eq!(action, Action::NoResponse, "{case}");
+                } else {
+                    assert_eq!(action, Action::Respond, "{case}");
+                    let resp = ctx.resp_msg().unwrap();
+                    assert_eq!(resp.msg_type(), T::Reply);
+                    assert_eq!(resp.xid(), ctx.msg().xid());
+                    // these and no other options
+                    let opts: Vec<_> = resp.opts().iter().cloned().collect();
+                    assert_eq!(
+                        opts,
+                        [
+                            v6::DhcpOption::ClientId(CLIENT_ID.to_vec()),
+                            v6::DhcpOption::ServerId(server_id),
+                            v6::DhcpOption::StatusCode(v6::StatusCode {
+                                status: v6::Status::UseMulticast,
+                                msg: String::new(),
+                            }),
+                        ],
+                        "{case}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

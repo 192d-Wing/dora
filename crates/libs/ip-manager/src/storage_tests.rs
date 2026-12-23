@@ -753,6 +753,128 @@ macro_rules! storage_conformance_tests {
         Ok(())
     }
 
+    const RESERVED: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 14, 0, 50));
+    const RESERVED_NET: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 14, 0, 0));
+
+    fn in_secs(secs: u64) -> SystemTime {
+        SystemTime::now() + Duration::from_secs(secs)
+    }
+
+    // claim_ip takes a free or expired address and extends the client's own
+    #[tokio::test]
+    async fn claim_ip_free_expired_and_own() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let reserve = Some(IpState::Reserve);
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[1], None, in_secs(60), reserve).await?;
+        assert!(matches!(mgr.get(RESERVED).await?, Some(State::Reserved(_))));
+        // own: extended and leased
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[1], None, in_secs(600), Some(IpState::Lease)).await?;
+        let Some(State::Leased(info)) = mgr.get(RESERVED).await? else {
+            panic!("not leased");
+        };
+        assert_eq!(info.id(), Some(&[1][..]));
+        assert!(info.expires_at() > in_secs(300));
+
+        // expired: another client's lease has ended
+        db.delete(RESERVED).await?;
+        let ended = SystemTime::now() - Duration::from_secs(10);
+        db.insert(RESERVED, RESERVED_NET, &[2], ended, Some(IpState::Lease)).await?;
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[1], None, in_secs(60), reserve).await?;
+        assert_eq!(mgr.lookup_id(&[1]).await?, RESERVED);
+        Ok(())
+    }
+
+    // a live lease, offer or probation of someone else is never taken over
+    #[tokio::test]
+    async fn claim_ip_held_by_another() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let claim = || mgr.claim_ip(RESERVED, RESERVED_NET, &[1], Some(&[11]), in_secs(60), None);
+        for state in [IpState::Lease, IpState::Reserve] {
+            db.delete(RESERVED).await?;
+            db.insert(RESERVED, RESERVED_NET, &[2], in_secs(60), Some(state)).await?;
+            assert!(matches!(claim().await, Err(IpError::AddrInUse(RESERVED))));
+            assert_eq!(mgr.lookup_id(&[2]).await?, RESERVED);
+        }
+        mgr.probate_ip(RESERVED, &[2], in_secs(60)).await?;
+        assert!(matches!(claim().await, Err(IpError::AddrInUse(RESERVED))));
+        assert!(matches!(mgr.get(RESERVED).await?, Some(State::Probated(_))));
+        Ok(())
+    }
+
+    // the client already leases the address under its client identifier
+    #[tokio::test]
+    async fn claim_ip_held_under_the_other_id() -> Result<()> {
+        let mgr = IpManager::new($new.await?)?;
+        let lease = Some(IpState::Lease);
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[11], None, in_secs(60), lease).await?;
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[1], Some(&[11]), in_secs(60), lease).await?;
+        assert_eq!(mgr.lookup_id(&[1]).await?, RESERVED);
+        assert!(mgr.lookup_id(&[11]).await.is_err());
+        Ok(())
+    }
+
+    // several clients or replicas: whether the address is free or expired, one
+    // gets it, and the others learn that it is in use
+    #[tokio::test]
+    async fn claim_ip_concurrent_claims_have_one_winner() -> Result<()> {
+        const CLIENTS: u8 = 16;
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        for expired in [false, true] {
+            db.delete(RESERVED).await?;
+            if expired {
+                let ended = SystemTime::now() - Duration::from_secs(10);
+                db.insert(RESERVED, RESERVED_NET, &[0xff], ended, Some(IpState::Lease)).await?;
+            }
+            let barrier = Arc::new(tokio::sync::Barrier::new(CLIENTS as usize));
+            let mut tasks = Vec::new();
+            for client in 0..CLIENTS {
+                let (mgr, barrier) = (mgr.clone(), Arc::clone(&barrier));
+                tasks.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    mgr.claim_ip(RESERVED, RESERVED_NET, &[client], None, in_secs(60), None).await
+                }));
+            }
+            let mut winners = 0;
+            for task in tasks {
+                match task.await? {
+                    Ok(()) => winners += 1,
+                    Err(IpError::AddrInUse(_)) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            assert_eq!(winners, 1, "expired: {expired}");
+        }
+        Ok(())
+    }
+
+    // a storage failure says nothing about the address or the range
+    #[tokio::test]
+    async fn storage_failure_is_reported_as_such() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let range = NetRange::new(
+            Ipv4Addr::new(10, 14, 0, 1)..=Ipv4Addr::new(10, 14, 0, 9),
+            LeaseTime::new(
+                Duration::from_secs(5),
+                Duration::from_secs(3),
+                Duration::from_secs(10),
+            ),
+        );
+        let mut network = Network::default();
+        network
+            .set_subnet("10.14.0.0/24".parse()?)
+            .set_ranges(vec![range.clone()]);
+        db.fail_for_test().await;
+        let claimed = mgr.claim_ip(RESERVED, RESERVED_NET, &[1], None, in_secs(60), None).await;
+        assert!(matches!(claimed, Err(IpError::DbError(_))), "{claimed:?}");
+        let reserved = mgr.reserve_first(&range, &network, &[1], in_secs(60), None).await;
+        assert!(matches!(reserved, Err(IpError::DbError(_))), "{reserved:?}");
+        Ok(())
+    }
+
         }
 
         mod storage_level_tests {
@@ -1375,6 +1497,40 @@ macro_rules! storage_conformance_tests {
         assert_eq!(db.get_server_mode().await?, Some("drain".to_owned()));
         db.set_server_mode("normal").await?;
         assert_eq!(db.get_server_mode().await?, Some("normal".to_owned()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_duid_first_writer_wins() -> TestResult {
+        let db = $new.await?;
+        assert_eq!(db.server_duid_or_insert(&[0, 1, 0xff]).await?, [0, 1, 0xff]);
+        assert_eq!(db.server_duid_or_insert(&[0, 1, 2, 3]).await?, [0, 1, 0xff]);
+        // the server mode is kept in the same place
+        db.set_server_mode("drain").await?;
+        assert_eq!(db.server_duid_or_insert(&[7]).await?, [0, 1, 0xff]);
+        assert_eq!(db.get_server_mode().await?, Some("drain".to_owned()));
+        Ok(())
+    }
+
+    /// Replicas that start at the same time end up with the same DUID.
+    #[tokio::test]
+    async fn concurrent_server_duids_agree() -> TestResult {
+        const SERVERS: u8 = 8;
+        let db = std::sync::Arc::new($new.await?);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(SERVERS as usize));
+        let mut tasks = Vec::new();
+        for server in 0..SERVERS {
+            let (db, barrier) = (std::sync::Arc::clone(&db), std::sync::Arc::clone(&barrier));
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                db.server_duid_or_insert(&[0, 1, server]).await.unwrap()
+            }));
+        }
+        let mut duids = HashSet::new();
+        for task in tasks {
+            duids.insert(task.await?);
+        }
+        assert_eq!(duids.len(), 1, "{duids:?}");
         Ok(())
     }
 

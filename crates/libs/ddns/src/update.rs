@@ -57,6 +57,7 @@ impl Updater {
         lease_length: u32,
     ) -> Result<(), UpdateError> {
         let ttl = calculate_ttl(lease_length);
+        let (duid, legacy) = duid.current();
         let message = update(
             // todo: get zone origin
             zone.clone(),
@@ -72,15 +73,22 @@ impl Updater {
             Ok(())
         } else if resp.response_code == ResponseCode::YXDomain {
             debug!(?resp, "got back YXDOMAIN, sending update with dhcid prereq");
-            let new_msg = update_present(zone.clone(), domain.clone(), duid, leased, ttl, false)?;
-            let yx_request = DnsRequest::new(new_msg, DnsRequestOptions::default());
-            let yx_resp = self.client.send_message(yx_request).first_answer().await?;
-            if yx_resp.response_code == ResponseCode::NoError {
+            let present = |replaces: Option<DhcId>| {
+                let (zone, domain) = (zone.clone(), domain.clone());
+                update_present(zone, domain, duid.clone(), replaces, leased, ttl, false)
+            };
+            let mut code = self.send(present(None)?).await?;
+            // the DHCID is not this one, but it may be ours from an earlier version
+            if code == ResponseCode::NXRRSet && legacy.is_some() {
+                debug!("got back NXRRSET, replacing the DHCID if it is the client's older one");
+                code = self.send(present(legacy)?).await?;
+            }
+            if code == ResponseCode::NoError {
                 debug!("got NOERROR, updated DNS");
                 Ok(())
             } else {
                 error!("failed to update dns");
-                Err(UpdateError::ResponseCode(yx_resp.response_code))
+                Err(UpdateError::ResponseCode(code))
             }
         } else {
             Err(UpdateError::ResponseCode(resp.response_code))
@@ -96,7 +104,8 @@ impl Updater {
     ) -> Result<(), UpdateError> {
         let ttl = calculate_ttl(lease_length);
 
-        let message = delete(zone, domain.clone(), duid.clone(), leased, ttl, false)?;
+        let (duid, _) = duid.current();
+        let message = delete(zone, domain.clone(), duid, leased, ttl, false)?;
         let request = DnsRequest::new(message, DnsRequestOptions::default());
         let resp = self.client.send_message(request).first_answer().await?;
         if resp.response_code == ResponseCode::NoError {
@@ -112,7 +121,8 @@ impl Updater {
     ///
     /// Two updates: the A record of `leased` goes first, and the DHCID only when
     /// no address is left at the name, since the client may meanwhile have
-    /// registered it for another address.
+    /// registered it for another address. If the DHCID is the client's older one
+    /// ([`DhcId::current`]), it is that one that counts.
     pub async fn forward_cleanup(
         &mut self,
         zone: Name,
@@ -120,13 +130,18 @@ impl Updater {
         duid: DhcId,
         leased: Ipv4Addr,
     ) -> Result<(), UpdateError> {
-        let address = cleanup_forward(zone.clone(), domain.clone(), duid.clone(), leased, false)?;
-        let address = self.send_delete(address).await;
+        let address = |duid| cleanup_forward(zone.clone(), domain.clone(), duid, leased, false);
+        let (mut duid, legacy) = duid.current();
+        let mut removed = self.send(address(duid.clone())?).await;
+        if let (Ok(ResponseCode::NXRRSet), Some(legacy)) = (&removed, legacy) {
+            duid = legacy;
+            removed = self.send(address(duid.clone())?).await;
+        }
         // does nothing if the address is still there
         let dhcid = self
             .send_delete(cleanup_dhcid(zone, domain, duid, false)?)
             .await;
-        address.and(dhcid)
+        removed.and_then(deleted).and(dhcid)
     }
 
     /// Remove the reverse PTR + DHCID records for `leased`'s in-addr.arpa name.
@@ -148,20 +163,32 @@ impl Updater {
         &mut self,
         message: hickory_proto::op::Message,
     ) -> Result<(), UpdateError> {
+        deleted(self.send(message).await?)
+    }
+
+    async fn send(
+        &mut self,
+        message: hickory_proto::op::Message,
+    ) -> Result<ResponseCode, UpdateError> {
         let request = DnsRequest::new(message, DnsRequestOptions::default());
         let resp = self.client.send_message(request).first_answer().await?;
-        match resp.response_code {
-            // NoError = deleted. NXDomain (name absent) and NXRRSet (the DHCID
-            // or PTR prerequisite didn't match, or the RRset was already gone)
-            // both mean there is nothing of ours left to remove, and YXRRSet that
-            // the name still has an address and keeps its DHCID: the desired end
-            // states of an idempotent, gated cleanup.
-            ResponseCode::NoError
-            | ResponseCode::NXDomain
-            | ResponseCode::NXRRSet
-            | ResponseCode::YXRRSet => Ok(()),
-            rc => Err(UpdateError::ResponseCode(rc)),
-        }
+        Ok(resp.response_code)
+    }
+}
+
+/// Whether the answer to a cleanup means that nothing of ours is left.
+fn deleted(code: ResponseCode) -> Result<(), UpdateError> {
+    match code {
+        // NoError = deleted. NXDomain (name absent) and NXRRSet (the DHCID
+        // or PTR prerequisite didn't match, or the RRset was already gone)
+        // both mean there is nothing of ours left to remove, and YXRRSet that
+        // the name still has an address and keeps its DHCID: the desired end
+        // states of an idempotent, gated cleanup.
+        ResponseCode::NoError
+        | ResponseCode::NXDomain
+        | ResponseCode::NXRRSet
+        | ResponseCode::YXRRSet => Ok(()),
+        rc => Err(UpdateError::ResponseCode(rc)),
     }
 }
 
@@ -207,18 +234,19 @@ pub fn update(
     Ok(message)
 }
 
+/// Build the update of a name that exists: replace its address if the DHCID there
+/// is `duid`'s (RFC 4703 §5.3.2). With `replaces`, the DHCID must be that one, and
+/// `duid`'s takes its place in the same update.
 pub fn update_present(
     zone_origin: Name,
     name: Name,
     duid: DhcId,
+    replaces: Option<DhcId>,
     leased: Ipv4Addr,
     ttl: u32,
     use_edns: bool,
 ) -> Result<hickory_proto::op::Message, NameError> {
-    use hickory_proto::{
-        op::UpdateMessage,
-        rr::{RData, Record, rdata::NULL},
-    };
+    use hickory_proto::{op::UpdateMessage, rr::Record};
     let mut message = update_msg(zone_origin, use_edns);
 
     let mut prerequisite = Record::update0(name.clone(), 0, RecordType::ANY);
@@ -227,15 +255,17 @@ pub fn update_present(
     message.add_pre_requisite(prerequisite);
 
     // add dhcid to prereqs, will only update if dhcid is present
-    let dhcid_record = Record::from_rdata(
-        name.clone(),
-        0,
-        RData::Unknown {
-            code: Unknown(49),
-            rdata: NULL::with(duid.rdata(&name)?),
-        },
-    );
-    message.add_pre_requisite(dhcid_record);
+    let present = dhcid_is(&name, replaces.as_ref().unwrap_or(&duid))?;
+    message.add_pre_requisite(present.clone());
+    if replaces.is_some() {
+        // this specific RR (class NONE)
+        let mut old = present;
+        old.dns_class = DNSClass::NONE;
+        message.add_update(old);
+        let mut new = dhcid_is(&name, &duid)?;
+        new.ttl = ttl;
+        message.add_update(new);
+    }
 
     // replace the address: the client has moved here from its previous one
     let mut previous = Record::update0(name.clone(), 0, RecordType::A);

@@ -13,7 +13,14 @@ postgres = ["dep:sqlx"]
 # Embedded single-process redb store (`redb::RedbDb`) used by `dora-embedded`.
 # `tempfile` is a normal (optional) dep because `RedbDb::new_test` is public for
 # downstream crates' tests, like `PostgresDb::new_test`.
-redb = ["dep:redb", "dep:postcard", "dep:serde", "dep:tokio", "dep:tempfile"]
+redb = [
+    "dep:redb",
+    "dep:postcard",
+    "dep:serde",
+    "dep:tokio",
+    "dep:tempfile",
+    "dep:hex",
+]
 
 [dependencies]
 config = { path = "../../libs/config" }
@@ -48,6 +55,7 @@ postcard = { version = "1.1", default-features = false, features = [
 serde = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
+hex = { version = "0.4", optional = true }
 
 [dev-dependencies]
 tokio-test = "0.4.6"

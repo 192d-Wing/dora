@@ -37,6 +37,11 @@ The management API runs in the same process and its changes (server mode,
 runtime reservations, config candidates) take effect immediately in the
 datapath — there is no polling interval as in the split deployment.
 
+If the config has a `v6` section without `server_id`, and there is no file
+`/var/lib/dora/server_id`, the DHCPv6 server identifier is generated at the first
+start and kept in the store. If the store can't provide it, `dora-embedded` doesn't
+start.
+
 The container image is `usg-dora-embedded`; see [docker.md](./docker.md#the-embedded-image).
 
 ## The store file
@@ -48,8 +53,9 @@ The container image is `usg-dora-embedded`; see [docker.md](./docker.md#the-embe
 - **Ownership.** The file is created by the user the server runs as; it needs a
   writable directory. The container entrypoint creates `dora.redb` in the
   mounted data dir and chowns it like the rest of the mount.
-- **Contents.** Leases (v4, v6 IA_NA, v6 IA_PD), runtime reservations,
-  operations/audit records, config candidates and the server mode — the same
+- **Contents.** Leases (v4, v6 IA_NA, v6 IA_PD), DNS records registered for them,
+  runtime reservations, operations/audit records, config candidates, the server
+  mode and the generated DHCPv6 server identifier — the same
   state the Postgres schema holds. Values are compact binary records; the file
   is not meant to be read by other tools. Use the management API to inspect
   leases.
@@ -66,7 +72,8 @@ disk before the client has it. The costs on flash storage (eMMC, SD):
 
 - an fsync is typically 2–10 ms, which caps the server at roughly 100–400 DORA
   exchanges per second (two to three commits each). Far above what a router
-  sees; renewals are one commit.
+  sees; renewals are one commit. This includes clients with a reservation, whose
+  leases are stored like any other.
 - each commit rewrites a handful of 4 KiB pages. At a realistic few hundred
   leases a day this is negligible wear; it only matters if the box is a busy
   relay target.
@@ -96,7 +103,9 @@ older dora is upgraded in place on open (see below); a file from a newer dora is
 refused.
 
 To start fresh (for example after a pool change where you want every binding
-forgotten), stop the server and delete the file.
+forgotten), stop the server and delete the file. This also forgets runtime
+reservations and a generated DHCPv6 server identifier; the next start generates a
+new one.
 
 ## Upgrades and the schema version
 
@@ -111,6 +120,10 @@ needs the backup taken before the upgrade.
 | --- | --- |
 | 1 | 0.8.0 |
 | 2 | 0.9.0 |
+
+The DHCPv6 server identifier was added without a new schema version, so 0.9.0 can
+still open a file that a later version with schema 2 has used. What changes for
+clients is in [Upgrading from 0.9.0](./rfc_compliance.md#upgrading-from-090).
 
 The file is readable only by its owner, and an existing one is restricted to that
 on open. A data directory that `dora-embedded` has to create is private too.

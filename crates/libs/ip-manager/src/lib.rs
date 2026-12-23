@@ -326,6 +326,11 @@ pub trait Storage: Send + Sync + 'static {
     async fn get_server_mode(&self) -> Result<Option<String>, Self::Error>;
     /// persist the cluster server mode (its snake_case string form)
     async fn set_server_mode(&self, mode: &str) -> Result<(), Self::Error>;
+
+    // ---- server DUID --------------------------------------------------------
+    /// Atomically store `candidate` as the DUID shared by all DHCPv6 servers of
+    /// this database, unless there is one already. Returns the stored one.
+    async fn server_duid_or_insert(&self, candidate: &[u8]) -> Result<Vec<u8>, Self::Error>;
 }
 
 /// The DNS records registered for a leased IPv4 address: what is needed to
@@ -676,6 +681,8 @@ where
 
     /// [`reserve_first`], also skipping the addresses in `reserved` (held for
     /// other clients by runtime reservations, which the range doesn't know of).
+    /// If storage keeps failing, that is the error: it says nothing about whether
+    /// the range has a free address.
     ///
     /// [`reserve_first`]: IpManager::reserve_first
     pub async fn reserve_first_except<P: Pool + fmt::Debug, N: NetworkParams>(
@@ -699,9 +706,13 @@ where
         // the same candidate address), so we make a few attempts to get an address.
         let mut attempts = 0;
         let mut in_use = 0;
+        let mut db_error = None;
         loop {
             let ip_range = range.start()..=range.end();
             if attempts > MAX_ATTEMPTS || in_use >= MAX_IN_USE {
+                if let Some(err) = db_error {
+                    return Err(IpError::DbError(err));
+                }
                 return Err(IpError::MaxAttempts {
                     range: ip_range,
                     attempts: attempts + in_use,
@@ -733,15 +744,18 @@ where
                     Err(err) => {
                         attempts += 1;
                         warn!(?err, "error grabbing new IP-- retrying");
+                        db_error = Some(err);
                         continue;
                     }
                 },
                 Err(err) => {
                     attempts += 1;
                     warn!(?err, "error grabbing next expired IP-- retrying");
+                    db_error = Some(err);
                     continue;
                 }
             };
+            db_error = None;
             if range.contains(ip) {
                 // ping_check probates the entry (holding it out for the full
                 // probation period) if it's found in use.
@@ -819,6 +833,76 @@ where
         self.ping_check(ip, network).await?;
 
         Ok(())
+    }
+
+    /// Claim a specific address for a client it is reserved for, if it is free,
+    /// expired or already theirs: an address is not reallocated while its lease
+    /// runs (RFC 2131 §2.2). The entry is kept under `key`; `also` is another
+    /// identifier the same client may hold the address under.
+    /// Returns
+    ///     `Err(AddrInUse)` if another client holds the address
+    ///     `Err(DbError)` if storage failed
+    pub async fn claim_ip(
+        &self,
+        ip: IpAddr,
+        subnet: IpAddr,
+        key: &[u8],
+        also: Option<&[u8]>,
+        expires_at: SystemTime,
+        state: Option<IpState>,
+    ) -> Result<(), IpError<T::Error>> {
+        let mut retried = false;
+        // each write is atomic, so of several replicas only one can succeed
+        loop {
+            if self
+                .store
+                .update_expired(ip, state, key, expires_at)
+                .await?
+            {
+                return Ok(());
+            }
+            if let Some(also) = also
+                && self
+                    .store
+                    .update_unexpired(
+                        ip,
+                        state.unwrap_or(IpState::Reserve),
+                        also,
+                        expires_at,
+                        Some(key),
+                    )
+                    .await?
+                    .is_some()
+            {
+                debug!(
+                    ?ip,
+                    ?key,
+                    ?also,
+                    "client holds the address under its other id"
+                );
+                return Ok(());
+            }
+            let Err(err) = self.store.insert(ip, subnet, key, expires_at, state).await else {
+                return Ok(());
+            };
+            let Some(existing) = self.store.get(ip).await? else {
+                return Err(IpError::DbError(err));
+            };
+            let info = existing.as_ref();
+            let ours = info.id().is_some_and(|id| id == key || Some(id) == also);
+            // the backends compare whole seconds
+            let expired =
+                common::systime_epoch(info.expires_at()) < common::systime_epoch(SystemTime::now());
+            if !ours && !expired {
+                debug!(?ip, ?key, "address is held by another client");
+                return Err(IpError::AddrInUse(ip));
+            }
+            // it expired, or became ours, since the first statement
+            if retried {
+                return Err(IpError::DbError(err));
+            }
+            retried = true;
+        }
     }
 
     /// select all leases in array, returning as a vec
@@ -909,6 +993,14 @@ where
     /// persist the cluster server mode (its snake_case string form)
     pub async fn set_server_mode(&self, mode: &str) -> Result<(), IpError<T::Error>> {
         Ok(self.store.set_server_mode(mode).await?)
+    }
+
+    /// the server DUID in storage, which is `candidate` if there was none
+    pub async fn server_duid_or_insert(
+        &self,
+        candidate: &[u8],
+    ) -> Result<Vec<u8>, IpError<T::Error>> {
+        Ok(self.store.server_duid_or_insert(candidate).await?)
     }
 
     /// insert or replace a config candidate

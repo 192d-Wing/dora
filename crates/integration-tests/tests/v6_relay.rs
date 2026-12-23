@@ -37,6 +37,7 @@ enum Store {
 
 /// a running `dora` server bound to loopback, killed and cleaned up on drop
 struct DoraV6 {
+    command: Command,
     child: Child,
     store: Store,
 }
@@ -44,20 +45,17 @@ struct DoraV6 {
 impl DoraV6 {
     /// The single-process `dora-embedded` binary on a fresh redb file, with
     /// its API on `api_port` so parallel tests don't collide on 3333.
-    fn start_embedded(v6_port: u16, v4_port: u16, api_port: u16) -> Self {
+    fn start_embedded(config: &str, v6_port: u16, v4_port: u16, api_port: u16) -> Self {
         let path = format!(
             "{}/dora_it_v6_relay_{v6_port}.redb",
             env!("CARGO_TARGET_TMPDIR")
         );
         let _ = std::fs::remove_file(&path);
-        let config = format!(
-            "{}/tests/test_configs/v6_relay.yaml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let child = Command::new(bin_path("dora-embedded"))
+        let mut command = Command::new(bin_path("dora-embedded"));
+        command
             .args([
                 "-c",
-                &config,
+                config,
                 "-d",
                 &format!("redb://{path}"),
                 "--v4-addr",
@@ -71,17 +69,11 @@ impl DoraV6 {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to start dora-embedded");
-        thread::sleep(Duration::from_millis(500));
-        Self {
-            child,
-            store: Store::Redb { path },
-        }
+            .stderr(Stdio::null());
+        Self::spawn(command, Store::Redb { path })
     }
 
-    fn start(v6_port: u16, v4_port: u16) -> Self {
+    fn start(config: &str, v6_port: u16, v4_port: u16) -> Self {
         // dora is Postgres-only; provision a transient database for this test.
         // dora runs in the default namespace here (bound to loopback), so it
         // reaches Postgres at the same host as the admin DATABASE_URL.
@@ -89,10 +81,6 @@ impl DoraV6 {
         block_on(ip_manager::postgres::create_test_database(&db_name))
             .expect("failed to create test database");
         let db_url = pg_db_url(&db_name);
-        let config = format!(
-            "{}/tests/test_configs/v6_relay.yaml",
-            env!("CARGO_MANIFEST_DIR")
-        );
         // The v6 server no longer migrates on startup, so apply the schema first
         // with the dedicated migrator (loopback here, no namespace needed).
         let migrate = Command::new(bin_path("dora-migrate"))
@@ -103,10 +91,11 @@ impl DoraV6 {
             .status()
             .expect("failed to run dora-migrate");
         assert!(migrate.success(), "dora-migrate failed: {migrate:?}");
-        let child = Command::new(bin_path("dora-v6"))
+        let mut command = Command::new(bin_path("dora-v6"));
+        command
             .args([
                 "-c",
-                &config,
+                config,
                 "-d",
                 &db_url,
                 // ephemeral-ish v4 port so we don't need privileged :67; v4 is unused here
@@ -119,15 +108,27 @@ impl DoraV6 {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to start dora-v6");
+            .stderr(Stdio::null());
+        Self::spawn(command, Store::Postgres { db_name })
+    }
+
+    fn spawn(mut command: Command, store: Store) -> Self {
+        let child = command.spawn().expect("failed to start dora");
         // give it a moment to bind; the exchange helper also retries
         thread::sleep(Duration::from_millis(500));
         Self {
+            command,
             child,
-            store: Store::Postgres { db_name },
+            store,
         }
+    }
+
+    /// stop the server and start it again on the same store
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = self.command.spawn().expect("failed to restart dora");
+        thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -172,6 +173,10 @@ fn client(v6_port: u16) -> UdpSocket {
     sock
 }
 
+const CONFIG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/test_configs/v6_relay.yaml"
+);
 const LINK: &str = "2001:db8:1::1"; // relay link-address -> selects the network
 const PEER: &str = "fe80::5"; // client address
 
@@ -255,14 +260,14 @@ fn iana_with(addr: Ipv6Addr, iaid: u32) -> DhcpOption {
 /// Renew -> Reply, Release -> Reply(Success).
 #[test]
 fn v6_relay_ia_na_lifecycle() {
-    let _srv = DoraV6::start(15480, 15481);
+    let _srv = DoraV6::start(CONFIG, 15480, 15481);
     ia_na_lifecycle(15480);
 }
 
 /// The same lifecycle served by `dora-embedded` on a redb file.
 #[test]
 fn embedded_v6_relay_ia_na_lifecycle() {
-    let _srv = DoraV6::start_embedded(15486, 15487, 15488);
+    let _srv = DoraV6::start_embedded(CONFIG, 15486, 15487, 15488);
     ia_na_lifecycle(15486);
 }
 
@@ -326,7 +331,7 @@ fn ia_na_lifecycle(v6_port: u16) {
 /// since Rapid Commit is off in the test config).
 #[test]
 fn v6_relay_solicit_is_stable() {
-    let _srv = DoraV6::start(15482, 15483);
+    let _srv = DoraV6::start(CONFIG, 15482, 15483);
     let sock = client(15482);
     let duid = b"\x00\x03\x00\x01\xaa\xbb\xcc\xdd\xee\x02";
 
@@ -355,7 +360,7 @@ fn v6_relay_solicit_is_stable() {
 /// the configured pd_pool.
 #[test]
 fn v6_relay_prefix_delegation() {
-    let _srv = DoraV6::start(15484, 15485);
+    let _srv = DoraV6::start(CONFIG, 15484, 15485);
     let sock = client(15484);
     let duid = b"\x00\x03\x00\x01\xaa\xbb\xcc\xdd\xee\x03";
 
@@ -384,4 +389,52 @@ fn v6_relay_prefix_delegation() {
         "2001:db8:100:ff::".parse().unwrap(),
     );
     assert!(base >= lo && base <= hi, "prefix {base} from the pd_pool");
+}
+
+/// Without a configured server identifier, the generated one is kept in the
+/// database and is the same after a restart (RFC 8415 §11).
+#[test]
+fn v6_generated_server_id_survives_restart() {
+    let config = config_without_server_id(15490);
+    server_id_survives_restart(DoraV6::start(&config, 15490, 15491), 15490);
+}
+
+/// The same for `dora-embedded` on a redb file.
+#[test]
+fn embedded_v6_generated_server_id_survives_restart() {
+    let config = config_without_server_id(15492);
+    let srv = DoraV6::start_embedded(&config, 15492, 15493, 15494);
+    server_id_survives_restart(srv, 15492);
+}
+
+/// write the test config without its `server_id` section, returning the path
+fn config_without_server_id(v6_port: u16) -> String {
+    let config = std::fs::read_to_string(CONFIG).expect("read config");
+    let (_, networks) = config.split_once("    networks:").expect("networks");
+    let path = format!(
+        "{}/dora_it_v6_relay_{v6_port}.yaml",
+        env!("CARGO_TARGET_TMPDIR")
+    );
+    std::fs::write(&path, format!("v6:\n    networks:{networks}")).expect("write config");
+    path
+}
+
+fn server_id_survives_restart(mut srv: DoraV6, v6_port: u16) {
+    let sock = client(v6_port);
+    let duid = b"\x00\x03\x00\x01\xaa\xbb\xcc\xdd\xee\x04";
+    let mut sol = with_client_id(v6::Message::new(MessageType::Solicit), duid);
+    sol.opts_mut().insert(DhcpOption::IANA(IANA {
+        id: 1,
+        t1: 0,
+        t2: 0,
+        opts: DhcpOptions::new(),
+    }));
+    let server_id = |adv: v6::Message| adv.opts().get(OptionCode::ServerId).cloned();
+
+    let before = server_id(relay_exchange(&sock, &sol));
+    assert!(before.is_some(), "Advertise has a Server Identifier");
+    // a new one would have another time, which is in seconds
+    thread::sleep(Duration::from_millis(1100));
+    srv.restart();
+    assert_eq!(server_id(relay_exchange(&sock, &sol)), before);
 }

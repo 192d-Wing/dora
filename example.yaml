@@ -24,13 +24,18 @@ v4:
     # chaddr_only: false
     #
     # (default false) enable/disable BOOTP support, including reservations for BOOTP clients.
-    # BOOTP leases don't expire, so enable it only if you have BOOTP clients. Dora supports only RFC1497. BOOTP clients
+    # BOOTP leases are kept for about 9 years, so enable it only if you have BOOTP clients. Dora supports only RFC1497. BOOTP clients
     # will be assigned an IP based on their chaddr, they don't have client-ids.
-    # The `lease_time` property of a reservation will be ignored
+    # The `lease_time` property of a reservation is not sent to a BOOTP client. If the reservation matches on
+    # `chaddr` or on option 61 it is ignored and the client keeps the address. Otherwise it keeps the address only
+    # for that time after each boot: then another client that matches the reservation can get it, even if the first
+    # one still uses it. So match BOOTP clients on `chaddr` without a `class`, or set a long `lease_time`. With a `class`
+    # the address belongs to one client identifier: if boot firmware gets it with BOOTP, an operating system that
+    # sends option 61 doesn't, until the lease is released through the management API.
     #
     # bootp_enable: true
     #
-    # (default false) enable/disable rapid commit RFC4093. If enabled, and a message is received with the
+    # (default false) enable/disable rapid commit RFC4039. If enabled, and a message is received with the
     # rapid commit option, then dora will attempt a 1-step lease instead of 2.
     #
     # rapid_commit: false
@@ -174,7 +179,7 @@ v4:
                             1: # subnet mask (if not specified, comes from `interfaces`)
                                 type: ip
                                 value: 255.255.255.0
-                            3: # router (if not specified, will come from `interfaces`)
+                            3: # router (if not specified, none is sent)
                                 type: ip
                                 value:
                                     - 192.168.5.1
@@ -182,7 +187,7 @@ v4:
                                 type: ip
                                 value:
                                     - 8.8.8.8
-                            28: # broadcast addr (if not specified, comes from `interfaces`)
+                            28: # broadcast addr (if not specified but requested, comes from `interfaces`)
                                type: ip
                                value: 192.168.5.255
                     # you can add exceptions each range
@@ -226,6 +231,8 @@ v4:
     
                     # Reservations are supported based on `chaddr`, or `options`. Currently, only a single
                     # options may be specified for a match. There is no AND/OR logic for matching on options.
+                    # The address goes to one client at a time. What that means for option 82, for a `class` and for
+                    # machines that boot from the network is in docs/rfc_compliance.md, "Reservations".
                     match:
                         chaddr: f8:1a:67:1f:c9:7d
                         # OR match using an option
@@ -392,13 +399,14 @@ v4:
         # map of tsig keys. DNS servers reference these by name
         tsig_keys:
             key_foo:
-              algorithm: "hmac-sha256"
+              # hmac-sha512 or hmac-sha384. hmac-sha256 works too, hmac-sha1 and hmac-md5 don't
+              algorithm: "hmac-sha512"
               # b64 key data
               data: "<keydata>"
 
 # DHCPv6
-# v6 support is largely experimental and unfinished. There is some early support for
-# responding to INFOREQ.
+# Addresses (IA_NA), prefix delegation (IA_PD) and stateless configuration are supported.
+# docs/rfc_compliance.md lists what is missing.
 v6:
     # optional, interfaces to bind
     # interfaces:
@@ -406,7 +414,10 @@ v6:
     # optional (default false). Honor the Rapid Commit option (14): answer a
     # Solicit that carries it with a committing Reply instead of Advertise.
     rapid_commit: false
-    # Optional, if server_id is not specified, we will generate an server identifer or use previous generated server identifier(if exists). Addtionally, if all settings are the same as previous settings, we will also use previous generated server identifier.
+    # Optional. If server_id is not specified, the one in /var/lib/dora/server_id is used if that file exists. If not, one is
+    # generated at the first start and kept in the database, where every server finds the same one.
+    # If it is specified, what you leave out is generated and kept in the file at `path`, as long as the settings stay the same.
+    # So if that file doesn't survive a restart, e.g. in a container without a volume, leave server_id out or give every field.
     server_id:
         type: LLT # LLT (default) | LL | EN | UUID
         identifier: fe80::c981:b769:461a:bfb4 # Optional, set blank or remove to auto-generate link-layer address. For LLT and LL, it must be a valid link-layer address.
@@ -456,17 +467,18 @@ v6:
     # optional
     networks:
         # subnet selection:
-        # we will attempt to match first the IP of the `interfaces` field below to determine
-        # which subnet to apply, if none is specified we will use the link-local, then the global IP
-        # of the interface we received the message on.
-        # (this method should be double checked, I'm not sure it's correct)
+        # A relayed message belongs to the network that contains the link-address of the relay agent. If there is
+        # none, the client gets no address. A message sent directly belongs to the networks that the receiving
+        # interface has an address in, and to those that list it under `interfaces` below.
+        # Of nested networks, the one with the longest prefix counts for an address.
         #
         # https://kea.readthedocs.io/en/kea-1.6.0/arm/dhcp6-srv.html#dhcp6-config-subnets
         # https://datatracker.ietf.org/doc/html/rfc8415#section-13.1
         # https://techhub.hpe.com/eginfolib/networking/docs/switches/5130ei/5200-3942_l3-ip-svcs_cg/content/483572577.htm
         #
         2001:db8:1::/64: # https://en.wikipedia.org/wiki/IPv6_address#Documentation
-            # optional - what interfaces we will apply to this network
+            # optional - interfaces whose directly connected clients are on this network, if the interface has no
+            # address in it. Leave it out for networks behind relay agents: direct clients could get their addresses.
             interfaces:
                 # - enp6s0
             config:

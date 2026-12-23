@@ -54,6 +54,24 @@ impl DhcId {
             .find(|known| *known as u8 == ty)?;
         Some(Self { ty, id })
     }
+    /// The identifier to compute the DHCID from. A client identifier that has a
+    /// DUID in it (type 255, IAID, DUID: RFC 4361 §6.1) counts as that DUID (RFC
+    /// 4701 §3.5), so that it is the same on every interface and in DHCPv6.
+    ///
+    /// The second one, if any, is the whole identifier, IAID included, which
+    /// dora up to 0.9.0 used: names registered by it still have that DHCID. A name
+    /// is converted when its lease is next renewed or removed when that has ended,
+    /// so this can go in 0.11.0 if upgrades from 0.9.0 go through 0.10.
+    pub fn current(self) -> (Self, Option<Self>) {
+        // a type code and 1 to 128 octets (RFC 8415 §11.1)
+        const DUID_LEN: std::ops::RangeInclusive<usize> = 3..=130;
+        match (self.ty, self.id.as_slice()) {
+            (IdType::ClientId, [255, _, _, _, _, duid @ ..]) if DUID_LEN.contains(&duid.len()) => {
+                (Self::duid(duid), Some(self))
+            }
+            _ => (self, None),
+        }
+    }
     pub fn id(&self) -> Vec<u8> {
         if self.ty == IdType::Chaddr {
             // https://www.rfc-editor.org/rfc/rfc4701#section-3.5.3
@@ -150,6 +168,49 @@ mod tests {
             BASE64_STANDARD.encode(out),
             "AAEBOSD+XR3Os/0LozeXVqcNc7FwCfQdWL3b/NaiUDlW2No=".to_owned()
         );
+    }
+
+    /// RFC 4701 §3.6.1, with the DUID taken from a DHCPv4 client identifier.
+    #[test]
+    fn rfc4361_client_id_uses_the_duid() {
+        let duid = hex::decode("00010006412df166010203040506").unwrap();
+        let name = Name::from_str("chi6.example.com.").unwrap();
+        for iaid in [[0, 0, 0, 1], [0xde, 0xad, 0xbe, 0xef]] {
+            let id = DhcId::client_id([&[255][..], &iaid, &duid].concat());
+            let (current, legacy) = id.clone().current();
+            assert_eq!(
+                BASE64_STANDARD.encode(current.rdata(&name).unwrap()),
+                "AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA="
+            );
+            assert_eq!(legacy, Some(id));
+        }
+    }
+
+    #[test]
+    fn only_a_valid_duid_is_taken_from_a_client_id() {
+        let client_id = |ty: u8, len: usize| {
+            let mut id = vec![ty, 0, 0, 0, 1];
+            id.extend(vec![7; len]);
+            DhcId::client_id(id)
+        };
+        for len in [3, 130] {
+            let (current, legacy) = client_id(255, len).current();
+            assert_eq!(current, DhcId::duid(vec![7; len]));
+            assert_eq!(legacy, Some(client_id(255, len)));
+        }
+        for id in [
+            client_id(255, 0),
+            client_id(255, 2),
+            client_id(255, 131),
+            client_id(1, 14),
+            DhcId::client_id([255]),
+            DhcId::client_id([]),
+            // not a client identifier, whatever it starts with
+            DhcId::chaddr([255, 0, 0, 0, 1, 0, 3, 0, 1]),
+            DhcId::duid([255, 0, 0, 0, 1, 0, 3, 0, 1]),
+        ] {
+            assert_eq!(id.clone().current(), (id, None));
+        }
     }
 
     //    A DHCP server allocating the IPv4 address 192.0.2.3 to a client with

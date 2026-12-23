@@ -113,12 +113,21 @@ operations, and prefer running the API over mTLS in production.
 - **`shutdown`**: begins a graceful shutdown; the process exits after the grace
   period.
 - **`{create,update,delete}-reservation`**: change which addresses clients
-  receive (runtime reservations override config reservations and the pool).
+  receive (runtime reservations override config reservations and the pool). A DHCPv4
+  reservation applies only on the network its address belongs to, and inherits that
+  network's options. If another client holds a lease of the address, that lease is
+  not renewed any more, and the reserved client is served from the pool until it has
+  ended. Deleting a reservation leaves the lease in place. The split servers pick up
+  changes within about 5 seconds. See
+  [Reservations](./rfc_compliance.md#reservations).
 - **`release-lease`**: frees a lease immediately; the address may be handed to
   another client. `ddns_cleanup` also removes the DNS records dora
-  registered for the lease.
+  registered for the lease. Use it for a reserved address that a replaced device
+  still holds. Leave `client_id` out to release whatever lease the address has.
 - **`trigger-ddns-update`**: performs DNS updates/deletes against the configured
-  DDNS servers (v4).
+  DDNS servers (v4). Its `client_id` is what the client sent as option 61, or its
+  hardware address with `id_type: chaddr`. The `client_id` in the lease list can't be
+  used for this if the address is reserved: it can be an internal key.
 
 Every change is recorded before it is made, whether it succeeds or not, and
 retrievable via `GET /v1/operations/{operation_id}`: how the caller authenticated

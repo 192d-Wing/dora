@@ -470,6 +470,11 @@ paths:
     post:
       tags: [Actions]
       summary: Create a runtime reservation
+      description: >
+        A runtime reservation takes precedence over a config reservation and
+        the pool. If another client holds a lease of a DHCPv4 address, the
+        server gives the reserved client one from the pool until that lease has
+        ended, or no address if the network has no pool for it.
       operationId: createReservation
       requestBody:
         required: true
@@ -508,6 +513,11 @@ paths:
     post:
       tags: [Actions]
       summary: Delete a runtime reservation
+      description: >
+        The lease of the address, if any, stays: no other client gets it from the
+        pool before that lease has ended or is released. A DHCPv4 client keeps the
+        address as long as it renews it, if a range contains it, but can be offered
+        another one if it sends a DISCOVER.
       operationId: deleteReservation
       requestBody:
         required: true
@@ -652,7 +662,10 @@ components:
     ClientId:
       name: client_id
       in: query
-      description: Hex-encoded DHCP client identifier, DUID, or reservation identifier.
+      description: >
+        Hex-encoded DHCP client identifier, DUID, or reservation identifier. For
+        leases, the `client_id` as shown there, which for a reserved DHCPv4
+        address can be a longer key.
       schema:
         type: string
     ExpiresFrom:
@@ -992,6 +1005,16 @@ components:
           type: string
         client_id:
           type: string
+          description: >
+            What the lease is stored under, in hexadecimal. This is the client
+            identifier, or the hardware address of a client that sends none. For
+            two kinds of reservation it is a longer key, which starts with a zero
+            byte and the text "reserved address". If the reservation is for a
+            hardware address, without a class, the length (two bytes) and the
+            hardware address follow, as all clients with that address share the
+            lease. If it matches on the relay agent information (option 82), the
+            length and the client identifier follow, and then that option. Such a
+            key can't be used as the `client_id` of a manual DDNS request.
         expires_at:
           type: string
           format: date-time
@@ -1055,6 +1078,9 @@ components:
       additionalProperties: false
     V4Reservation:
       type: object
+      description: >
+        Applies only on the network the address belongs to, and inherits that
+        network's options.
       required: [family, ip, source, match]
       properties:
         family:
@@ -1074,8 +1100,9 @@ components:
         options:
           description: >
             Options handed to the matched client, same shape as config
-            reservation options. Accepted on create/update and returned for
-            runtime reservations.
+            reservation options. They override those inherited from the
+            network, its policy and the global options. Accepted on
+            create/update and returned for runtime reservations.
           $ref: "#/components/schemas/Cfg_options"
         class:
           description: restrict this reservation to a matched client class
@@ -1275,6 +1302,9 @@ components:
           format: ip
         client_id:
           type: string
+          description: >
+            The `client_id` the lease is shown with. The lease is released only if
+            it matches. Leave it out to release the lease whoever holds it.
         ddns_cleanup:
           type: boolean
           default: false
@@ -1299,6 +1329,12 @@ components:
           type: string
         client_id:
           type: string
+          description: >
+            The identifier the client sends, in hexadecimal: its client identifier
+            (option 61), or its hardware address with `id_type: chaddr`. Not the
+            `client_id` that the lease of a reserved address is shown with: that can
+            be an internal key, and the DHCID made from it matches no DNS record of
+            the client. Required with `hostname`.
         id_type:
           type: string
           description: >-

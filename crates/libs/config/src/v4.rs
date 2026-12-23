@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use client_classification::PacketDetails;
 use dora_core::{
     dhcproto::{
-        self,
+        self, Encodable, Encoder,
         v4::{DhcpOption, DhcpOptions, Message, OptionCode},
     },
     hickory_proto::rr::rdata::tsig::TsigAlgorithm,
@@ -34,6 +34,11 @@ pub use wire::v4::ddns::Ddns;
 
 pub const DEFAULT_LEASE_TIME: Duration = Duration::from_secs(86_400);
 
+/// Starts the key of the lease of a reserved address, see [`Reserved::lease_key`].
+/// Longer than any hardware address, and [`Config::client_id`] never returns a
+/// client identifier that starts so.
+const RESERVED_KEY: &[u8] = b"\0reserved address";
+
 /// server config for dhcpv4
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -48,11 +53,6 @@ pub struct Config {
     cache_threshold: Option<u32>,
     /// used to make a selection on which network or subnet to use
     networks: HashMap<Ipv4Net, Network>,
-    /// global options, applied as the lowest-priority layer to every response.
-    /// Already folded into each range/reservation's `opts`; kept here so paths
-    /// that answer without a range (e.g. INFORM outside any pool) can still
-    /// include them.
-    global_opts: DhcpOptions,
     v6: Option<crate::v6::Config>,
     client_classes: Option<ClientClasses>,
     ddns: Option<Ddns>,
@@ -98,7 +98,6 @@ impl TryFrom<wire::Config> for Config {
         Ok(Self {
             interfaces,
             networks,
-            global_opts,
             chaddr_only: v4.chaddr_only,
             bootp_enable: v4.bootp_enable,
             rapid_commit: v4.rapid_commit,
@@ -147,13 +146,11 @@ impl Config {
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|net| net.contains(&giaddr)))
     }
-    /// global DHCPv4 options. Already merged into every range/reservation's
-    /// options; exposed for response paths that have no range to draw from.
-    pub fn global_opts(&self) -> &DhcpOptions {
-        &self.global_opts
-    }
     pub fn v6(&self) -> Option<&crate::v6::Config> {
         self.v6.as_ref()
+    }
+    pub(crate) fn v6_mut(&mut self) -> Option<&mut crate::v6::Config> {
+        self.v6.as_mut()
     }
     /// return the flood threshold config
     pub fn flood_threshold(&self) -> Option<FloodThreshold> {
@@ -183,6 +180,17 @@ impl Config {
         self.network(ip)
             .and_then(|net| net.server_id)
             .or_else(|| self.find_network(iface).map(|i| i.ip()))
+    }
+
+    /// Whether `ip` identifies this server: a server with several addresses must
+    /// accept any of them as server identifier (RFC 2131 §4.1). These are the
+    /// addresses of the configured interfaces and every network's `server_id`.
+    pub fn is_server_id(&self, ip: Ipv4Addr) -> bool {
+        self.interfaces
+            .iter()
+            .flat_map(|int| &int.ips)
+            .any(|addr| addr.ip() == ip)
+            || self.networks.values().any(|net| net.server_id == Some(ip))
     }
 
     /// return the optional explicitly bound interfaces if there are any
@@ -234,12 +242,14 @@ impl Config {
     /// address as its option 61 and be taken for it. An option 61 that looks
     /// like an Ethernet address but isn't the sender's own is therefore kept
     /// apart by a leading 0, the type of an identifier that is not a hardware
-    /// address (RFC 2132 §9.14).
+    /// address (RFC 2132 §9.14), and so is one that looks like a
+    /// [`Reserved::lease_key`].
     pub fn client_id<'a>(&self, msg: &'a Message) -> Cow<'a, [u8]> {
         const ETHERNET_ADDR_LEN: usize = 6;
         match msg.opts().get(OptionCode::ClientIdentifier) {
             Some(DhcpOption::ClientIdentifier(id)) if !self.chaddr_only => {
-                if id.len() == ETHERNET_ADDR_LEN && id != msg.chaddr() {
+                let foreign_addr = id.len() == ETHERNET_ADDR_LEN && id != msg.chaddr();
+                if foreign_addr || id.starts_with(RESERVED_KEY) {
                     let mut tagged = vec![0];
                     tagged.extend_from_slice(id);
                     Cow::Owned(tagged)
@@ -398,22 +408,12 @@ fn build_network(
             _ => None,
         })
         .collect::<Result<_>>()?;
-    let reserved_opts = reservations
-        .iter()
-        .filter_map(|res| match &res.condition {
-            wire::v4::Condition::Options(match_opts) => {
-                // TODO: we only support matching on a single option currently.
-                // A reservation can match on chaddr OR a single option value.
-                match match_opts.values.0.iter().next() {
-                    Some((code, opt)) => {
-                        Some(build_reserved(res).map(|r| (*code, (opt.clone(), r))))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect::<Result<_>>()?;
+    let mut reserved_opts = ReservedOpts::default();
+    for res in &reservations {
+        if let Some(opt) = res.condition.match_option() {
+            reserved_opts.insert(opt.clone(), build_reserved(res)?);
+        }
+    }
 
     Ok(Network {
         server_id,
@@ -424,6 +424,7 @@ fn build_network(
         reserved_macs,
         reserved_opts,
         reserved_ips,
+        inherited: net_ctx,
         authoritative,
         ping_timeout_ms: Duration::from_millis(ping_timeout_ms),
         server_name,
@@ -443,9 +444,12 @@ pub struct Network {
     reserved_macs: HashMap<MacAddr, Reserved>,
     /// Reserved addresses based on opt
     /// Currently only support matching on a single option
-    reserved_opts: HashMap<OptionCode, (DhcpOption, Reserved)>,
+    reserved_opts: ReservedOpts,
     /// every reserved address; already excluded from `ranges`
     reserved_ips: HashSet<Ipv4Addr>,
+    /// the network, policy and global options and the subnet mask, which every
+    /// range and reservation inherits
+    inherited: DhcpOptions,
     /// Will send an ICMP echo request to an IP before OFFER
     /// Should this be a global configuration?
     ping_check: bool,
@@ -463,19 +467,12 @@ impl Network {
     pub fn set_subnet(&mut self, subnet: Ipv4Net) -> &mut Self {
         self.subnet = subnet;
         let mask = DhcpOption::SubnetMask(subnet.netmask());
-        for range in &mut self.ranges {
-            if range.opts.get(OptionCode::SubnetMask).is_none() {
-                range.opts.insert(mask.clone());
-            }
-        }
-        for res in self.reserved_macs.values_mut() {
-            if res.opts.get(OptionCode::SubnetMask).is_none() {
-                res.opts.insert(mask.clone());
-            }
-        }
-        for (_, res) in self.reserved_opts.values_mut() {
-            if res.opts.get(OptionCode::SubnetMask).is_none() {
-                res.opts.insert(mask.clone());
+        let ranges = self.ranges.iter_mut().map(|range| &mut range.opts);
+        let macs = self.reserved_macs.values_mut().map(|res| &mut res.opts);
+        let opts = self.reserved_opts.values_mut().map(|res| &mut res.opts);
+        for opts in ranges.chain(macs).chain(opts).chain([&mut self.inherited]) {
+            if opts.get(OptionCode::SubnetMask).is_none() {
+                opts.insert(mask.clone());
             }
         }
         self
@@ -528,11 +525,23 @@ impl Network {
             .iter()
             .filter(move |range| range.match_class(classes))
     }
+    /// The options every range and reservation of this network inherits: its own,
+    /// those of its policy, the global ones and the subnet mask.
+    pub fn opts(&self) -> &DhcpOptions {
+        &self.inherited
+    }
     /// get all reservations for this network
     pub fn get_reservations(&self) -> impl Iterator<Item = &Reserved> {
         self.reserved_macs
             .values()
-            .chain(self.reserved_opts.values().map(|(_, r)| r))
+            .chain(self.reserved_opts.values())
+    }
+    /// Add what a reservation of this network inherits: the options of the
+    /// network, its policy and the global ones, and the subnet mask. Config
+    /// reservations are built that way; this is for runtime reservations.
+    pub fn resolve_reserved(&self, mut res: Reserved) -> Reserved {
+        res.opts = fold_opts(res.opts, &[&self.inherited]);
+        res
     }
     /// whether `ip` is reserved for some client of this network
     pub fn is_reserved(&self, ip: Ipv4Addr) -> bool {
@@ -550,10 +559,7 @@ impl Network {
     /// Based on a `DhcpOption`, find if there is a reservation where
     /// the value matches
     pub fn get_reserved_opt(&self, opt: &DhcpOption) -> Option<&Reserved> {
-        match self.reserved_opts.get(&opt.into()) {
-            Some((val, res)) if val == opt => Some(res),
-            _ => None,
-        }
+        self.reserved_opts.get(opt)
     }
     /// Given some `opts`, search to see if there is a match with a reservation
     /// client classes must also match
@@ -562,18 +568,9 @@ impl Network {
         opts: &DhcpOptions,
         classes: Option<&[String]>,
     ) -> Option<&Reserved> {
-        for (_, opt) in opts.iter() {
-            if matches!(opt, DhcpOption::MessageType(_)) {
-                // skip matching on message type
-                continue;
-            }
-            if let Some(res) = self.get_reserved_opt(opt)
-                && res.match_class(classes)
-            {
-                return Some(res);
-            }
-        }
-        None
+        self.reserved_opts
+            .search(opts)
+            .find(|res| res.match_class(classes))
     }
     /// Return `true` if ip is in a range for a given `network`, `false` otherwise
     pub fn in_range<I: Into<Ipv4Addr>>(&self, ip: I) -> bool {
@@ -769,6 +766,87 @@ impl Reserved {
     pub fn condition(&self) -> &Condition {
         &self.condition
     }
+    /// What the lease of the reserved address is stored under, for the client with
+    /// this hardware address and client identifier.
+    ///
+    /// That is its client identifier, as for any other lease, with two exceptions:
+    /// - If every client on the hardware address matches the reservation, they
+    ///   share the lease, e.g. boot firmware and the operating system. Then it is
+    ///   the [`reserved_key`] of the hardware address.
+    /// - [`Self::relay_key`]
+    pub fn lease_key(&self, chaddr: &[u8], client_id: &[u8]) -> Vec<u8> {
+        match self.condition {
+            Condition::Mac(_) if self.class.is_none() && !chaddr.is_empty() => reserved_key(chaddr),
+            _ => self
+                .relay_key(client_id)
+                .unwrap_or_else(|| client_id.to_vec()),
+        }
+    }
+
+    /// The key for the lease of a reservation that matches on the relay agent
+    /// information (option 82), `None` for any other: the [`reserved_key`] of the
+    /// client identifier, followed by the value the reservation matches on.
+    ///
+    /// Renewals go past the relay agent and lack the option (RFC 3046 §2.2). The
+    /// key still shows then that this client has the address because of this
+    /// reservation, and not since before the address was reserved or for a value
+    /// the reservation had earlier.
+    pub fn relay_key(&self, client_id: &[u8]) -> Option<Vec<u8>> {
+        let opt = self.condition.match_option()?;
+        if client_id.is_empty() || !matches!(opt, DhcpOption::RelayAgentInformation(_)) {
+            return None;
+        }
+        let mut value = Vec::new();
+        opt.encode(&mut Encoder::new(&mut value)).ok()?;
+        let mut key = reserved_key(client_id);
+        key.append(&mut value);
+        Some(key)
+    }
+}
+
+/// The key for a reserved address of `id`, a hardware address or a client
+/// identifier. The two can't be confused: only a client that has the hardware
+/// address can have a client identifier that is the same 6 bytes, see
+/// [`Config::client_id`].
+pub fn reserved_key(id: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(id.len()).unwrap_or(u16::MAX);
+    [RESERVED_KEY, &len.to_be_bytes(), id].concat()
+}
+
+/// Reservations that match on an option, one for each code and value.
+/// `DhcpOption` compares only codes in its `Ord`, so it can't be a map key.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ReservedOpts(HashMap<OptionCode, Vec<(DhcpOption, Reserved)>>);
+
+impl ReservedOpts {
+    /// Add a reservation, replacing one that matches on the same option value.
+    pub(crate) fn insert(&mut self, opt: DhcpOption, res: Reserved) {
+        let same_code = self.0.entry((&opt).into()).or_default();
+        same_code.retain(|(val, _)| *val != opt);
+        same_code.push((opt, res));
+    }
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn get(&self, opt: &DhcpOption) -> Option<&Reserved> {
+        let same_code = self.0.get(&opt.into())?;
+        same_code
+            .iter()
+            .find_map(|(val, res)| (val == opt).then_some(res))
+    }
+    /// The reservations that match one of `opts`
+    pub(crate) fn search<'a>(&'a self, opts: &DhcpOptions) -> impl Iterator<Item = &'a Reserved> {
+        opts.iter()
+            // skip matching on message type
+            .filter(|(_, opt)| !matches!(opt, DhcpOption::MessageType(_)))
+            .filter_map(|(_, opt)| self.get(opt))
+    }
+    fn values(&self) -> impl Iterator<Item = &Reserved> {
+        self.0.values().flatten().map(|(_, res)| res)
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Reserved> {
+        self.0.values_mut().flatten().map(|(_, res)| res)
+    }
 }
 
 impl From<wire::v4::IpRange> for NetRange {
@@ -941,9 +1019,10 @@ mod tests {
         // global domain_name is present here (no more-specific override)
         assert!(r3.opts().get(C::DomainName).is_some());
 
-        // and the global opts accessor exposes the same globals
+        // and the network itself has them, for answers without a range
+        let net = cfg.network([10, 0, 1, 1]).expect("network 10.0.1.0/24");
         assert_eq!(
-            cfg.global_opts().get(C::DomainNameServer),
+            net.opts().get(C::DomainNameServer),
             Some(&O::DomainNameServer(vec![[9, 9, 9, 9].into()]))
         );
     }
@@ -1186,15 +1265,9 @@ v4:
         let mut another = res.clone();
         another.ip = [192, 168, 0, 130].into();
 
-        let mut reserved_opts = HashMap::new();
-        reserved_opts.insert(
-            OptionCode::DomainNameServer,
-            (DhcpOption::DomainNameServer(vec![[8, 8, 8, 8].into()]), res),
-        );
-        reserved_opts.insert(
-            OptionCode::NisDomain,
-            (DhcpOption::NisDomain(b"testdomain.com.".to_vec()), another),
-        );
+        let mut reserved_opts = ReservedOpts::default();
+        reserved_opts.insert(DhcpOption::DomainNameServer(vec![[8, 8, 8, 8].into()]), res);
+        reserved_opts.insert(DhcpOption::NisDomain(b"testdomain.com.".to_vec()), another);
         let net = Network {
             subnet: "192.168.0.0/24".parse().unwrap(),
             reserved_opts,
@@ -1205,5 +1278,120 @@ v4:
             .get_reserved_opt(&DhcpOption::DomainNameServer(vec![[8, 8, 8, 8].into()]))
             .unwrap();
         assert_eq!(res.ip, Ipv4Addr::new(192, 168, 0, 120));
+    }
+
+    #[test]
+    fn two_config_reservations_on_one_option_code() {
+        let cfg = Config::new(
+            r#"
+v4:
+  networks:
+    10.0.1.0/24:
+      reservations:
+        - { ip: 10.0.1.51, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { options: { values: { 12: { type: str, value: one } } } } }
+        - { ip: 10.0.1.52, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { options: { values: { 12: { type: str, value: two } } } } }
+"#,
+        )
+        .unwrap();
+        let net = cfg.network([10, 0, 1, 1]).unwrap();
+        let mask = DhcpOption::SubnetMask([255, 255, 255, 0].into());
+        for (name, ip) in [("one", [10, 0, 1, 51]), ("two", [10, 0, 1, 52])] {
+            let opts = DhcpOptions::from_iter([DhcpOption::Hostname(name.into())]);
+            let res = net.search_reserved_opt(&opts, None).unwrap();
+            assert_eq!(res.ip(), Ipv4Addr::from(ip));
+            assert_eq!(res.opts().get(OptionCode::SubnetMask), Some(&mask));
+        }
+        assert_eq!(net.get_reservations().count(), 2);
+    }
+
+    /// RFC 2131 §4.1: any address of the server identifies it
+    #[test]
+    fn every_own_address_is_a_server_id() {
+        let mut cfg = Config::new(
+            r#"
+v4:
+  networks:
+    10.0.1.0/24: { server_id: 10.0.1.9 }
+    10.0.2.0/24: {}
+"#,
+        )
+        .unwrap();
+        let int = |index, ips: &[&str]| NetworkInterface {
+            name: format!("eth{index}"),
+            description: String::new(),
+            index,
+            mac: None,
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            flags: 0,
+        };
+        cfg.interfaces = vec![
+            int(1, &["10.0.1.1/24", "10.0.3.1/24"]),
+            int(2, &["10.0.2.1/24", "2001:db8::1/64"]),
+        ];
+        for own in [[10, 0, 1, 1], [10, 0, 3, 1], [10, 0, 2, 1], [10, 0, 1, 9]] {
+            assert!(cfg.is_server_id(own.into()), "{own:?}");
+        }
+        for foreign in [[10, 0, 1, 2], [10, 0, 2, 9], [0, 0, 0, 0]] {
+            assert!(!cfg.is_server_id(foreign.into()), "{foreign:?}");
+        }
+    }
+
+    /// No message leads to a client identifier that is also a key of a reservation.
+    #[test]
+    fn lease_key_is_no_client_id() {
+        let cfg = Config::new(
+            r#"
+v4:
+  networks:
+    10.0.1.0/24:
+      reservations:
+        - { ip: 10.0.1.51, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { options: { values: { 82: { type: hex, value: "01026869" } } } } }
+        - { ip: 10.0.1.52, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { options: { values: { 12: { type: str, value: two } } } } }
+        - { ip: 10.0.1.53, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { chaddr: "02:00:00:00:00:01" } }
+        - { ip: 10.0.1.54, config: { lease_time: { default: 60 } }, options: { values: {} },
+            match: { options: { values: { 61: { type: hex, value: "00aabbcc" } } } } }
+        - { ip: 10.0.1.55, config: { lease_time: { default: 60 } }, options: { values: {} },
+            class: fleet, match: { chaddr: "02:00:00:00:00:02" } }
+"#,
+        )
+        .unwrap();
+        let net = cfg.network([10, 0, 1, 1]).unwrap();
+        let find = |last| {
+            net.get_reservations()
+                .find(|res| res.ip() == Ipv4Addr::new(10, 0, 1, last))
+                .unwrap()
+        };
+        let chaddr = [2, 0, 0, 0, 0, 1];
+        let id = [0, b'o', b's'];
+        let key = find(51).lease_key(&chaddr, &id);
+        assert_eq!(
+            key,
+            [RESERVED_KEY, &[0, 3], &id[..], &[82, 4, 1, 2, b'h', b'i']].concat()
+        );
+        assert_eq!(find(51).relay_key(&id).as_ref(), Some(&key));
+        assert_eq!(find(51).relay_key(&[]), None);
+        // a hardware address, for all clients that have it
+        assert_eq!(
+            find(53).lease_key(&chaddr, &id),
+            [RESERVED_KEY, &[0, 6], &chaddr[..]].concat()
+        );
+        // all others are for one client
+        for last in [52, 54, 55] {
+            assert_eq!(find(last).lease_key(&chaddr, &id), id);
+            assert_eq!(find(last).relay_key(&id), None);
+        }
+
+        // hardware addresses have 16 bytes at most
+        const { assert!(RESERVED_KEY.len() > 16) };
+        let mut msg = Message::default();
+        msg.set_chaddr(&chaddr);
+        msg.opts_mut()
+            .insert(DhcpOption::ClientIdentifier(key.clone()));
+        assert_eq!(cfg.client_id(&msg)[..], [&[0], &key[..]].concat());
     }
 }

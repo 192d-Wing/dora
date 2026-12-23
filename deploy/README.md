@@ -90,6 +90,40 @@ and set `--external-api-tls-cert` / `--external-api-tls-key` /
 helm upgrade dora deploy/chart/ -f <site values> --set-file db.password=db-password.txt
 ```
 
+Back up the database and read the [changelog](../CHANGELOG.md) first. Every pod
+applies pending database migrations before it starts, while the pods of the previous
+version keep serving.
+
+### DHCPv6 server identifier
+
+All DHCPv6 pods must have the same server identifier. Without `v6.server_id` in the
+DHCP config, dora generates one and keeps it in the database, which is the simplest
+choice here. If you do set `server_id`, give every field of it: what you leave out is
+generated and kept in a file, and each pod has its own, which is lost with the pod.
+
+### Rolling back to 0.9.0
+
+A pod of an earlier version doesn't start on a database with a newer migration:
+its `migrate` init container fails with `was previously applied but is missing`. To
+go back from a later version to 0.9.0, undo the migration that came after it, then
+roll back at once. If a pod of the newer version starts in between, it applies the
+migration again; then repeat the second command.
+
+```sh
+kubectl -n <namespace> delete job usg-dora-migrate --ignore-not-found
+kubectl -n <namespace> exec usg-dora-db-0 -c postgres -- \
+  psql -U dora -d dora -v ON_ERROR_STOP=1 -c "BEGIN;
+    ALTER TABLE server_state DROP COLUMN server_duid;
+    DELETE FROM _sqlx_migrations WHERE version = 20261223120000;
+    COMMIT;"
+helm rollback dora
+```
+
+Use your `db.user` and `db.name` if you changed them. Leases and reservations are
+not affected. DHCPv6 servers of 0.9.0 generate a new identifier at every start unless
+`server_id` is set, and 0.9.0 can't update or remove DNS names that a newer version
+has converted.
+
 ## Uninstalling
 
 ```sh

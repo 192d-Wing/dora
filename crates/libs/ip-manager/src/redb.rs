@@ -19,7 +19,7 @@
 //! | `operations`           | operation id                      | [`OperationRec`] |
 //! | `runtime_reservations` | `(family, ip)`                    | [`ReservationRec`] |
 //! | `config_candidates`    | candidate id                      | [`CandidateRec`] |
-//! | `server_state`         | `"mode"`                          | mode string    |
+//! | `server_state`         | `"mode"`, `"server_duid"`         | mode, DUID hex |
 //!
 //! redb orders integer keys numerically and byte arrays lexicographically, so
 //! the range scans the allocator needs (lowest expired address, highest
@@ -37,7 +37,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -80,6 +83,7 @@ const SERVER_STATE: TableDefinition<&str, &str> = TableDefinition::new("server_s
 
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const MODE_KEY: &str = "mode";
+const SERVER_DUID_KEY: &str = "server_duid";
 const IA_NA_PREFIX_LEN: u8 = 128;
 
 // ---------------------------------------------------------------------------
@@ -112,6 +116,8 @@ pub enum RedbError {
     InvalidStatus(String),
     #[error("malformed address of {0} bytes in a stored record")]
     InvalidAddress(usize),
+    #[error("malformed server DUID in table `server_state`")]
+    InvalidServerDuid(#[source] hex::FromHexError),
     #[error("key already exists: {0}")]
     AlreadyExists(String),
     #[error("database schema version {found} is newer than this build supports ({supported})")]
@@ -540,6 +546,8 @@ struct Inner {
     two_phase_commit: bool,
     path: PathBuf,
     _tmp: Option<tempfile::TempDir>,
+    /// set by [`RedbDb::fail_for_test`]
+    failing: AtomicBool,
 }
 
 impl std::fmt::Debug for Inner {
@@ -548,6 +556,15 @@ impl std::fmt::Debug for Inner {
             .field("path", &self.path)
             .field("durability", &self.durability)
             .finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    fn check_failing(&self) -> Result<()> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("store fails for a test").into());
+        }
+        Ok(())
     }
 }
 
@@ -592,6 +609,12 @@ impl RedbDb {
         )
     }
 
+    /// From now on every call on this store and its clones fails.
+    #[doc(hidden)]
+    pub async fn fail_for_test(&self) {
+        self.inner.failing.store(true, Ordering::Relaxed);
+    }
+
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
@@ -622,6 +645,7 @@ impl RedbDb {
             two_phase_commit: opts.two_phase_commit,
             path,
             _tmp: tmp,
+            failing: AtomicBool::new(false),
         });
         if opts.sync == SyncMode::Lazy {
             spawn_flusher(Arc::downgrade(&inner), opts.flush_interval);
@@ -635,6 +659,7 @@ impl RedbDb {
         R: Send + 'static,
     {
         let inner = Arc::clone(&self.inner);
+        inner.check_failing()?;
         tokio::task::spawn_blocking(move || {
             let txn = inner.db.begin_read()?;
             f(&txn)
@@ -659,6 +684,7 @@ impl RedbDb {
         // every other writer waits as a cheap future (FIFO)
         let _serialize = self.inner.write_lock.lock().await;
         let inner = Arc::clone(&self.inner);
+        inner.check_failing()?;
         tokio::task::spawn_blocking(move || {
             let mut txn = inner.db.begin_write()?;
             txn.set_durability(durability)?;
@@ -1915,6 +1941,20 @@ impl Storage for RedbDb {
         })
         .await
     }
+
+    async fn server_duid_or_insert(&self, candidate: &[u8]) -> Result<Vec<u8>> {
+        let candidate = candidate.to_vec();
+        self.with_write(move |txn| {
+            let mut table = txn.open_table(SERVER_STATE)?;
+            let stored = table.get(SERVER_DUID_KEY)?.map(|g| hex::decode(g.value()));
+            if let Some(duid) = stored {
+                return Ok(Txn::Abort(duid.map_err(RedbError::InvalidServerDuid)?));
+            }
+            table.insert(SERVER_DUID_KEY, hex::encode(&candidate).as_str())?;
+            Ok(Txn::Commit(candidate))
+        })
+        .await
+    }
 }
 
 fn all_candidates(txn: &ReadTransaction) -> Result<Vec<ConfigCandidateRecord>> {
@@ -1957,6 +1997,7 @@ mod redb_tests {
             db.insert(ip, net, &[1, 2, 3], exp, Some(IpState::Lease))
                 .await?;
             db.set_server_mode("drain").await?;
+            db.server_duid_or_insert(&[0, 1, 2]).await?;
         }
         let db = RedbDb::open(&path, RedbOptions::default())?;
         let all = db.select_all().await?;
@@ -1964,6 +2005,7 @@ mod redb_tests {
         assert_eq!(all[0].as_ref().ip(), ip);
         assert_eq!(all[0].as_ref().id(), Some(&[1u8, 2, 3][..]));
         assert_eq!(db.get_server_mode().await?, Some("drain".to_owned()));
+        assert_eq!(db.server_duid_or_insert(&[9]).await?, [0, 1, 2]);
         Ok(())
     }
 

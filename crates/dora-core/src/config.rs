@@ -6,6 +6,9 @@ pub mod cli {
     /// default dhcpv6 multicast group
     pub static ALL_DHCP_RELAY_AGENTS_AND_SERVERS: Ipv6Addr =
         Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+    /// dhcpv6 multicast group of all servers in the site, where relay agents send
+    /// to by default (RFC 8415 §7.1, §19)
+    pub static ALL_DHCP_SERVERS: Ipv6Addr = Ipv6Addr::new(0xff05, 0, 0, 0, 0, 0, 1, 3);
     // pub static ALL_ROUTERS_MULTICAST: &str = "[ff01::2]";
     // pub static ALL_NODES_MULTICAST: &str = "[ff01::1]";
     /// Default dhcpv4 addr
