@@ -102,7 +102,7 @@ graph LR
         MIG["dora-migrate<br/><i>run-once</i>"]
     end
 
-    V4 --> PG[("PostgreSQL<br/>leases · reservations ·<br/>operations · config candidates")]
+    V4 --> PG[("PostgreSQL<br/>leases · reservations ·<br/>operations · config candidates ·<br/>mode · DHCPv6 server DUID")]
     V6 --> PG
     API --> PG
     MIG -->|applies schema| PG
@@ -162,8 +162,11 @@ in [embedded.md](./embedded.md).
 ## Service startup
 
 Each server shares the same bootstrap sequence from `dora-runtime`, then wires its
-own role. The v4 server is shown; v6 is identical with the v6 plugin chain, and the
-API skips the datapath entirely.
+own role. The v4 server is shown; v6 is identical with the v6 plugin chain, except
+that it first settles its server identifier (`init_server_id` in `leases-v6`): from
+the config, else from a file, else from the database, where the first server to start
+stores the one it generated. If the database can't be read, it exits. The API skips the
+datapath entirely.
 
 ```mermaid
 sequenceDiagram
@@ -198,8 +201,8 @@ by `dora-core`. Each plugin can answer, mutate, or pass the message along.
 flowchart LR
     C["client / relay"] -->|DISCOVER / REQUEST| U["UDP listener<br/>(dora-core)"]
     U --> MT["MsgType<br/><i>parse, mode gate</i>"]
-    MT --> SA["StaticAddr<br/><i>reservations</i>"]
-    SA --> LE["Leases<br/><i>allocate / renew</i>"]
+    MT --> SA["StaticAddr<br/><i>find reservation</i>"]
+    SA --> LE["Leases<br/><i>claim reserved address /<br/>allocate / renew</i>"]
     LE --> IPM["ip-manager"]
     IPM --> PG[("PostgreSQL")]
     LE -->|OFFER / ACK| C
@@ -207,6 +210,10 @@ flowchart LR
     classDef store fill:#7c3aed,stroke:#5b21b6,color:#fff;
     class PG store;
 ```
+
+`StaticAddr` only finds the reservation that applies to the client and passes it on.
+`Leases` claims the reserved address in the store, like any other lease, and builds
+the reply. If the store fails, there is no reply.
 
 The v6 server uses the same shape with `MsgType → LeasesV6`. `MsgType` consults the
 API-managed **server mode** (normal / maintenance / drain) to decide whether to
@@ -257,15 +264,16 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
 ## Design notes
 
 - **Storage is the coordination point.** The services never call each other. Leases,
-  runtime reservations, operation/audit records, and config candidates all live in
+  runtime reservations, operation/audit records, config candidates, the server mode
+  and the generated DHCPv6 server identifier all live in
   the store (Postgres for the split services, a redb file for `dora-embedded`),
   behind the `ip_manager::Storage` trait. A backend-neutral conformance suite in
   `ip-manager` runs against every backend so they allocate identically.
 - **Mode & reservations are per-process in memory.** `SharedMode` and the in-memory
-  `RuntimeReservations` are populated per process at startup (reservations are warm-
-  loaded from the DB). A mode change made through the API does **not** propagate
-  in-memory to the datapaths — this was already true for any role-split deployment
-  and is out of scope for the split itself; durable coordination is via the DB.
+  `RuntimeReservations` are populated per process at startup. The API writes changes
+  to the DB, and the split services read both again every 5 seconds
+  (`spawn_state_refresher`). Until then a server can still use an old reservation;
+  the lease in the DB decides who has the address.
 - **Migrations are owned by `dora-migrate`.** Servers use `PostgresDb::connect`
   (non-migrating); only the migrator calls `PostgresDb::migrate`. This removes the
   startup race where multiple services/replicas would try to migrate the shared DB

@@ -8,7 +8,7 @@
 //!
 //! v4 reservations reuse the config match predicate (`Condition`: MAC or a
 //! single option) and resolve to a [`crate::v4::Reserved`] so they flow through
-//! the exact same `StaticAddr` assignment path as config reservations. v6
+//! the exact same path (`StaticAddr`, then `Leases`) as config reservations. v6
 //! reservations match on the client DUID and resolve to a reserved IA_NA address
 //! plus an optional IA_PD prefix.
 
@@ -23,14 +23,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use dora_core::{
-    dhcproto::v4::{DhcpOption, DhcpOptions, OptionCode},
+    dhcproto::v4::{DhcpOption, DhcpOptions},
     pnet::util::MacAddr,
 };
 use ipnet::Ipv6Net;
 use parking_lot::RwLock;
 
 use crate::{
-    v4::Reserved,
+    v4::{Network, Reserved, ReservedOpts},
     wire::v4::{Condition, NetworkConfig, Options, ReservedIp},
 };
 
@@ -102,14 +102,11 @@ impl RuntimeReservation {
         match_to_value(&self.match_)
     }
 
-    /// For an option-match v4 reservation, the option code it is indexed by in
-    /// the lookup table (only the first option is used, mirroring config).
-    fn first_option_code(&self) -> Option<OptionCode> {
+    /// For an option-match v4 reservation, the option it matches on.
+    fn match_option(&self) -> Option<&DhcpOption> {
         match &self.match_ {
-            ResMatch::V4(Condition::Options(opts)) => {
-                opts.values.0.iter().next().map(|(code, _)| *code)
-            }
-            _ => None,
+            ResMatch::V4(condition) => condition.match_option(),
+            ResMatch::V6Duid(_) => None,
         }
     }
 
@@ -240,8 +237,8 @@ struct Inner {
     entries: BTreeMap<(String, IpAddr), RuntimeReservation>,
     /// v4 fast path (mirrors config `reserved_macs`)
     reserved_macs: HashMap<MacAddr, Reserved>,
-    /// v4 option match (mirrors config `reserved_opts`): code -> (option, reserved)
-    reserved_opts: HashMap<OptionCode, (DhcpOption, Reserved)>,
+    /// v4 option match (mirrors config `reserved_opts`)
+    reserved_opts: ReservedOpts,
     /// v6 fast path: DUID -> reserved address/prefix
     v6_duids: HashMap<Vec<u8>, V6Reserved>,
 }
@@ -255,20 +252,18 @@ impl RuntimeReservations {
     /// Replace the store's contents with `reservations` (used to warm the store
     /// on startup and to re-sync it from the database).
     ///
-    /// This is a full replace, not a merge: `entries` is cleared first, so a
-    /// reservation that was deleted from the source (e.g. via the API) is also
-    /// dropped here. Without the clear, a periodic re-sync would only ever add
-    /// rows and never remove deleted ones. `rebuild_indexes` then rebuilds the
-    /// fast-path maps from the new `entries`.
+    /// This is a full replace, not a merge, so a reservation that was deleted
+    /// from the source (e.g. via the API) is also dropped here. Otherwise a
+    /// periodic re-sync would only ever add rows and never remove deleted ones.
     pub fn load(&self, reservations: impl IntoIterator<Item = RuntimeReservation>) {
-        let mut inner = self.inner.write();
-        inner.entries.clear();
+        let mut new = Inner::default();
         for res in reservations {
-            inner
-                .entries
-                .insert((res.family().to_string(), res.ip), res);
+            new.entries.insert((res.family().to_string(), res.ip), res);
         }
-        inner.rebuild_indexes();
+        new.rebuild_indexes();
+        // every packet needs the lock for its lookup, so only swap under it
+        let old = std::mem::replace(&mut *self.inner.write(), new);
+        drop(old);
     }
 
     /// Insert a reservation, returning the entry it replaced (if any) so the
@@ -276,8 +271,7 @@ impl RuntimeReservations {
     /// (create) an existing address is [`ReservationError::AddressExists`]; with
     /// `replace = true` (update) a *missing* address is
     /// [`ReservationError::NotFound`]. Either way a match that already points at a
-    /// different address — or, for an option match, reuses another reservation's
-    /// option code — is [`ReservationError::MatchExists`].
+    /// different address is [`ReservationError::MatchExists`].
     pub fn insert(
         &self,
         res: RuntimeReservation,
@@ -292,17 +286,16 @@ impl RuntimeReservations {
         if replace && !exists {
             return Err(ReservationError::NotFound);
         }
-        // reject a duplicate match that resolves to a different address, including
-        // an option match that would collide on the same option code (the lookup
-        // index is keyed by code, so two would silently shadow each other)
-        let new_opt_code = res.first_option_code();
+        // reject a duplicate match that resolves to a different address. Of an
+        // option match only the first option counts, so compare that one too
+        let new_opt = res.match_option();
         for ((_, ip), e) in inner.entries.iter() {
             if *ip == res.ip {
                 continue;
             }
             let same_match = e.match_ == res.match_;
-            let same_opt_code = new_opt_code.is_some() && e.first_option_code() == new_opt_code;
-            if same_match || same_opt_code {
+            let same_opt = new_opt.is_some() && e.match_option() == new_opt;
+            if same_match || same_opt {
                 return Err(ReservationError::MatchExists);
             }
         }
@@ -377,30 +370,33 @@ impl RuntimeReservations {
     /// matching request option, honoring class matches. Mirrors the config
     /// `get_reserved_mac` / `search_reserved_opt` semantics. `mac` is `None` when
     /// the request has no 6-byte chaddr, in which case only option matches apply.
+    ///
+    /// Like a config reservation it applies only in its own network, `net` being
+    /// the one the client is on (RFC 2131 §4.3.1), and inherits its options.
     pub fn lookup_v4(
         &self,
+        net: &Network,
         mac: Option<MacAddr>,
         opts: &DhcpOptions,
         classes: Option<&[String]>,
     ) -> Option<Reserved> {
         let inner = self.inner.read();
-        if let Some(res) = mac.and_then(|mac| inner.reserved_macs.get(&mac))
-            && res.match_class(classes)
-        {
-            return Some(res.clone());
+        mac.and_then(|mac| inner.reserved_macs.get(&mac))
+            .into_iter()
+            .chain(inner.reserved_opts.search(opts))
+            .find(|res| net.full_subnet().contains(&res.ip()) && res.match_class(classes))
+            .map(|res| net.resolve_reserved(res.clone()))
+    }
+
+    /// The reservation of the v4 address `ip`, whoever it is for, with what it
+    /// inherits from its network `net`.
+    pub fn reserved_v4(&self, net: &Network, ip: Ipv4Addr) -> Option<Reserved> {
+        if !net.full_subnet().contains(&ip) {
+            return None;
         }
-        for (_, opt) in opts.iter() {
-            if matches!(opt, DhcpOption::MessageType(_)) {
-                continue;
-            }
-            if let Some((val, res)) = inner.reserved_opts.get(&opt.into())
-                && val == opt
-                && res.match_class(classes)
-            {
-                return Some(res.clone());
-            }
-        }
-        None
+        let inner = self.inner.read();
+        let res = inner.entries.get(&("v4".to_owned(), ip.into()))?;
+        matches!(res.match_, ResMatch::V4(_)).then(|| net.resolve_reserved(to_v4_reserved(ip, res)))
     }
 
     /// v6 datapath lookup: the reserved address/prefix for this DUID, if any.
@@ -422,11 +418,10 @@ impl Inner {
                 (ResMatch::V4(Condition::Mac(mac)), IpAddr::V4(ip)) => {
                     self.reserved_macs.insert(*mac, to_v4_reserved(ip, res));
                 }
-                (ResMatch::V4(Condition::Options(match_opts)), IpAddr::V4(ip)) => {
-                    // single-option match, mirroring config (v4.rs From<Net>)
-                    if let Some((code, opt)) = match_opts.values.0.iter().next() {
+                (ResMatch::V4(Condition::Options(_)), IpAddr::V4(ip)) => {
+                    if let Some(opt) = res.match_option() {
                         self.reserved_opts
-                            .insert(*code, (opt.clone(), to_v4_reserved(ip, res)));
+                            .insert(opt.clone(), to_v4_reserved(ip, res));
                     }
                 }
                 (ResMatch::V6Duid(duid), IpAddr::V6(ip)) => {
@@ -445,9 +440,9 @@ impl Inner {
     }
 }
 
-/// Build a `config::v4::Reserved` for a runtime v4 reservation so it reuses the
-/// StaticAddr assignment path, carrying the reservation's options / class /
-/// lease-time override (defaults where unset, as a config reservation would).
+/// Build a `config::v4::Reserved` for a runtime v4 reservation so it takes the
+/// same path as a config reservation, carrying the reservation's options / class /
+/// lease-time override (defaults where unset).
 fn to_v4_reserved(ip: Ipv4Addr, res: &RuntimeReservation) -> Reserved {
     let condition = match &res.match_ {
         ResMatch::V4(cond) => cond.clone(),
@@ -529,9 +524,24 @@ fn parse_prefix(s: impl AsRef<str>) -> Result<(Ipv6Addr, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use dora_core::dhcproto::v4::DhcpOptions;
+    use dora_core::dhcproto::v4::{DhcpOptions, OptionCode};
 
     use super::*;
+
+    fn network(subnet: &str) -> Network {
+        let mut net = Network::default();
+        net.set_subnet(subnet.parse().unwrap());
+        net
+    }
+
+    fn v4_opt(ip: &str, options: DhcpOptions) -> RuntimeReservation {
+        RuntimeReservation {
+            match_: ResMatch::V4(Condition::Options(Options {
+                values: crate::wire::v4::Opts(options),
+            })),
+            ..v4_mac(ip, MacAddr::zero())
+        }
+    }
 
     fn v4_mac(ip: &str, mac: MacAddr) -> RuntimeReservation {
         RuntimeReservation {
@@ -552,13 +562,19 @@ mod tests {
         store.insert(v4_mac("192.168.0.50", mac), false).unwrap();
 
         let res = store
-            .lookup_v4(Some(mac), &DhcpOptions::default(), None)
+            .lookup_v4(
+                &network("192.168.0.0/24"),
+                Some(mac),
+                &DhcpOptions::default(),
+                None,
+            )
             .expect("reservation for mac");
         assert_eq!(res.ip().to_string(), "192.168.0.50");
         // a different mac does not match
         assert!(
             store
                 .lookup_v4(
+                    &network("192.168.0.0/24"),
                     Some(MacAddr::new(9, 9, 9, 9, 9, 9)),
                     &DhcpOptions::default(),
                     None
@@ -598,7 +614,12 @@ mod tests {
         assert!(store.remove("v4", "192.168.0.50".parse().unwrap()));
         assert!(
             store
-                .lookup_v4(Some(mac), &DhcpOptions::default(), None)
+                .lookup_v4(
+                    &network("192.168.0.0/24"),
+                    Some(mac),
+                    &DhcpOptions::default(),
+                    None
+                )
                 .is_none()
         );
         // removing again reports false
@@ -651,11 +672,21 @@ mod tests {
         // class-gated: no match without the class, match with it
         assert!(
             store
-                .lookup_v4(Some(mac), &DhcpOptions::new(), None)
+                .lookup_v4(
+                    &network("192.168.0.0/24"),
+                    Some(mac),
+                    &DhcpOptions::new(),
+                    None
+                )
                 .is_none()
         );
         let reserved = store
-            .lookup_v4(Some(mac), &DhcpOptions::new(), Some(&["foo".to_string()]))
+            .lookup_v4(
+                &network("192.168.0.0/24"),
+                Some(mac),
+                &DhcpOptions::new(),
+                Some(&["foo".to_string()]),
+            )
             .expect("reserved");
         assert_eq!(reserved.ip().to_string(), "192.168.0.50");
         assert_eq!(
@@ -715,5 +746,157 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Lookups go on while a new set of reservations is loaded.
+    #[test]
+    fn load_does_not_block_lookups() {
+        let store = RuntimeReservations::new();
+        let macs = [1, 2].map(|i| MacAddr::new(0, 0, 0, 0, 0, i));
+        store.load([v4_mac("10.0.1.1", macs[0])]);
+        let entries = (1..=5).map(|i| {
+            assert!(store.inner.try_read().is_some());
+            v4_mac(&format!("10.0.1.{}", i + 1), macs[1])
+        });
+        store.load(entries);
+        let net = network("10.0.1.0/24");
+        let found = macs.map(|mac| {
+            let res = store.lookup_v4(&net, Some(mac), &DhcpOptions::new(), None);
+            res.map(|res| res.ip().to_string())
+        });
+        assert_eq!(found, [None, Some("10.0.1.6".to_owned())]);
+        assert_eq!(store.list().len(), 5);
+    }
+
+    /// The reservation of an address, whoever asks
+    #[test]
+    fn reserved_v4_finds_the_address() {
+        let store = RuntimeReservations::new();
+        store.load([v4_mac("10.0.1.1", MacAddr::zero())]);
+        let ip = |last| Ipv4Addr::new(10, 0, 1, last);
+        let net = network("10.0.1.0/24");
+        let res = store.reserved_v4(&net, ip(1)).unwrap();
+        assert_eq!(res.ip(), ip(1));
+        assert!(res.opts().contains(OptionCode::SubnetMask));
+        assert_eq!(store.reserved_v4(&net, ip(2)), None);
+        assert_eq!(store.reserved_v4(&network("10.0.2.0/24"), ip(1)), None);
+    }
+
+    /// RFC 2131 §4.3.1: the address must be on the client's subnet
+    #[test]
+    fn runtime_reservation_only_in_its_network() {
+        let store = RuntimeReservations::new();
+        let mac = MacAddr::new(1, 2, 3, 4, 5, 6);
+        let hostname = DhcpOptions::from_iter([DhcpOption::Hostname(b"printer".to_vec())]);
+        store.insert(v4_mac("10.0.1.50", mac), false).unwrap();
+        store
+            .insert(v4_opt("10.0.2.50", hostname.clone()), false)
+            .unwrap();
+
+        let lookup = |subnet, opts| {
+            store
+                .lookup_v4(&network(subnet), Some(mac), opts, None)
+                .map(|res| res.ip().to_string())
+        };
+        let none = DhcpOptions::new();
+        assert_eq!(lookup("10.0.1.0/24", &none).as_deref(), Some("10.0.1.50"));
+        assert_eq!(lookup("10.0.2.0/24", &none), None);
+        // the reservation for the address of another network hides no other one
+        assert_eq!(
+            lookup("10.0.2.0/24", &hostname).as_deref(),
+            Some("10.0.2.50")
+        );
+        assert_eq!(lookup("10.0.3.0/24", &hostname), None);
+    }
+
+    /// a runtime reservation gets the same options as one in the config
+    #[test]
+    fn runtime_reservation_inherits_options() {
+        use DhcpOption as O;
+        let cfg =
+            crate::v4::Config::new(include_str!("../sample/config_v4_policies.yaml")).unwrap();
+        let store = RuntimeReservations::new();
+        let mac = MacAddr::new(1, 2, 3, 4, 5, 6);
+        let mut res = v4_mac("10.0.0.50", mac);
+        res.options.values.0.insert(O::Hostname(b"own".to_vec()));
+        res.options
+            .values
+            .0
+            .insert(O::DomainName(b"own.example".to_vec()));
+        store.insert(res, false).unwrap();
+        store
+            .insert(v4_mac("10.0.1.50", MacAddr::zero()), false)
+            .unwrap();
+
+        let net = cfg.network([10, 0, 0, 1]).unwrap();
+        let res = store
+            .lookup_v4(net, Some(mac), &DhcpOptions::new(), None)
+            .unwrap();
+        let opts = res.opts();
+        // its own options win over those of the policy
+        assert!(opts.contains(OptionCode::Hostname));
+        assert_eq!(
+            opts.get(OptionCode::DomainName),
+            Some(&O::DomainName(b"own.example".to_vec()))
+        );
+        // network, policy, and the mask, which is nowhere configured
+        assert_eq!(
+            opts.get(OptionCode::Router),
+            Some(&O::Router(vec![[10, 0, 0, 1].into()]))
+        );
+        assert_eq!(
+            opts.get(OptionCode::DomainNameServer),
+            Some(&O::DomainNameServer(vec![
+                [10, 0, 0, 53].into(),
+                [10, 0, 0, 54].into()
+            ]))
+        );
+        assert_eq!(
+            opts.get(OptionCode::SubnetMask),
+            Some(&O::SubnetMask([255, 255, 255, 0].into()))
+        );
+
+        // global options where the network has none
+        let net = cfg.network([10, 0, 1, 1]).unwrap();
+        let res = store
+            .lookup_v4(net, Some(MacAddr::zero()), &DhcpOptions::new(), None)
+            .unwrap();
+        assert_eq!(
+            res.opts().get(OptionCode::DomainNameServer),
+            Some(&O::DomainNameServer(vec![[9, 9, 9, 9].into()]))
+        );
+    }
+
+    #[test]
+    fn two_runtime_reservations_on_one_option_code() {
+        let id = |id: u8| DhcpOption::ClientIdentifier(vec![id]);
+        let opts = |id| DhcpOptions::from_iter([id]);
+        let store = RuntimeReservations::new();
+        store
+            .insert(v4_opt("10.0.1.51", opts(id(1))), false)
+            .unwrap();
+        store
+            .insert(v4_opt("10.0.1.52", opts(id(2))), false)
+            .unwrap();
+
+        let net = network("10.0.1.0/24");
+        for (id, ip) in [
+            (id(1), Some("10.0.1.51")),
+            (id(2), Some("10.0.1.52")),
+            (id(3), None),
+        ] {
+            let res = store.lookup_v4(&net, None, &opts(id), None);
+            assert_eq!(res.map(|res| res.ip().to_string()).as_deref(), ip);
+        }
+
+        // the same value again is still refused, also if only the option that
+        // counts, the first, is the same
+        let more = DhcpOptions::from_iter([id(2), DhcpOption::RapidCommit]);
+        for same in [opts(id(2)), more] {
+            assert_eq!(
+                store.insert(v4_opt("10.0.1.53", same), false),
+                Err(ReservationError::MatchExists)
+            );
+        }
     }
 }

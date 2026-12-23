@@ -214,6 +214,18 @@ pub enum Condition {
     Options(Options),
 }
 
+impl Condition {
+    /// The option this matches on, if it isn't a hardware address.
+    // TODO: we only support matching on a single option currently.
+    // A reservation can match on chaddr OR a single option value.
+    pub fn match_option(&self) -> Option<&DhcpOption> {
+        match self {
+            Condition::Mac(_) => None,
+            Condition::Options(opts) => opts.values.0.iter().next().map(|(_, opt)| opt),
+        }
+    }
+}
+
 // The `match` wire form is a single-key map: `chaddr: <mac>` or
 // `options: <opts>`. We (de)serialize it by hand rather than relying on serde's
 // externally-tagged enum representation. serde_yaml 0.8 encoded that as a map,

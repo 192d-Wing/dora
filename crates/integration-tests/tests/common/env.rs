@@ -35,14 +35,42 @@ pub(crate) struct DhcpServerEnv {
     daemons: Vec<Child>,
     backend: Backend,
     config: String,
+    /// where each DHCPv4 server listens; `dora-embedded` takes only the first
+    v4_addrs: Vec<String>,
     netns: String,
     veth_cli: String,
     // veth_srv: String,
     // srv_ip: String,
 }
 
+/// The address the tests with a unicast client use.
+const UNICAST_ADDR: &str = "0.0.0.0:9900";
+
 impl DhcpServerEnv {
     pub(crate) fn start(
+        config: &str,
+        db: &str,
+        netns: &str,
+        veth_cli: &str,
+        veth_srv: &str,
+        srv_ip: &str,
+    ) -> Self {
+        Self::start_on(
+            &[UNICAST_ADDR],
+            config,
+            db,
+            netns,
+            veth_cli,
+            veth_srv,
+            srv_ip,
+        )
+    }
+
+    /// Like [`start`](Self::start), with one DHCPv4 server on each of
+    /// `v4_addrs`, all on the same database. On port 67 the server replies as in
+    /// production: broadcast, to the relay agent or to the client's address.
+    pub(crate) fn start_on(
+        v4_addrs: &[&str],
         config: &str,
         db: &str,
         netns: &str,
@@ -77,6 +105,7 @@ impl DhcpServerEnv {
             daemons: Vec::new(),
             backend: Backend::Postgres { db_name },
             config: config.to_owned(),
+            v4_addrs: v4_addrs.iter().map(|addr| addr.to_string()).collect(),
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
             // veth_srv: veth_srv.to_owned(),
@@ -87,8 +116,8 @@ impl DhcpServerEnv {
         create_test_veth_nics(netns, srv_ip, veth_cli, veth_srv);
         // schema first — the services assume it exists.
         run_migrate(netns, &db_url);
-        server.daemons = spawn_services(config, netns, &db_url);
-        wait_ready(netns, &mut server.daemons);
+        server.daemons = server.spawn_daemons();
+        wait_ready(netns, &server.v4_addrs, &mut server.daemons);
         server
     }
 
@@ -96,6 +125,28 @@ impl DhcpServerEnv {
     /// binary on a fresh redb file (`name` keys the file) instead of the split
     /// Postgres services. No database to provision and no migrate step.
     pub(crate) fn start_embedded(
+        config: &str,
+        name: &str,
+        netns: &str,
+        veth_cli: &str,
+        veth_srv: &str,
+        srv_ip: &str,
+    ) -> Self {
+        Self::start_embedded_on(
+            UNICAST_ADDR,
+            config,
+            name,
+            netns,
+            veth_cli,
+            veth_srv,
+            srv_ip,
+        )
+    }
+
+    /// Like [`start_embedded`](Self::start_embedded), with the DHCPv4 server on
+    /// `v4_addr`.
+    pub(crate) fn start_embedded_on(
+        v4_addr: &str,
         config: &str,
         name: &str,
         netns: &str,
@@ -114,6 +165,7 @@ impl DhcpServerEnv {
             daemons: Vec::new(),
             backend: Backend::Redb { path },
             config: config.to_owned(),
+            v4_addrs: vec![v4_addr.to_owned()],
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
         };
@@ -121,7 +173,7 @@ impl DhcpServerEnv {
         create_test_net_namespace(netns);
         create_test_veth_nics(netns, srv_ip, veth_cli, veth_srv);
         server.daemons = server.spawn_daemons();
-        wait_ready(netns, &mut server.daemons);
+        wait_ready(netns, &server.v4_addrs, &mut server.daemons);
         server
     }
 
@@ -149,11 +201,11 @@ impl DhcpServerEnv {
             thread::sleep(std::time::Duration::from_millis(250));
         }
         self.daemons = self.spawn_daemons();
-        wait_ready(&self.netns, &mut self.daemons);
+        wait_ready(&self.netns, &self.v4_addrs, &mut self.daemons);
     }
 
     /// `GET` a management-API path inside the namespace and return the body.
-    /// The embedded daemon is started with `DORA_API_ALLOW_UNAUTHENTICATED`.
+    /// The API is started with `DORA_API_ALLOW_UNAUTHENTICATED`.
     pub(crate) fn api_get(&self, path: &str) -> String {
         let url = format!("http://127.0.0.1:3333{path}");
         let out = netns_command(&self.netns, "curl", &["-sf", "--max-time", "2", &url])
@@ -163,12 +215,34 @@ impl DhcpServerEnv {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// `POST` a JSON body to a management-API path; it must succeed.
+    pub(crate) fn api_post(&self, path: &str, body: &str) {
+        let url = format!("http://127.0.0.1:3333{path}");
+        let args = [
+            "-sf",
+            "--max-time",
+            "5",
+            "-H",
+            "content-type: application/json",
+            "-d",
+            body,
+            &url,
+        ];
+        let out = netns_command(&self.netns, "curl", &args)
+            .output()
+            .expect("failed to run curl");
+        assert!(out.status.success(), "POST {path} failed: {:?}", out.status);
+    }
+
     fn spawn_daemons(&self) -> Vec<Child> {
         match &self.backend {
             Backend::Postgres { db_name } => {
-                spawn_services(&self.config, &self.netns, &pg_url_for(db_name))
+                let url = pg_url_for(db_name);
+                spawn_services(&self.config, &self.netns, &url, &self.v4_addrs)
             }
-            Backend::Redb { path } => spawn_embedded(&self.config, &self.netns, path),
+            Backend::Redb { path } => {
+                spawn_embedded(&self.config, &self.netns, path, &self.v4_addrs[0])
+            }
         }
     }
 }
@@ -335,7 +409,8 @@ fn run_migrate(netns: &str, db_url: &str) {
 /// shared database. Spawn-only: the caller is responsible for readiness. Kept
 /// separate from readiness so `DhcpServerEnv::start` can register the children
 /// with Drop before waiting on them (see the note in `start`).
-fn spawn_services(config: &str, netns: &str, db_url: &str) -> Vec<Child> {
+/// The API is unauthenticated so tests can read `/v1/leases`.
+fn spawn_services(config: &str, netns: &str, db_url: &str, v4_addrs: &[String]) -> Vec<Child> {
     let config_path = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
 
     let spawn = |bin: &str, extra: &[&str]| -> Child {
@@ -350,22 +425,28 @@ fn spawn_services(config: &str, netns: &str, db_url: &str) -> Vec<Child> {
             "debug",
         ];
         args.extend_from_slice(extra);
-        netns_command(netns, bin, &args)
-            .spawn()
-            .unwrap_or_else(|e| panic!("Failed to start {bin}: {e}"))
+        netns_command_env(
+            netns,
+            &[("DORA_API_ALLOW_UNAUTHENTICATED", "true")],
+            bin,
+            &args,
+        )
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed to start {bin}: {e}"))
     };
 
-    // the API provides the readiness signal; the v4 server serves the datapath.
-    vec![
-        spawn(&bin_path("dora-api"), &[]),
-        spawn(&bin_path("dora-v4"), &["--v4-addr", "0.0.0.0:9900"]),
-    ]
+    // the API provides the readiness signal; the v4 servers serve the datapath.
+    let mut services = vec![spawn(&bin_path("dora-api"), &[])];
+    for addr in v4_addrs {
+        services.push(spawn(&bin_path("dora-v4"), &["--v4-addr", addr]));
+    }
+    services
 }
 
 /// Spawn the single `dora-embedded` process (API + v4 + v6 in one) inside the
 /// namespace on the redb file at `path`. The API is unauthenticated so tests
 /// can read `/v1/leases`.
-fn spawn_embedded(config: &str, netns: &str, path: &str) -> Vec<Child> {
+fn spawn_embedded(config: &str, netns: &str, path: &str, v4_addr: &str) -> Vec<Child> {
     let config_path = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
     let db_url = format!("redb://{path}");
     let bin = bin_path("dora-embedded");
@@ -383,7 +464,7 @@ fn spawn_embedded(config: &str, netns: &str, path: &str) -> Vec<Child> {
             "--dora-log",
             "debug",
             "--v4-addr",
-            "0.0.0.0:9900",
+            v4_addr,
         ],
     )
     .spawn()
@@ -392,7 +473,7 @@ fn spawn_embedded(config: &str, netns: &str, path: &str) -> Vec<Child> {
 }
 
 /// Block until the services are ready to serve, or bail via panic if one dies.
-fn wait_ready(netns: &str, children: &mut [Child]) {
+fn wait_ready(netns: &str, v4_addrs: &[String], children: &mut [Child]) {
     // Wait until the API is serving before the test sends. Both services connect
     // to Postgres at startup, so readiness is not instant and a fixed sleep is
     // fragile under CI load. Poll the API health endpoint (it binds
@@ -422,7 +503,10 @@ fn wait_ready(netns: &str, children: &mut [Child]) {
     // listener too before the test starts sending (otherwise the first DISCOVER
     // races the bind). Falls through after the bound so the client's own retry
     // loop still covers a very late bind.
-    wait_for_udp_port(netns, 9900, children);
+    for addr in v4_addrs {
+        let port = addr.rsplit(':').next().and_then(|port| port.parse().ok());
+        wait_for_udp_port(netns, port.expect("port of the v4 address"), children);
+    }
 }
 
 /// Panic if any service has already exited (used as a liveness gate during the
@@ -438,7 +522,7 @@ fn assert_alive(children: &mut [Child]) {
 /// Poll until a UDP socket is listening on `port` inside the namespace (via
 /// `ss`), or a bounded number of tries elapse. Panics if a service dies first.
 fn wait_for_udp_port(netns: &str, port: u16, children: &mut [Child]) {
-    let needle = format!(":{port}");
+    let needle = format!(":{port} ");
     for _ in 0..40 {
         assert_alive(children);
         if let Ok(out) = netns_command(netns, "ss", &["-H", "-u", "-l", "-n"]).output()
@@ -466,7 +550,7 @@ fn stop_dhcp_server(daemon: &mut Child) {
     let _ = daemon.wait();
 }
 
-fn run_cmd(cmd: &str) -> String {
+pub(crate) fn run_cmd(cmd: &str) -> String {
     let cmds: Vec<&str> = cmd.split(' ').collect();
     let output = Command::new(cmds[0])
         .args(&cmds[1..])

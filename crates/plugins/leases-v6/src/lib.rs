@@ -34,7 +34,7 @@ use config::{
     reservations::RuntimeReservations,
     v6::{NetRange, Network, PdPool},
 };
-use ip_manager::{IpManager, IpState, Storage};
+use ip_manager::{IpError, IpManager, IpState, Storage};
 use ipnet::Ipv6Net;
 use message_type::{MatchedClasses, MsgType};
 use register_derive::Register;
@@ -95,6 +95,29 @@ impl<S: Storage> LeasesV6<S> {
     }
 }
 
+/// Settle which server identifier to use, for the DHCPv6 server to call before it
+/// shares `cfg`. A DUID must not change (RFC 8415 §11): one that is configured or
+/// read from a file stays as it is, and one that was only generated gives way to
+/// the one in storage, which all servers of the same database use. If that can't
+/// be read, the server must not start.
+pub async fn init_server_id<S: Storage>(
+    cfg: &mut Arc<DhcpConfig>,
+    ip_mgr: &IpManager<S>,
+) -> Result<()> {
+    let Some(candidate) = cfg.v6().generated_server_id() else {
+        return cfg.v6().persist_server_id();
+    };
+    let duid = ip_mgr
+        .server_duid_or_insert(candidate)
+        .await
+        .context("can not get the server identifier from storage")?;
+    Arc::make_mut(cfg)
+        .v6_mut()
+        .context("config has no v6 section")?
+        .set_server_id(&duid)
+        .context("can not use the server identifier from storage")
+}
+
 #[async_trait]
 impl<S> Plugin<v6::Message> for LeasesV6<S>
 where
@@ -129,47 +152,42 @@ where
             }
         };
 
-        // Relayed messages select the subnet by the relay's link-address (RFC
-        // 8415 §13.1). A relay may leave the link-address unspecified (LDRA, RFC
-        // 6221) or present one we don't serve; in those cases fall back to the
-        // receiving interface, as for a directly-received message.
-        let client_link = ctx
-            .relay()
-            .and_then(|c| c.client_link())
-            .filter(|l| !l.is_unspecified());
-        let network = client_link
-            .and_then(|link| self.cfg.v6().get_network_by_addr(link))
-            .or_else(|| self.cfg.v6().get_network(meta.ifindex));
-        let network = match network {
-            Some(net) => net,
-            None => {
-                warn!(
-                    ifindex = meta.ifindex,
-                    ?client_link,
-                    "no v6 network for interface / relay link"
-                );
-                return Ok(Action::NoResponse);
-            }
-        };
+        let link = ctx.client_link();
+        let networks = self.cfg.v6().networks_for_link(link, meta.ifindex);
+        if networks.is_empty() {
+            warn!(
+                ifindex = meta.ifindex,
+                ?link,
+                "no v6 network for interface / relay link"
+            );
+            return Ok(Action::NoResponse);
+        }
+        let networks = networks.as_slice();
 
         match msg_type {
             MessageType::Solicit | MessageType::Request => {
-                self.assign(ctx, msg_type, &duid, &ianas, &iapds, network)
+                self.assign(ctx, msg_type, &duid, &ianas, &iapds, networks)
                     .await
             }
             MessageType::Renew | MessageType::Rebind => {
-                self.renew(ctx, msg_type, &duid, &ianas, &iapds, network)
+                self.renew(ctx, msg_type, &duid, &ianas, &iapds, networks)
                     .await
             }
             // Confirm/Decline apply to addresses, not delegated prefixes
-            MessageType::Confirm => self.confirm(ctx, &ianas, network).await,
-            MessageType::Release => self.release(ctx, &duid, &ianas, &iapds, network).await,
-            MessageType::Decline => self.decline(ctx, &duid, &ianas, network).await,
+            MessageType::Confirm => self.confirm(ctx, &ianas, networks).await,
+            MessageType::Release => self.release(ctx, &duid, &ianas, &iapds, networks).await,
+            MessageType::Decline => self.decline(ctx, &duid, &ianas, networks).await,
             _ => Ok(Action::Continue),
         }
     }
 }
 
+/// `networks` are always all networks on the client's link, at least one.
+///
+/// If storage fails, so does the whole message, and the client gets no response
+/// and retries: a status code would tell it something about its bindings that we
+/// don't know. What was already written for other IAs belongs to the same client,
+/// and handling the message again leads to the same bindings.
 impl<S> LeasesV6<S>
 where
     S: Storage + Send + Sync + 'static,
@@ -183,7 +201,7 @@ where
         duid: &[u8],
         ianas: &[IANA],
         iapds: &[IAPD],
-        network: &Network,
+        networks: &[&Network],
     ) -> Result<Action> {
         // MsgType already set the response type: a Reply means commit (Request,
         // or a Rapid-Commit Solicit); a plain Solicit gives an Advertise (offer).
@@ -211,15 +229,18 @@ where
         let mut reserved_prefix = reserved.as_ref().and_then(|r| r.prefix);
 
         let mut ia_opts = Vec::with_capacity(ianas.len() + iapds.len());
+        // the network of the first lease, whose options the client gets
+        let mut leased = None;
         // IA_NA: assign an address per IA (with that pool's lifetimes)
         for iana in ianas {
             let id = binding_id(duid, iana.id);
             match self
-                .allocate(network, duid, &id, state, reserved_addr.take())
-                .await
+                .allocate(networks, duid, &id, state, reserved_addr.take())
+                .await?
             {
-                Some((addr, preferred, valid)) => {
+                Some((addr, preferred, valid, network)) => {
                     debug!(?addr, iaid = iana.id, commit, "assigned v6 address");
+                    leased.get_or_insert(network);
                     ia_opts.push(iana_with_addr(iana.id, addr, preferred, valid));
                 }
                 None => {
@@ -235,17 +256,18 @@ where
             let id = binding_id(duid, iapd.id);
             match self
                 .allocate_prefix(
-                    network,
+                    networks,
                     &id,
                     state,
                     reserved_prefix.take(),
                     &others,
                     &mut exhausted,
                 )
-                .await
+                .await?
             {
-                Some((prefix, plen, preferred, valid)) => {
+                Some((prefix, plen, preferred, valid, network)) => {
                     debug!(?prefix, plen, iaid = iapd.id, commit, "delegated v6 prefix");
+                    leased.get_or_insert(network);
                     ia_opts.push(iapd_with_prefix(iapd.id, prefix, plen, preferred, valid));
                 }
                 None => {
@@ -254,12 +276,15 @@ where
                 }
             }
         }
-        self.write_response(ctx, network, ia_opts)
+        self.write_response(ctx, leased.unwrap_or(networks[0]), ia_opts)
     }
 
     /// Renew (unicast) / Rebind (any server): extend the client's existing
-    /// bindings. RFC 8415 §18.3.4 / §18.3.5. Unknown bindings get NoBinding;
-    /// a Rebind that matches nothing stays silent.
+    /// bindings. RFC 8415 §18.3.4 / §18.3.5. A lease that is not appropriate for
+    /// the link by our config goes back with lifetimes of 0, so that the client
+    /// stops using it. One that is on-link but outside the pools, or reserved for
+    /// another client, is just not extended. Unknown bindings get NoBinding; a
+    /// Rebind for which there is nothing to return stays silent.
     ///
     /// Note: a runtime reservation created for a client that is actively renewing
     /// a *different* dynamic address takes effect on its next full Solicit/Request
@@ -273,96 +298,117 @@ where
         duid: &[u8],
         ianas: &[IANA],
         iapds: &[IAPD],
-        network: &Network,
+        networks: &[&Network],
     ) -> Result<Action> {
         let mut ia_opts = Vec::with_capacity(ianas.len() + iapds.len());
-        let mut any_extended = false;
+        // the network of the first lease, whose options the client gets
+        let mut leased = None;
         let is_renew = msg_type == MessageType::Renew;
 
         // IA_NA: extend addresses (with that pool's lifetimes)
         for iana in ianas {
             let id = binding_id(duid, iana.id);
-            let mut extended = None;
+            let mut opts = DhcpOptions::new();
+            let mut extended = false;
+            let mut unknown = false;
             for addr in iana_addrs(iana) {
-                // Only extend an address that belongs to the client's current
-                // link; renewing an off-link address would keep the client using
-                // an unroutable address (RFC 8415 §18.3.4/§18.3.5).
-                // Nor one that has since been reserved for another client.
-                if network.range(addr).is_none()
-                    || self.reservations.is_reserved_for_other_v6(addr, duid)
-                {
+                if !addr.is_unspecified() && network_of(networks, addr).is_none() {
+                    debug!(?addr, iaid = iana.id, "v6 lease is off-link");
+                    opts.insert(ia_addr(addr, Duration::ZERO, Duration::ZERO));
                     continue;
                 }
-                let (preferred, valid) = na_lifetimes(network, addr);
-                let expires_at = SystemTime::now() + valid;
-                if let Ok(Some(IpAddr::V6(ip))) =
-                    self.ip_mgr.renew(IpAddr::V6(addr), &id, expires_at).await
+                if !extended
+                    && !self.reservations.is_reserved_for_other_v6(addr, duid)
+                    && let Some((network, range)) = range_of(networks, addr)
                 {
-                    extended = Some((ip, preferred, valid));
-                    break;
+                    let (preferred, valid) = range_lifetimes(range);
+                    let expires_at = SystemTime::now() + valid;
+                    if self
+                        .ip_mgr
+                        .renew(IpAddr::V6(addr), &id, expires_at)
+                        .await?
+                        .is_some()
+                    {
+                        debug!(?addr, iaid = iana.id, "extended v6 lease");
+                        opts.insert(ia_addr(addr, preferred, valid));
+                        leased.get_or_insert(network);
+                        extended = true;
+                        continue;
+                    }
                 }
+                unknown = true;
             }
-            match extended {
-                Some((addr, preferred, valid)) => {
-                    any_extended = true;
-                    debug!(?addr, iaid = iana.id, "extended v6 lease");
-                    ia_opts.push(iana_with_addr(iana.id, addr, preferred, valid));
-                }
-                // Renew: reply NoBinding for an IA we don't have (§18.3.4).
-                // Rebind: omit the IA entirely — NoBinding is not valid there
-                // (§18.3.5); the client keeps trying other servers.
-                None if is_renew => ia_opts.push(iana_status(
-                    iana.id,
-                    Status::NoBinding,
-                    "no binding for this IA",
-                )),
-                None => {}
+            // Renew: reply NoBinding for an IA we don't have (§18.3.4).
+            // Rebind: omit it; the client keeps trying other servers.
+            if is_renew && !extended && (unknown || opts.iter().next().is_none()) {
+                opts.insert(status_code(Status::NoBinding, "no binding for this IA"));
+            }
+            if opts.iter().next().is_some() {
+                ia_opts.push(iana_with(iana.id, opts));
             }
         }
 
         // IA_PD: extend delegated prefixes (with that pool's lifetimes)
         let others = self.reservations.prefixes_reserved_for_others(duid);
+        let pools: Vec<Ipv6Net> = networks
+            .iter()
+            .flat_map(|network| network.pd_pools())
+            .map(PdPool::prefix)
+            .collect();
         for iapd in iapds {
             let id = binding_id(duid, iapd.id);
-            let mut extended = None;
+            let mut opts = DhcpOptions::new();
+            let mut extended = false;
+            let mut unknown = false;
             for (prefix, plen) in iapd_prefixes(iapd) {
-                // only extend a prefix delegated from one of this network's pools
-                if !pd_on_link(network, prefix, plen) || overlaps(&others, prefix, plen) {
+                // Another server may have delegated a prefix in a Rebind, so we
+                // must know it. `::` only hints at a length (§18.3.4).
+                if !prefix.is_unspecified()
+                    && plen <= 128
+                    && !overlaps(&pools, prefix, plen)
+                    && (is_renew
+                        || self.ip_mgr.lookup_id_pd(&id).await? == Some((IpAddr::V6(prefix), plen)))
+                {
+                    debug!(?prefix, plen, iaid = iapd.id, "v6 prefix is off-link");
+                    opts.insert(ia_prefix(prefix, plen, Duration::ZERO, Duration::ZERO));
                     continue;
                 }
-                let (preferred, valid) = pd_lifetimes(network, prefix);
-                let expires_at = SystemTime::now() + valid;
-                if let Ok(Some(IpAddr::V6(ip))) = self
-                    .ip_mgr
-                    .renew_pd(IpAddr::V6(prefix), plen, &id, expires_at)
-                    .await
+                if !extended
+                    && !overlaps(&others, prefix, plen)
+                    && let Some((network, pool)) = pool_of(networks, prefix, plen)
                 {
-                    extended = Some((ip, plen, preferred, valid));
-                    break;
+                    let (preferred, valid) = pool_lifetimes(pool);
+                    let expires_at = SystemTime::now() + valid;
+                    if self
+                        .ip_mgr
+                        .renew_pd(IpAddr::V6(prefix), plen, &id, expires_at)
+                        .await?
+                        .is_some()
+                    {
+                        debug!(?prefix, plen, iaid = iapd.id, "extended v6 prefix");
+                        opts.insert(ia_prefix(prefix, plen, preferred, valid));
+                        leased.get_or_insert(network);
+                        extended = true;
+                        continue;
+                    }
                 }
+                unknown = true;
             }
-            match extended {
-                Some((prefix, plen, preferred, valid)) => {
-                    any_extended = true;
-                    debug!(?prefix, plen, iaid = iapd.id, "extended v6 prefix");
-                    ia_opts.push(iapd_with_prefix(iapd.id, prefix, plen, preferred, valid));
-                }
-                None if is_renew => ia_opts.push(iapd_status(
-                    iapd.id,
-                    Status::NoBinding,
-                    "no binding for this IA_PD",
-                )),
-                None => {}
+            if is_renew && !extended && (unknown || opts.iter().next().is_none()) {
+                opts.insert(status_code(Status::NoBinding, "no binding for this IA_PD"));
+            }
+            if opts.iter().next().is_some() {
+                ia_opts.push(iapd_with(iapd.id, opts));
             }
         }
 
-        // A Rebind that matches no binding must not be answered (let another
-        // server reply). Renew always answers.
-        if !is_renew && !any_extended {
+        // A Rebind without any IA to return must not be answered (§18.3.5), so
+        // that another server can. Renew always answers.
+        if !is_renew && ia_opts.is_empty() {
             debug!("Rebind matched no bindings; not responding");
             return Ok(Action::NoResponse);
         }
-        self.write_response(ctx, network, ia_opts)
+        self.write_response(ctx, leased.unwrap_or(networks[0]), ia_opts)
     }
 
     /// Confirm: tell the client whether its addresses are still on-link.
@@ -371,16 +417,17 @@ where
         &self,
         ctx: &mut MsgContext<v6::Message>,
         ianas: &[IANA],
-        network: &Network,
+        networks: &[&Network],
     ) -> Result<Action> {
         let addrs: Vec<Ipv6Addr> = ianas.iter().flat_map(iana_addrs).collect();
         // MUST NOT respond if the client sent no addresses to check
-        if addrs.is_empty() {
+        let Some(first) = addrs.first() else {
             debug!("Confirm with no addresses; not responding");
             return Ok(Action::NoResponse);
-        }
-        let subnet = network.full_subnet();
-        let (status, msg) = if addrs.iter().all(|a| subnet.contains(a)) {
+        };
+        let network = network_of(networks, *first).unwrap_or(networks[0]);
+        let on_link = |addr: &Ipv6Addr| network_of(networks, *addr).is_some();
+        let (status, msg) = if addrs.iter().all(on_link) {
             (Status::Success, "all addresses on-link")
         } else {
             (Status::NotOnLink, "address not on-link")
@@ -395,7 +442,7 @@ where
         duid: &[u8],
         ianas: &[IANA],
         iapds: &[IAPD],
-        network: &Network,
+        networks: &[&Network],
     ) -> Result<Action> {
         // For each IA the server has no binding for, the Reply must include that
         // IA with a NoBinding status; the Reply also carries a top-level Success
@@ -405,11 +452,11 @@ where
             let id = binding_id(duid, iana.id);
             let mut released = false;
             for addr in iana_addrs(iana) {
-                match self.ip_mgr.release_ip(IpAddr::V6(addr), &id).await {
-                    Ok(Some(_)) => released = true,
-                    Ok(None) => {}
-                    Err(err) => debug!(?err, ?addr, "error releasing v6 address"),
-                }
+                released |= self
+                    .ip_mgr
+                    .release_ip(IpAddr::V6(addr), &id)
+                    .await?
+                    .is_some();
             }
             if !released {
                 ia_opts.push(iana_status(
@@ -423,11 +470,11 @@ where
             let id = binding_id(duid, iapd.id);
             let mut released = false;
             for (prefix, plen) in iapd_prefixes(iapd) {
-                match self.ip_mgr.release_pd(IpAddr::V6(prefix), plen, &id).await {
-                    Ok(Some(_)) => released = true,
-                    Ok(None) => {}
-                    Err(err) => debug!(?err, ?prefix, "error releasing v6 prefix"),
-                }
+                released |= self
+                    .ip_mgr
+                    .release_pd(IpAddr::V6(prefix), plen, &id)
+                    .await?
+                    .is_some();
             }
             if !released {
                 ia_opts.push(iapd_status(
@@ -438,7 +485,7 @@ where
             }
         }
         ia_opts.push(status_code(Status::Success, "released"));
-        self.write_response(ctx, network, ia_opts)
+        self.write_response(ctx, networks[0], ia_opts)
     }
 
     /// Decline: the client found an address already in use; put it on probation.
@@ -448,9 +495,8 @@ where
         ctx: &mut MsgContext<v6::Message>,
         duid: &[u8],
         ianas: &[IANA],
-        network: &Network,
+        networks: &[&Network],
     ) -> Result<Action> {
-        let expires_at = SystemTime::now() + network.probation_period();
         // per-IA NoBinding for IAs with no binding, plus a top-level Success
         // (RFC 8415 §18.3.8)
         let mut ia_opts = Vec::new();
@@ -458,14 +504,13 @@ where
             let id = binding_id(duid, iana.id);
             let mut declined = false;
             for addr in iana_addrs(iana) {
-                match self
+                let network = network_of(networks, addr).unwrap_or(networks[0]);
+                let expires_at = SystemTime::now() + network.probation_period();
+                let probated = self
                     .ip_mgr
                     .probate_ip(IpAddr::V6(addr), &id, expires_at)
-                    .await
-                {
-                    Ok(()) => declined = true,
-                    Err(err) => debug!(?err, ?addr, "error probating declined v6 address"),
-                }
+                    .await;
+                declined |= unless_storage_failed(probated)?.is_some();
             }
             if !declined {
                 ia_opts.push(iana_status(
@@ -476,33 +521,33 @@ where
             }
         }
         ia_opts.push(status_code(Status::Success, "declined"));
-        self.write_response(ctx, network, ia_opts)
+        self.write_response(ctx, networks[0], ia_opts)
     }
 
-    /// allocate the first available address across the network's IA_NA pools for
+    /// allocate the first available address across the networks' IA_NA pools for
     /// this binding id, reusing the client's existing address if it already has
     /// one (reserve_first matches on the id). Returns the address with the
-    /// allocating range's (preferred, valid) lifetimes.
-    async fn allocate(
+    /// allocating range's (preferred, valid) lifetimes and network.
+    async fn allocate<'a>(
         &self,
-        network: &Network,
+        networks: &[&'a Network],
         duid: &[u8],
         id: &[u8],
         state: IpState,
         reserved: Option<Ipv6Addr>,
-    ) -> Option<(Ipv6Addr, Duration, Duration)> {
+    ) -> Result<Option<(Ipv6Addr, Duration, Duration, &'a Network)>> {
         // A runtime reservation pins a specific address, overriding both the
         // reuse arm and pool allocation. The address is validated in-range at
-        // create time, so `network.range` finds it and supplies lifetimes; if a
+        // create time, so `range_of` finds it and supplies lifetimes; if a
         // later config change moved it out of range, fall back to normal alloc.
         if let Some(addr) = reserved {
-            if let Some(range) = network.range(addr) {
+            if let Some((network, range)) = range_of(networks, addr) {
                 let (preferred, valid) = range_lifetimes(range);
                 let expires_at = SystemTime::now() + db_ttl(state, valid);
                 // note the client's current binding (if any) *before* pinning the
                 // reserved address, so we can release a stale one afterward
-                let prev = self.ip_mgr.lookup_id_v6(id).await.ok();
-                match self
+                let prev = unless_storage_failed(self.ip_mgr.lookup_id_v6(id).await)?;
+                let pinned = self
                     .ip_mgr
                     .try_ip(
                         IpAddr::V6(addr),
@@ -512,19 +557,17 @@ where
                         network,
                         Some(state),
                     )
-                    .await
-                {
-                    Ok(_) => {
-                        // release a prior different binding so it doesn't leak
-                        if let Some(IpAddr::V6(prev)) = prev
-                            && prev != addr
-                        {
-                            let _ = self.ip_mgr.release_ip(IpAddr::V6(prev), id).await;
-                        }
-                        return Some((addr, preferred, valid));
+                    .await;
+                if unless_storage_failed(pinned)?.is_some() {
+                    // release a prior different binding so it doesn't leak
+                    if let Some(IpAddr::V6(prev)) = prev
+                        && prev != addr
+                    {
+                        self.ip_mgr.release_ip(IpAddr::V6(prev), id).await?;
                     }
-                    Err(err) => debug!(?err, "could not pin reserved v6 address; falling back"),
+                    return Ok(Some((addr, preferred, valid, network)));
                 }
+                debug!(?addr, "could not pin reserved v6 address; falling back");
             } else {
                 warn!(
                     ?addr,
@@ -533,24 +576,24 @@ where
             }
         }
 
-        // Reuse an existing binding anywhere in this network first. The per-range
+        // Reuse an existing binding anywhere on this link first. The per-range
         // reserve loop below matches the client id globally, so on a multi-range
-        // network it would find (and then delete) a lease held in a *different*
+        // link it would find (and then delete) a lease held in a *different*
         // range; reusing up front keeps the client's address stable.
-        let existing = self.ip_mgr.lookup_id_v6(id).await;
-        if let Ok(IpAddr::V6(existing)) = existing
+        let existing = unless_storage_failed(self.ip_mgr.lookup_id_v6(id).await)?;
+        if let Some(IpAddr::V6(existing)) = existing
             && self.reservations.is_reserved_for_other_v6(existing, duid)
         {
             // reserved for another client since: give it up and allocate anew
-            let _ = self.ip_mgr.release_ip(IpAddr::V6(existing), id).await;
-        } else if let Ok(IpAddr::V6(existing)) = existing
-            && let Some(range) = network.range(existing)
+            self.ip_mgr.release_ip(IpAddr::V6(existing), id).await?;
+        } else if let Some(IpAddr::V6(existing)) = existing
+            && let Some((network, range)) = range_of(networks, existing)
         {
             let (preferred, valid) = range_lifetimes(range);
             if state == IpState::Lease {
                 // Request / Rapid-Commit: commit to a full-lifetime lease.
                 let expires_at = SystemTime::now() + valid;
-                if self
+                let committed = self
                     .ip_mgr
                     .try_ip(
                         IpAddr::V6(existing),
@@ -560,78 +603,71 @@ where
                         network,
                         Some(IpState::Lease),
                     )
-                    .await
-                    .is_ok()
-                {
-                    return Some((existing, preferred, valid));
+                    .await;
+                if unless_storage_failed(committed)?.is_some() {
+                    return Ok(Some((existing, preferred, valid, network)));
                 }
             } else {
                 // Plain Solicit: re-advertise the existing binding without
                 // mutating it — never demote a committed lease to a short offer.
-                return Some((existing, preferred, valid));
+                return Ok(Some((existing, preferred, valid, network)));
             }
         }
-        for range in network.ranges() {
-            let (preferred, valid) = range_lifetimes(range);
-            let expires_at = SystemTime::now() + db_ttl(state, valid);
-            match self
-                .ip_mgr
-                .reserve_first_except(
-                    range,
-                    network,
-                    id,
-                    expires_at,
-                    Some(state),
-                    self.reservations
-                        .reserved_in(range.start().into()..=range.end().into()),
-                )
-                .await
-            {
-                Ok(IpAddr::V6(ip)) => return Some((ip, preferred, valid)),
-                Ok(IpAddr::V4(_)) => continue, // never for a v6 range
-                Err(err) => {
-                    debug!(?err, "v6 range could not allocate an address, trying next");
-                    continue;
+        for &network in networks {
+            for range in network.ranges() {
+                let (preferred, valid) = range_lifetimes(range);
+                let expires_at = SystemTime::now() + db_ttl(state, valid);
+                let reserved = self
+                    .ip_mgr
+                    .reserve_first_except(
+                        range,
+                        network,
+                        id,
+                        expires_at,
+                        Some(state),
+                        self.reservations
+                            .reserved_in(range.start().into()..=range.end().into()),
+                    )
+                    .await;
+                // never a v4 address for a v6 range
+                if let Some(IpAddr::V6(ip)) = unless_storage_failed(reserved)? {
+                    return Ok(Some((ip, preferred, valid, network)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    /// delegate a prefix from the network's pd_pools for this binding id. Returns
-    /// the prefix with the allocating pool's (preferred, valid) lifetimes.
+    /// delegate a prefix from the networks' pd_pools for this binding id. Returns
+    /// the prefix with the allocating pool's (preferred, valid) lifetimes and
+    /// network.
     /// `exhausted` is set once the pools turn out to be full, so that further
     /// IA_PDs of the same message don't scan them again.
-    async fn allocate_prefix(
+    async fn allocate_prefix<'a>(
         &self,
-        network: &Network,
+        networks: &[&'a Network],
         id: &[u8],
         state: IpState,
         reserved: Option<(Ipv6Addr, u8)>,
         others: &[Ipv6Net],
         exhausted: &mut bool,
-    ) -> Option<(Ipv6Addr, u8, Duration, Duration)> {
-        let subnet = IpAddr::V6(network.subnet());
+    ) -> Result<Option<(Ipv6Addr, u8, Duration, Duration, &'a Network)>> {
         // A runtime reservation pins a specific delegated prefix, overriding pool
-        // delegation — but only if it lives in one of this network's pd_pools and
+        // delegation — but only if it lives in one of this link's pd_pools and
         // isn't held by another client (reserve_pd never steals a live binding).
         if let Some((base, len)) = reserved {
-            if let Some(pool) = network
-                .pd_pools()
-                .iter()
-                .find(|p| p.delegated_len() == len && p.prefix().contains(&base))
-            {
+            if let Some((network, pool)) = pool_of(networks, base, len) {
                 let (preferred, valid) = pool_lifetimes(pool);
                 let expires_at = SystemTime::now() + db_ttl(state, valid);
-                match self
+                let subnet = IpAddr::V6(network.subnet());
+                if let Some((prefix, plen)) = self
                     .ip_mgr
                     .reserve_pd(base, len, subnet, id, expires_at, state)
-                    .await
+                    .await?
                 {
-                    Ok(Some((prefix, plen))) => return Some((prefix, plen, preferred, valid)),
-                    Ok(None) => debug!(?base, "reserved prefix in use; falling back"),
-                    Err(err) => debug!(?err, "could not pin reserved prefix; falling back"),
+                    return Ok(Some((prefix, plen, preferred, valid, network)));
                 }
+                debug!(?base, "reserved prefix in use; falling back");
             } else {
                 warn!(
                     ?base,
@@ -641,57 +677,55 @@ where
         }
 
         // Reuse the client's existing delegation from whichever pool holds it, so
-        // a multi-pool network keeps the prefix stable (the per-pool loop below
+        // a multi-pool link keeps the prefix stable (the per-pool loop below
         // returns on the first pool and would otherwise hand out a fresh prefix).
-        let existing = self.ip_mgr.lookup_id_pd(id).await;
-        if let Ok(Some((IpAddr::V6(existing), len))) = existing
+        let existing = self.ip_mgr.lookup_id_pd(id).await?;
+        if let Some((IpAddr::V6(existing), len)) = existing
             && overlaps(others, existing, len)
         {
             // reserved for another client since: give it up and delegate anew
-            let _ = self.ip_mgr.release_pd(IpAddr::V6(existing), len, id).await;
-        } else if let Ok(Some((IpAddr::V6(existing), len))) = existing
-            && let Some(pool) = network
-                .pd_pools()
-                .iter()
-                .find(|p| p.delegated_len() == len && p.prefix().contains(&existing))
+            self.ip_mgr
+                .release_pd(IpAddr::V6(existing), len, id)
+                .await?;
+        } else if let Some((IpAddr::V6(existing), len)) = existing
+            && let Some((network, pool)) = pool_of(networks, existing, len)
         {
             let (preferred, valid) = pool_lifetimes(pool);
             if state == IpState::Lease {
                 // commit the existing prefix to a full-lifetime lease
                 let expires_at = SystemTime::now() + valid;
-                if let Ok(Some((prefix, plen))) = self
+                let subnet = IpAddr::V6(network.subnet());
+                if let Some((prefix, plen)) = self
                     .ip_mgr
                     .allocate_pd(pool, subnet, id, expires_at, IpState::Lease, others)
-                    .await
+                    .await?
                 {
-                    return Some((prefix, plen, preferred, valid));
+                    return Ok(Some((prefix, plen, preferred, valid, network)));
                 }
             } else {
                 // Solicit: re-advertise the existing delegation without mutating it
-                return Some((existing, len, preferred, valid));
+                return Ok(Some((existing, len, preferred, valid, network)));
             }
         }
         if *exhausted {
-            return None;
+            return Ok(None);
         }
-        for pool in network.pd_pools() {
-            let (preferred, valid) = pool_lifetimes(pool);
-            let expires_at = SystemTime::now() + db_ttl(state, valid);
-            match self
-                .ip_mgr
-                .allocate_pd(pool, subnet, id, expires_at, state, others)
-                .await
-            {
-                Ok(Some((prefix, plen))) => return Some((prefix, plen, preferred, valid)),
-                Ok(None) => continue,
-                Err(err) => {
-                    debug!(?err, "pd pool could not delegate a prefix, trying next");
-                    continue;
+        for &network in networks {
+            for pool in network.pd_pools() {
+                let (preferred, valid) = pool_lifetimes(pool);
+                let expires_at = SystemTime::now() + db_ttl(state, valid);
+                let subnet = IpAddr::V6(network.subnet());
+                if let Some((prefix, plen)) = self
+                    .ip_mgr
+                    .allocate_pd(pool, subnet, id, expires_at, state, others)
+                    .await?
+                {
+                    return Ok(Some((prefix, plen, preferred, valid, network)));
                 }
             }
         }
         *exhausted = true;
-        None
+        Ok(None)
     }
 
     /// write the built options onto the MsgType-provided response, copy the
@@ -700,8 +734,9 @@ where
         &self,
         ctx: &mut MsgContext<v6::Message>,
         network: &Network,
-        opts: Vec<DhcpOption>,
+        mut opts: Vec<DhcpOption>,
     ) -> Result<Action> {
+        set_renewal_times(&mut opts);
         let resp = ctx
             .resp_msg_mut()
             .context("v6 response must be set by MsgType before leases-v6 runs")?;
@@ -728,36 +763,83 @@ fn binding_id(duid: &[u8], iaid: u32) -> Vec<u8> {
     id
 }
 
-/// build an IA_NA (opt 3) carrying a single assigned address (IAADDR, opt 5).
-fn iana_with_addr(iaid: u32, addr: Ipv6Addr, preferred: Duration, valid: Duration) -> DhcpOption {
-    let mut opts = DhcpOptions::new();
-    opts.insert(DhcpOption::IAAddr(IAAddr {
-        addr,
-        preferred_life: preferred.as_secs() as u32,
-        valid_life: valid.as_secs() as u32,
-        opts: DhcpOptions::new(),
-    }));
-    DhcpOption::IANA(IANA {
-        id: iaid,
-        // T1/T2 from the PREFERRED lifetime so the client renews before the
-        // address is deprecated, at the RFC 8415 §21.4 recommended 0.5 / 0.8.
-        t1: (preferred.as_secs() / 2) as u32,
-        t2: (preferred.as_secs() * 4 / 5) as u32,
-        opts,
-    })
+/// The result of a storage call, or `None` if it was refused, e.g. because the
+/// address is taken. An error means that storage failed, so that we don't know.
+fn unless_storage_failed<T, E>(res: Result<T, IpError<E>>) -> Result<Option<T>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match res {
+        Ok(res) => Ok(Some(res)),
+        Err(err @ IpError::DbError(_)) => Err(err.into()),
+        Err(err) => {
+            debug!(%err, "no v6 binding");
+            Ok(None)
+        }
+    }
 }
 
-/// build an IA_NA (opt 3) carrying only a status code (e.g. NoAddrsAvail,
-/// NoBinding). RFC 8415 §21.13.
-fn iana_status(iaid: u32, status: Status, msg: &str) -> DhcpOption {
-    let mut opts = DhcpOptions::new();
-    opts.insert(status_code(status, msg));
+/// Set T1 and T2, which MUST be the same in all IAs of a message (RFC 8415
+/// §18.3.2, §18.3.4, §18.3.5): the recommended 0.5 and 0.8 times the shortest
+/// preferred lifetime (§21.4) of the leases in them. Without any lease they are 0.
+fn set_renewal_times(opts: &mut [DhcpOption]) {
+    let preferred = opts
+        .iter()
+        .filter_map(|opt| match opt {
+            DhcpOption::IANA(ia) => Some(&ia.opts),
+            DhcpOption::IAPD(ia) => Some(&ia.opts),
+            _ => None,
+        })
+        .flat_map(|opts| opts.iter())
+        .filter_map(|opt| match opt {
+            DhcpOption::IAAddr(a) if a.valid_life > 0 => Some(a.preferred_life),
+            DhcpOption::IAPrefix(p) if p.valid_lifetime > 0 => Some(p.preferred_lifetime),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
+    let times = (preferred / 2, (u64::from(preferred) * 4 / 5) as u32);
+    for opt in opts {
+        match opt {
+            DhcpOption::IANA(ia) => (ia.t1, ia.t2) = times,
+            DhcpOption::IAPD(ia) => (ia.t1, ia.t2) = times,
+            _ => {}
+        }
+    }
+}
+
+/// build an IA_NA (opt 3). T1 and T2 follow in [`set_renewal_times`].
+fn iana_with(iaid: u32, opts: DhcpOptions) -> DhcpOption {
     DhcpOption::IANA(IANA {
         id: iaid,
         t1: 0,
         t2: 0,
         opts,
     })
+}
+
+/// build an IAADDR (opt 5).
+fn ia_addr(addr: Ipv6Addr, preferred: Duration, valid: Duration) -> DhcpOption {
+    DhcpOption::IAAddr(IAAddr {
+        addr,
+        preferred_life: preferred.as_secs() as u32,
+        valid_life: valid.as_secs() as u32,
+        opts: DhcpOptions::new(),
+    })
+}
+
+/// build an IA_NA (opt 3) carrying a single assigned address (IAADDR, opt 5).
+fn iana_with_addr(iaid: u32, addr: Ipv6Addr, preferred: Duration, valid: Duration) -> DhcpOption {
+    iana_with(
+        iaid,
+        [ia_addr(addr, preferred, valid)].into_iter().collect(),
+    )
+}
+
+/// build an IA_NA (opt 3) carrying only a status code (e.g. NoAddrsAvail,
+/// NoBinding). RFC 8415 §21.13.
+fn iana_status(iaid: u32, status: Status, msg: &str) -> DhcpOption {
+    iana_with(iaid, [status_code(status, msg)].into_iter().collect())
 }
 
 /// build an IA_NA (opt 3) carrying a NoAddrsAvail status (RFC 8415 §18.3.1).
@@ -819,14 +901,6 @@ fn extract_client(msg: &v6::Message) -> Option<(Vec<u8>, Vec<IANA>, Vec<IAPD>)> 
     Some((duid, ianas, iapds))
 }
 
-/// the (preferred, valid) lifetimes configured at the network level.
-fn lifetimes(network: &Network) -> (Duration, Duration) {
-    (
-        network.preferred().determine_lease(None).0,
-        network.valid().determine_lease(None).0,
-    )
-}
-
 /// the (preferred, valid) lifetimes for an IA_NA address pool.
 fn range_lifetimes(range: &NetRange) -> (Duration, Duration) {
     (
@@ -854,33 +928,33 @@ fn db_ttl(state: IpState, valid: Duration) -> Duration {
     }
 }
 
-/// (preferred, valid) for an IA_NA address: the containing range's lifetimes if
-/// the address falls in a configured range, else the network default.
-fn na_lifetimes(network: &Network, addr: Ipv6Addr) -> (Duration, Duration) {
-    match network.range(addr) {
-        Some(r) => range_lifetimes(r),
-        None => lifetimes(network),
-    }
-}
-
-/// (preferred, valid) for a delegated prefix: the containing pd_pool's lifetimes
-/// if the prefix falls in a configured pool, else the network default.
-fn pd_lifetimes(network: &Network, prefix: Ipv6Addr) -> (Duration, Duration) {
-    for pool in network.pd_pools() {
-        if pool.prefix().contains(&prefix) {
-            return pool_lifetimes(pool);
-        }
-    }
-    lifetimes(network)
-}
-
-/// whether `prefix` (of length `plen`) is delegated from one of the network's
-/// pd_pools — i.e. is appropriate for the client's current link.
-fn pd_on_link(network: &Network, prefix: Ipv6Addr, plen: u8) -> bool {
-    network
-        .pd_pools()
+/// the network `addr` is on, i.e. the one with the longest prefix, if any
+fn network_of<'a>(networks: &[&'a Network], addr: Ipv6Addr) -> Option<&'a Network> {
+    networks
         .iter()
-        .any(|p| p.delegated_len() == plen && p.prefix().contains(&prefix))
+        .copied()
+        .filter(|network| network.full_subnet().contains(&addr))
+        .max_by_key(|network| network.full_subnet().prefix_len())
+}
+
+/// the IA_NA pool that contains `addr` (and doesn't exclude it), and its network
+fn range_of<'a>(networks: &[&'a Network], addr: Ipv6Addr) -> Option<(&'a Network, &'a NetRange)> {
+    networks
+        .iter()
+        .find_map(|network| Some((*network, network.range(addr)?)))
+}
+
+/// the IA_PD pool that delegates `prefix` (of length `plen`), and its network
+fn pool_of<'a>(
+    networks: &[&'a Network],
+    prefix: Ipv6Addr,
+    plen: u8,
+) -> Option<(&'a Network, &'a PdPool)> {
+    networks.iter().find_map(|network| {
+        let mut pools = network.pd_pools().iter();
+        let pool = pools.find(|p| p.delegated_len() == plen && p.prefix().contains(&prefix))?;
+        Some((*network, pool))
+    })
 }
 
 /// whether `prefix`/`plen` shares addresses with any of `nets`
@@ -905,6 +979,27 @@ fn iana_addrs(iana: &IANA) -> Vec<Ipv6Addr> {
         .unwrap_or_default()
 }
 
+/// build an IA_PD (opt 25). T1 and T2 follow in [`set_renewal_times`].
+fn iapd_with(iaid: u32, opts: DhcpOptions) -> DhcpOption {
+    DhcpOption::IAPD(IAPD {
+        id: iaid,
+        t1: 0,
+        t2: 0,
+        opts,
+    })
+}
+
+/// build an IAPREFIX (opt 26).
+fn ia_prefix(prefix: Ipv6Addr, prefix_len: u8, preferred: Duration, valid: Duration) -> DhcpOption {
+    DhcpOption::IAPrefix(IAPrefix {
+        prefix_ip: prefix,
+        prefix_len,
+        preferred_lifetime: preferred.as_secs() as u32,
+        valid_lifetime: valid.as_secs() as u32,
+        opts: DhcpOptions::new(),
+    })
+}
+
 /// build an IA_PD (opt 25) carrying a single delegated prefix (IAPREFIX, opt 26).
 fn iapd_with_prefix(
     iaid: u32,
@@ -913,33 +1008,13 @@ fn iapd_with_prefix(
     preferred: Duration,
     valid: Duration,
 ) -> DhcpOption {
-    let mut opts = DhcpOptions::new();
-    opts.insert(DhcpOption::IAPrefix(IAPrefix {
-        prefix_ip: prefix,
-        prefix_len,
-        preferred_lifetime: preferred.as_secs() as u32,
-        valid_lifetime: valid.as_secs() as u32,
-        opts: DhcpOptions::new(),
-    }));
-    DhcpOption::IAPD(IAPD {
-        id: iaid,
-        // T1/T2 from the PREFERRED lifetime at the §21.4 recommended 0.5 / 0.8
-        t1: (preferred.as_secs() / 2) as u32,
-        t2: (preferred.as_secs() * 4 / 5) as u32,
-        opts,
-    })
+    let prefix = ia_prefix(prefix, prefix_len, preferred, valid);
+    iapd_with(iaid, [prefix].into_iter().collect())
 }
 
 /// build an IA_PD (opt 25) carrying only a status code (NoPrefixAvail, NoBinding).
 fn iapd_status(iaid: u32, status: Status, msg: &str) -> DhcpOption {
-    let mut opts = DhcpOptions::new();
-    opts.insert(status_code(status, msg));
-    DhcpOption::IAPD(IAPD {
-        id: iaid,
-        t1: 0,
-        t2: 0,
-        opts,
-    })
+    iapd_with(iaid, [status_code(status, msg)].into_iter().collect())
 }
 
 /// build an IA_PD (opt 25) carrying a NoPrefixAvail status (RFC 8415 §18.3.1).
@@ -983,7 +1058,9 @@ mod tests {
             Duration::from_secs(1800), // preferred
             Duration::from_secs(3600), // valid
         );
-        let DhcpOption::IANA(iana) = opt else {
+        let mut opts = [opt];
+        set_renewal_times(&mut opts);
+        let [DhcpOption::IANA(iana)] = opts else {
             panic!("expected IANA");
         };
         assert_eq!(iana.id, 42);
@@ -1045,13 +1122,15 @@ mod tests {
     #[test]
     fn test_iapd_with_prefix_round_trips() {
         let prefix: Ipv6Addr = "2001:db8:100::".parse().unwrap();
-        let DhcpOption::IAPD(iapd) = iapd_with_prefix(
+        let mut opts = [iapd_with_prefix(
             5,
             prefix,
             64,
             Duration::from_secs(1800),
             Duration::from_secs(3600),
-        ) else {
+        )];
+        set_renewal_times(&mut opts);
+        let [DhcpOption::IAPD(iapd)] = opts else {
             panic!("expected IA_PD");
         };
         assert_eq!(iapd.id, 5);
@@ -1084,9 +1163,6 @@ mod tests {
     // honoring it.
     #[tokio::test]
     async fn test_reserved_v6_address_is_pinned_and_persisted() -> anyhow::Result<()> {
-        use config::reservations::{ResMatch, RuntimeReservation, RuntimeReservations};
-        use ip_manager::testing::new_test_store;
-
         let cfg = Arc::new(DhcpConfig::parse_str(include_str!(
             "../../../libs/config/sample/config_v6_pools.yaml"
         ))?);
@@ -1116,9 +1192,9 @@ mod tests {
 
         // allocation honors the reservation instead of picking from the pool
         let got = plugin
-            .allocate(network, &duid, &id, IpState::Lease, Some(reserved))
-            .await;
-        assert_eq!(got.map(|(ip, _, _)| ip), Some(reserved));
+            .allocate(&[network], &duid, &id, IpState::Lease, Some(reserved))
+            .await?;
+        assert_eq!(got.map(|(ip, ..)| ip), Some(reserved));
 
         // the binding is persisted so RENEW/REBIND find it
         assert_eq!(
@@ -1132,13 +1208,11 @@ mod tests {
     /// binding older than the reservation is given up.
     #[tokio::test]
     async fn test_reserved_v6_resources_are_kept_from_other_clients() -> anyhow::Result<()> {
-        use config::reservations::{ResMatch, RuntimeReservation};
-        use ip_manager::testing::new_test_store;
-
         let cfg = Arc::new(DhcpConfig::parse_str(include_str!(
             "../../../libs/config/sample/config_v6_pools.yaml"
         ))?);
         let (_subnet, network) = cfg.v6().get_first().expect("a v6 network");
+        let networks = [network];
         let ip_mgr = Arc::new(IpManager::new(new_test_store().await?)?);
         let store = RuntimeReservations::new();
         let plugin = LeasesV6::new(Arc::clone(&cfg), ip_mgr).with_reservations(store.clone());
@@ -1148,10 +1222,10 @@ mod tests {
         let mut full = false;
 
         // the other client holds the first address and prefix of the pools ...
-        let addr = plugin.allocate(network, &other, &other_id, lease, None);
-        let addr = addr.await.unwrap().0;
-        let prefix = plugin.allocate_prefix(network, &other_id, lease, None, &[], &mut full);
-        let (prefix, plen, ..) = prefix.await.unwrap();
+        let addr = plugin.allocate(&networks, &other, &other_id, lease, None);
+        let addr = addr.await?.unwrap().0;
+        let prefix = plugin.allocate_prefix(&networks, &other_id, lease, None, &[], &mut full);
+        let (prefix, plen, ..) = prefix.await?.unwrap();
 
         // ... which are then reserved
         store
@@ -1172,14 +1246,876 @@ mod tests {
         assert_eq!(others, [Ipv6Net::new(prefix, plen)?]);
         assert!(store.prefixes_reserved_for_others(&owner).is_empty());
 
-        let got = plugin.allocate(network, &other, &other_id, lease, None);
-        assert_ne!(got.await.unwrap().0, addr);
-        let got = plugin.allocate_prefix(network, &other_id, lease, None, &others, &mut full);
-        assert_ne!(got.await.unwrap().0, prefix);
+        let got = plugin.allocate(&networks, &other, &other_id, lease, None);
+        assert_ne!(got.await?.unwrap().0, addr);
+        let got = plugin.allocate_prefix(&networks, &other_id, lease, None, &others, &mut full);
+        assert_ne!(got.await?.unwrap().0, prefix);
 
         // and the owner gets the address
-        let got = plugin.allocate(network, &owner, &owner_id, lease, Some(addr));
-        assert_eq!(got.await.unwrap().0, addr);
+        let got = plugin.allocate(&networks, &owner, &owner_id, lease, Some(addr));
+        assert_eq!(got.await?.unwrap().0, addr);
+        Ok(())
+    }
+
+    use MessageType as T;
+    use config::reservations::{ResMatch, RuntimeReservation};
+    use dora_core::{
+        dhcproto::{Encodable, v6::ORO},
+        pnet,
+        server::{msg::SerialMsg, state::State},
+        unix_udp_sock::RecvMeta,
+    };
+    use ip_manager::testing::{TestStore, new_test_store};
+
+    const DUID: [u8; 4] = [0, 2, 0xaa, 0xbb];
+    const OTHER_DUID: [u8; 4] = [0, 2, 0xcc, 0xdd];
+
+    /// How a message gets here.
+    #[derive(Debug, Clone, Copy)]
+    enum Via {
+        /// from a client on the interface's link, by multicast
+        Direct,
+        /// from this address, sent to a unicast address of the server
+        Unicast(&'static str),
+        /// from a relay agent with this link-address
+        Relay(&'static str),
+    }
+
+    /// Two networks on the link of the interface (A `2001:db8:1::/64` and B
+    /// `fd00:1::/64`) and one behind a relay agent (C `2001:db8:3::/64`), each
+    /// with two addresses, two prefixes, lifetimes and DNS server of its own. An
+    /// address of A is excluded.
+    const CONFIG: &str = "
+v6:
+    server_id: { type: LL, identifier: 'fe80::1', persist: false }
+    networks:
+        fd00:1::/64:
+            interfaces: [ IFACE ]
+            probation_period: 5000
+            config: { lease_time: { default: 7000 }, preferred_time: { default: 4000 } }
+            options:
+                values:
+                    12: { type: ip, value: '2001:db8::1' }
+                    23: { type: ip_list, value: [ 'fd00:1::53' ] }
+            ranges:
+                - { start: 'fd00:1::100', end: 'fd00:1::101', options: { values: {} } }
+            pd_pools:
+                - { prefix: 'fd00:100::/63', delegated_len: 64 }
+        2001:db8:1::/64:
+            interfaces: [ IFACE ]
+            probation_period: 500
+            config: { lease_time: { default: 3000 }, preferred_time: { default: 2000 } }
+            options:
+                values:
+                    23: { type: ip_list, value: [ '2001:db8:1::53' ] }
+            ranges:
+                - start: 2001:db8:1::100
+                  end: 2001:db8:1::102
+                  except: [ '2001:db8:1::101' ]
+                  options: { values: {} }
+            pd_pools:
+                - prefix: 2001:db8:100::/63
+                  delegated_len: 64
+                  config: { lease_time: { default: 900 }, preferred_time: { default: 500 } }
+        2001:db8:3::/64:
+            config: { lease_time: { default: 6000 }, preferred_time: { default: 6000 } }
+            options:
+                values:
+                    12: { type: ip, value: '2001:db8::1' }
+                    23: { type: ip_list, value: [ '2001:db8:3::53' ] }
+            ranges:
+                - { start: '2001:db8:3::100', end: '2001:db8:3::101', options: { values: {} } }
+            pd_pools:
+                - { prefix: '2001:db8:300::/63', delegated_len: 64 }
+";
+
+    /// The server's plugins on a store of their own.
+    struct Dora {
+        cfg: Arc<DhcpConfig>,
+        store: TestStore,
+        ip_mgr: Arc<IpManager<TestStore>>,
+        reservations: RuntimeReservations,
+        ifindex: u32,
+    }
+
+    impl Dora {
+        async fn new() -> Result<Self> {
+            Self::with_config(CONFIG).await
+        }
+
+        /// `IFACE` in the config stands for an interface of this host.
+        async fn with_config(config: &str) -> Result<Self> {
+            let int = pnet::datalink::interfaces()
+                .into_iter()
+                .find(|int| {
+                    int.is_up()
+                        && int.ips.iter().any(
+                            |ip| matches!(ip.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()),
+                        )
+                })
+                .context("this test needs an interface with a link-local address")?;
+            let store = new_test_store().await?;
+            Ok(Self {
+                cfg: Arc::new(DhcpConfig::parse_str(config.replace("IFACE", &int.name))?),
+                ip_mgr: Arc::new(IpManager::new(store.clone())?),
+                store,
+                reservations: RuntimeReservations::new(),
+                ifindex: int.index,
+            })
+        }
+
+        /// The response to a message with these IAs, if there is one.
+        async fn handle(
+            &self,
+            duid: &[u8],
+            msg_type: MessageType,
+            via: Via,
+            ias: &[DhcpOption],
+        ) -> Result<Option<v6::Message>> {
+            let mut msg = v6::Message::new(msg_type);
+            msg.opts_mut().insert(DhcpOption::ClientId(duid.to_vec()));
+            msg.opts_mut().insert(DhcpOption::ORO(ORO {
+                opts: vec![OptionCode::DomainNameServers],
+            }));
+            if matches!(msg_type, T::Request | T::Renew | T::Release | T::Decline) {
+                msg.opts_mut()
+                    .insert(DhcpOption::ServerId(self.cfg.v6().server_id().to_vec()));
+            }
+            // `insert` puts an option before those with the same code
+            for ia in ias.iter().rev() {
+                msg.opts_mut().insert(ia.clone());
+            }
+            let mut bytes = msg.to_vec()?;
+            let (mut src, mut dst) = ("fe80::5", "ff02::1:2");
+            match via {
+                Via::Direct => {}
+                Via::Unicast(addr) => (src, dst) = (addr, "2001:db8::1"),
+                Via::Relay(link) => {
+                    let mut relay =
+                        v6::RelayMessage::new(T::RelayForw, 0, link.parse()?, "fe80::5".parse()?);
+                    relay.opts_mut().insert(DhcpOption::RelayMsg(bytes));
+                    bytes = relay.to_vec()?;
+                    (src, dst) = ("2001:db8:9::1", "2001:db8::1");
+                }
+            }
+            let addr = (src.parse::<Ipv6Addr>()?, 546).into();
+            let meta = RecvMeta {
+                addr,
+                ifindex: self.ifindex,
+                dst_ip: Some(dst.parse()?),
+                ..RecvMeta::default()
+            };
+            let mut ctx = MsgContext::new(
+                SerialMsg::new(bytes.into(), addr),
+                meta,
+                Arc::new(State::new(10)),
+            )?;
+            if MsgType::new(Arc::clone(&self.cfg))?
+                .handle(&mut ctx)
+                .await?
+                != Action::Continue
+            {
+                return Ok(None);
+            }
+            let plugin = LeasesV6::new(Arc::clone(&self.cfg), Arc::clone(&self.ip_mgr))
+                .with_reservations(self.reservations.clone());
+            Ok(match plugin.handle(&mut ctx).await? {
+                Action::Respond => ctx.resp_msg_take(),
+                _ => None,
+            })
+        }
+
+        /// A summary of the response of `handle` to a client on the link of A and B.
+        async fn direct(&self, msg_type: MessageType, ias: &[DhcpOption]) -> Result<String> {
+            Ok(summary(
+                self.handle(&DUID, msg_type, Via::Direct, ias).await?,
+            ))
+        }
+
+        /// Give a client a lease of an address or a prefix, as another request did.
+        async fn lease(&self, duid: &[u8], iaid: u32, lease: &str) -> Result<()> {
+            let (ip, len) = parse_lease(lease);
+            let expires_at = SystemTime::now() + Duration::from_secs(100);
+            let id = binding_id(duid, iaid);
+            let subnet = IpAddr::V6(ip);
+            if len == 128 {
+                self.store
+                    .insert(ip.into(), subnet, &id, expires_at, Some(IpState::Lease))
+                    .await?;
+            } else {
+                self.ip_mgr
+                    .reserve_pd(ip, len, subnet, &id, expires_at, IpState::Lease)
+                    .await?
+                    .context("prefix is taken")?;
+            }
+            Ok(())
+        }
+
+        /// Who has the lease, and for how many seconds, in steps of 100.
+        async fn stored(&self, lease: &str) -> Result<Option<(Option<Vec<u8>>, u64)>> {
+            let (ip, len) = parse_lease(lease);
+            let state = match len {
+                128 => self.store.get(ip.into()).await?,
+                _ => self.store.get_pd(ip.into(), len).await?,
+            };
+            Ok(state.map(|state| {
+                let info = state.as_ref();
+                let left = info
+                    .expires_at()
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                let left = (left.as_secs_f64() / 100.0).round() as u64 * 100;
+                (info.id().map(<[u8]>::to_vec), left)
+            }))
+        }
+
+        fn reserve(&self, duid: &[u8], ip: &str, prefix: Option<&str>) {
+            self.reservations
+                .insert(
+                    RuntimeReservation {
+                        ip: ip.parse().unwrap(),
+                        prefix: prefix.map(parse_lease),
+                        network: None,
+                        match_: ResMatch::V6Duid(duid.to_vec()),
+                        options: Default::default(),
+                        class: None,
+                        lease_time: None,
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+    }
+
+    /// `address` or `prefix/length`
+    fn parse_lease(lease: &str) -> (Ipv6Addr, u8) {
+        let (ip, len) = lease.split_once('/').unwrap_or((lease, "128"));
+        (ip.parse().unwrap(), len.parse().unwrap())
+    }
+
+    /// an IA_NA as a client sends it
+    fn na(iaid: u32, addrs: &[&str]) -> DhcpOption {
+        let secs = Duration::from_secs(100);
+        let addrs = addrs
+            .iter()
+            .map(|addr| ia_addr(addr.parse().unwrap(), secs, secs));
+        iana_with(iaid, addrs.collect())
+    }
+
+    /// an IA_PD as a client sends it
+    fn pd(iaid: u32, prefixes: &[&str]) -> DhcpOption {
+        let secs = Duration::from_secs(100);
+        let prefixes = prefixes.iter().map(|prefix| {
+            let (prefix, len) = parse_lease(prefix);
+            ia_prefix(prefix, len, secs, secs)
+        });
+        iapd_with(iaid, prefixes.collect())
+    }
+
+    /// The IAs of a response with T1 and T2, and what is in them: leases with
+    /// their preferred and valid lifetime, sorted, and status codes. Then a
+    /// status code of the message, and the DNS server.
+    fn summary(msg: Option<v6::Message>) -> String {
+        let Some(msg) = msg else {
+            return "none".into();
+        };
+        let name = |status| match status {
+            Status::Success => "Success",
+            Status::NoAddrsAvail => "NoAddrsAvail",
+            Status::NoBinding => "NoBinding",
+            Status::NotOnLink => "NotOnLink",
+            Status::NoPrefixAvail => "NoPrefixAvail",
+            _ => panic!("unexpected {status:?}"),
+        };
+        let list = |opts: &DhcpOptions| {
+            let mut list: Vec<_> = opts
+                .iter()
+                .map(|opt| match opt {
+                    DhcpOption::IAAddr(a) => {
+                        format!(" {}={}/{}", a.addr, a.preferred_life, a.valid_life)
+                    }
+                    DhcpOption::IAPrefix(p) => format!(
+                        " {}/{}={}/{}",
+                        p.prefix_ip, p.prefix_len, p.preferred_lifetime, p.valid_lifetime
+                    ),
+                    DhcpOption::StatusCode(code) => format!(" {}", name(code.status)),
+                    opt => panic!("unexpected {opt:?}"),
+                })
+                .collect();
+            list.sort();
+            list.concat()
+        };
+        let mut parts: Vec<_> = msg
+            .opts()
+            .iter()
+            .filter_map(|opt| match opt {
+                DhcpOption::IANA(ia) => {
+                    Some(format!("NA{} {}/{}{}", ia.id, ia.t1, ia.t2, list(&ia.opts)))
+                }
+                DhcpOption::IAPD(ia) => {
+                    Some(format!("PD{} {}/{}{}", ia.id, ia.t1, ia.t2, list(&ia.opts)))
+                }
+                DhcpOption::StatusCode(code) => Some(name(code.status).to_owned()),
+                DhcpOption::DomainNameServers(ips) => Some(format!("dns {}", ips[0])),
+                _ => None,
+            })
+            .collect();
+        parts.sort();
+        parts.join(", ")
+    }
+
+    /// A lease that is not appropriate for the client's link goes back with zero
+    /// lifetimes (RFC 8415 §18.3.4).
+    #[tokio::test]
+    async fn renew_off_link() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.lease(&DUID, 1, "2001:db8:1::100").await?;
+        for (ias, expected) in [
+            // renumbered: the client lost its only address
+            (
+                vec![na(9, &["2001:db8:99::1"])],
+                "NA9 0/0 2001:db8:99::1=0/0, dns 2001:db8:1::53",
+            ),
+            // next to one that is extended
+            (
+                vec![na(1, &["2001:db8:99::1", "2001:db8:1::100"])],
+                "NA1 1000/1600 2001:db8:1::100=2000/3000 2001:db8:99::1=0/0, dns 2001:db8:1::53",
+            ),
+            // next to one that is on-link but unknown
+            (
+                vec![na(9, &["2001:db8:99::1", "2001:db8:1::102"])],
+                "NA9 0/0 2001:db8:99::1=0/0 NoBinding, dns 2001:db8:1::53",
+            ),
+            (
+                vec![pd(9, &["2001:db8:300::/64"])],
+                "PD9 0/0 2001:db8:300::/64=0/0, dns 2001:db8:1::53",
+            ),
+            // a hint for the length of the prefix, an impossible length, and no
+            // lease at all
+            (
+                vec![
+                    pd(7, &["::/56"]),
+                    pd(8, &["2001:db8:300::/129"]),
+                    na(9, &[]),
+                ],
+                "NA9 0/0 NoBinding, PD7 0/0 NoBinding, PD8 0/0 NoBinding, dns 2001:db8:1::53",
+            ),
+        ] {
+            assert_eq!(dora.direct(T::Renew, &ias).await?, expected, "{ias:?}");
+        }
+        Ok(())
+    }
+
+    /// The same for Rebind (RFC 8415 §18.3.5). Another server may have delegated a
+    /// prefix, so that it is only withdrawn if it is ours.
+    #[tokio::test]
+    async fn rebind_off_link() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.lease(&DUID, 1, "2001:db8:300::/64").await?;
+        dora.lease(&OTHER_DUID, 1, "2001:db8:300:1::/64").await?;
+        for (ias, expected) in [
+            (
+                vec![na(9, &["2001:db8:99::1"])],
+                "NA9 0/0 2001:db8:99::1=0/0, dns 2001:db8:1::53",
+            ),
+            (
+                vec![pd(1, &["2001:db8:300::/64"])],
+                "PD1 0/0 2001:db8:300::/64=0/0, dns 2001:db8:1::53",
+            ),
+            // unknown, and somebody else's
+            (vec![pd(2, &["2001:db8:300::/64"])], "none"),
+            (vec![pd(1, &["2001:db8:300:1::/64"])], "none"),
+            (vec![pd(1, &["2001:db8:999::/64"])], "none"),
+            // on-link but unknown
+            (vec![na(9, &["2001:db8:1::100"])], "none"),
+            (vec![na(9, &[])], "none"),
+        ] {
+            assert_eq!(dora.direct(T::Rebind, &ias).await?, expected, "{ias:?}");
+        }
+        // nothing is freed or extended
+        let id = Some(binding_id(&DUID, 1));
+        assert_eq!(dora.stored("2001:db8:300::/64").await?, Some((id, 100)));
+        let id = Some(binding_id(&OTHER_DUID, 1));
+        assert_eq!(dora.stored("2001:db8:300:1::/64").await?, Some((id, 100)));
+        Ok(())
+    }
+
+    /// An on-link lease that is not extended is not withdrawn either: one outside
+    /// the pools, reserved for another client, or held by one.
+    #[tokio::test]
+    async fn on_link_leases_are_not_zeroed() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.reserve(&OTHER_DUID, "2001:db8:1::100", Some("2001:db8:100::/64"));
+        dora.lease(&DUID, 1, "2001:db8:1::100").await?;
+        dora.lease(&DUID, 1, "2001:db8:1::101").await?;
+        dora.lease(&DUID, 1, "2001:db8:1::999").await?;
+        dora.lease(&DUID, 1, "2001:db8:100::/64").await?;
+        dora.lease(&DUID, 1, "2001:db8:100:1:8000::/65").await?;
+        dora.lease(&OTHER_DUID, 1, "fd00:1::100").await?;
+        dora.lease(&OTHER_DUID, 1, "fd00:100::/64").await?;
+        for (addr, why) in [
+            ("2001:db8:1::100", "reserved for another client"),
+            ("2001:db8:1::101", "excluded"),
+            ("2001:db8:1::999", "outside the pools"),
+            ("fd00:1::100", "held by another client"),
+        ] {
+            let ia = [na(1, &[addr])];
+            let renew = dora.direct(T::Renew, &ia).await?;
+            assert_eq!(renew, "NA1 0/0 NoBinding, dns 2001:db8:1::53", "{why}");
+            assert_eq!(dora.direct(T::Rebind, &ia).await?, "none", "{why}");
+            assert_eq!(dora.stored(addr).await?.unwrap().1, 100, "{why}");
+        }
+        for (prefix, why) in [
+            ("2001:db8:100::/64", "reserved for another client"),
+            ("2001:db8:100:1:8000::/65", "not of the delegated length"),
+            ("fd00:100::/64", "held by another client"),
+        ] {
+            let ia = [pd(1, &[prefix])];
+            let renew = dora.direct(T::Renew, &ia).await?;
+            assert_eq!(renew, "PD1 0/0 NoBinding, dns 2001:db8:1::53", "{why}");
+            assert_eq!(dora.direct(T::Rebind, &ia).await?, "none", "{why}");
+            assert_eq!(dora.stored(prefix).await?.unwrap().1, 100, "{why}");
+        }
+        Ok(())
+    }
+
+    /// T1 and T2 are the same in all IAs of a message, and those of the lease with
+    /// the shortest preferred lifetime (RFC 8415 §18.3.2, §18.3.4, §18.3.5).
+    #[tokio::test]
+    async fn t1_t2_equal_across_ias() -> Result<()> {
+        let dora = Dora::new().await?;
+        let dns = "dns 2001:db8:1::53";
+        // the third address is one of the second network, and there is no fifth
+        let ias = [
+            na(1, &[]),
+            na(2, &[]),
+            na(3, &[]),
+            na(4, &[]),
+            na(5, &[]),
+            pd(1, &[]),
+        ];
+        for msg_type in [T::Solicit, T::Request] {
+            assert_eq!(
+                dora.direct(msg_type, &ias).await?,
+                format!(
+                    "NA1 250/400 2001:db8:1::100=2000/3000, \
+                     NA2 250/400 2001:db8:1::102=2000/3000, \
+                     NA3 250/400 fd00:1::100=4000/7000, \
+                     NA4 250/400 fd00:1::101=4000/7000, \
+                     NA5 250/400 NoAddrsAvail, \
+                     PD1 250/400 2001:db8:100::/64=500/900, {dns}"
+                )
+            );
+        }
+        // also in those with only a status code or zero lifetimes
+        let ias = [
+            na(3, &["fd00:1::100"]),
+            na(6, &["2001:db8:99::1"]),
+            na(7, &["2001:db8:1::100"]),
+            pd(1, &["2001:db8:100::/64"]),
+        ];
+        let leases = "NA3 250/400 fd00:1::100=4000/7000, NA6 250/400 2001:db8:99::1=0/0";
+        let prefix = "PD1 250/400 2001:db8:100::/64=500/900";
+        assert_eq!(
+            dora.direct(T::Renew, &ias).await?,
+            format!("{leases}, NA7 250/400 NoBinding, {prefix}, dns fd00:1::53")
+        );
+        assert_eq!(
+            dora.direct(T::Rebind, &ias).await?,
+            format!("{leases}, {prefix}, dns fd00:1::53")
+        );
+        Ok(())
+    }
+
+    /// Every network of the link counts, with its own lifetimes and options.
+    #[tokio::test]
+    async fn every_network_of_the_link_is_used() -> Result<()> {
+        type Ia = fn(u32, &[&str]) -> DhcpOption;
+        for (name, ia, a, b, c) in [
+            (
+                "NA1",
+                na as Ia,
+                "2001:db8:1::102",
+                "fd00:1::101",
+                "2001:db8:3::100",
+            ),
+            (
+                "PD1",
+                pd as Ia,
+                "2001:db8:100:1::/64",
+                "fd00:100:0:1::/64",
+                "2001:db8:300::/64",
+            ),
+        ] {
+            let dora = Dora::new().await?;
+            let id = Some(binding_id(&DUID, 1));
+            // a lease in the second network is kept and extended
+            dora.lease(&DUID, 1, b).await?;
+            let expected = format!("{name} 2000/3200 {b}=4000/7000, dns fd00:1::53");
+            for msg_type in [T::Solicit, T::Request, T::Renew, T::Rebind] {
+                let got = dora.direct(msg_type, &[ia(1, &[b])]).await?;
+                assert_eq!(got, expected, "{msg_type:?}");
+            }
+            assert_eq!(dora.stored(b).await?, Some((id.clone(), 7000)));
+            // Also behind a relay agent on that link. If it names another network,
+            // the lease is off-link, as the interface has no address in either.
+            let off_link = format!("{name} 0/0 {b}=0/0, dns 2001:db8:1::53");
+            for (link, expected) in [
+                ("fd00:1::1", &expected),
+                ("::", &expected),
+                ("2001:db8:1::1", &off_link),
+            ] {
+                let ias = [ia(1, &[b])];
+                let got = dora.handle(&DUID, T::Renew, Via::Relay(link), &ias);
+                assert_eq!(&summary(got.await?), expected, "{link}");
+            }
+            // released, it is free for others
+            let released = "Success, dns 2001:db8:1::53";
+            assert_eq!(dora.direct(T::Release, &[ia(1, &[b])]).await?, released);
+            dora.lease(&DUID, 1, a).await?;
+            assert_eq!(dora.direct(T::Release, &[ia(1, &[a])]).await?, released);
+            // but another client can't release it
+            dora.lease(&OTHER_DUID, 1, c).await?;
+            assert_eq!(
+                dora.direct(T::Release, &[ia(1, &[c])]).await?,
+                format!("{name} 0/0 NoBinding, {released}")
+            );
+            assert_eq!(dora.stored(c).await?.unwrap().1, 100);
+        }
+        Ok(())
+    }
+
+    /// A reservation counts in whichever network of the link it is, and keeps the
+    /// address from other clients there.
+    #[tokio::test]
+    async fn reservation_in_the_second_network() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.reserve(&DUID, "fd00:1::100", Some("fd00:100::/64"));
+        let ias = [na(1, &[]), pd(1, &[])];
+        assert_eq!(
+            dora.direct(T::Request, &ias).await?,
+            "NA1 2000/3200 fd00:1::100=4000/7000, \
+             PD1 2000/3200 fd00:100::/64=4000/7000, dns fd00:1::53"
+        );
+        // the others get what is left, without the excluded and reserved ones
+        let ias: Vec<_> = (1..=4).flat_map(|i| [na(i, &[]), pd(i, &[])]).collect();
+        dora.direct(
+            T::Release,
+            &[na(1, &["fd00:1::100"]), pd(1, &["fd00:100::/64"])],
+        )
+        .await?;
+        let got = dora.handle(&OTHER_DUID, T::Request, Via::Direct, &ias);
+        assert_eq!(
+            summary(got.await?),
+            "NA1 250/400 2001:db8:1::100=2000/3000, \
+             NA2 250/400 2001:db8:1::102=2000/3000, \
+             NA3 250/400 fd00:1::101=4000/7000, \
+             NA4 250/400 NoAddrsAvail, \
+             PD1 250/400 2001:db8:100::/64=500/900, \
+             PD2 250/400 2001:db8:100:1::/64=500/900, \
+             PD3 250/400 fd00:100:0:1::/64=4000/7000, \
+             PD4 250/400 NoPrefixAvail, dns 2001:db8:1::53"
+        );
+        Ok(())
+    }
+
+    /// Addresses of all networks of the link are on-link (RFC 8415 §18.3.3).
+    #[tokio::test]
+    async fn confirm_with_two_prefixes() -> Result<()> {
+        let dora = Dora::new().await?;
+        let (ab, c) = (Via::Direct, Via::Relay("2001:db8:3::1"));
+        for (via, addrs, expected) in [
+            (ab, &["2001:db8:1::9"][..], "Success, dns 2001:db8:1::53"),
+            (ab, &["fd00:1::9"], "Success, dns fd00:1::53"),
+            (ab, &["2001:db8:1::9", "fd00:1::9"], "Success"),
+            (ab, &["2001:db8:1::9", "2001:db8:3::9"], "NotOnLink"),
+            (ab, &[], "none"),
+            (Via::Relay("fd00:1::1"), &["fd00:1::9"], "Success"),
+            (Via::Relay("fd00:1::1"), &["2001:db8:1::9"], "NotOnLink"),
+            (c, &["2001:db8:3::9"], "Success, dns 2001:db8:3::53"),
+            (c, &["2001:db8:1::9"], "NotOnLink, dns 2001:db8:3::53"),
+        ] {
+            let got = dora.handle(&DUID, T::Confirm, via, &[na(1, addrs)]).await?;
+            let got = summary(got);
+            assert!(got.starts_with(expected), "{via:?} {addrs:?} {got}");
+        }
+        Ok(())
+    }
+
+    /// Of two nested networks, a client on the interface's link is on the inner one
+    /// if the interface's address is in both, with a relay agent and without. The
+    /// link-local address is the only one that is sure to be there.
+    #[tokio::test]
+    async fn nested_networks() -> Result<()> {
+        let network = |subnet: &str, start: &str| {
+            format!(
+                "
+        '{subnet}':
+            config: {{ lease_time: {{ default: 3000 }}, preferred_time: {{ default: 2000 }} }}
+            options: {{ values: {{}} }}
+            ranges:
+                - {{ start: '{start}', end: '{start}', options: {{ values: {{}} }} }}
+"
+            )
+        };
+        let (outer, inner) = ("fe80:0:0:5::100", "fe80::100");
+        let config = format!(
+            "
+v6:
+    server_id: {{ type: LL, identifier: 'fe80::1', persist: false }}
+    networks:{}{}",
+            network("fe80::/10", outer),
+            network("fe80::/64", inner)
+        );
+        for via in [Via::Direct, Via::Relay("::"), Via::Relay("fe80::9")] {
+            let dora = Dora::with_config(&config).await?;
+            for (msg_type, ia, expected) in [
+                (T::Confirm, na(1, &[inner]), "Success"),
+                (T::Confirm, na(1, &[outer]), "NotOnLink"),
+                (T::Solicit, na(1, &[]), "NA1 1000/1600 fe80::100=2000/3000"),
+            ] {
+                let got = summary(dora.handle(&DUID, msg_type, via, &[ia]).await?);
+                assert_eq!(got, expected, "{msg_type:?} {via:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Two links behind relay agents stay two links if the messages from both
+    /// arrive on the same interface and the networks say so with `interfaces`
+    /// (RFC 8415 §13.1): an address of the one is off-link on the other.
+    #[tokio::test]
+    async fn relayed_links_on_one_interface() -> Result<()> {
+        let network = |id: u8, interfaces: &str| {
+            format!(
+                "
+        2001:db8:{id}::/64:
+            {interfaces}
+            config: {{ lease_time: {{ default: 3000 }}, preferred_time: {{ default: 2000 }} }}
+            options: {{ values: {{}} }}
+            ranges:
+                - {{ start: '2001:db8:{id}::100', end: '2001:db8:{id}::101', options: {{ values: {{}} }} }}
+"
+            )
+        };
+        for interfaces in ["", "interfaces: [ IFACE ]"] {
+            let dora = Dora::with_config(&format!(
+                "
+v6:
+    server_id: {{ type: LL, identifier: 'fe80::1', persist: false }}
+    networks:{}{}",
+                network(2, interfaces),
+                network(3, interfaces)
+            ))
+            .await?;
+            let ours = "2001:db8:2::100";
+            dora.lease(&DUID, 1, ours).await?;
+            dora.lease(&OTHER_DUID, 1, "2001:db8:3::100").await?;
+            dora.lease(&OTHER_DUID, 2, "2001:db8:3::101").await?;
+            // the client has moved from the first link to the second
+            let zero = format!("NA1 0/0 {ours}=0/0");
+            for (msg_type, ia, expected) in [
+                (T::Confirm, na(1, &[ours]), "NotOnLink"),
+                (T::Renew, na(1, &[ours]), &zero),
+                (T::Rebind, na(1, &[ours]), &zero),
+                (T::Solicit, na(9, &[]), "NA9 0/0 NoAddrsAvail"),
+            ] {
+                let via = Via::Relay("2001:db8:3::1");
+                let got = summary(dora.handle(&DUID, msg_type, via, &[ia]).await?);
+                assert_eq!(got, expected, "{msg_type:?} {interfaces}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A declined address is out of use for the time its own network says.
+    #[tokio::test]
+    async fn decline_in_the_second_network() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.lease(&DUID, 1, "2001:db8:1::100").await?;
+        dora.lease(&DUID, 2, "fd00:1::100").await?;
+        dora.lease(&OTHER_DUID, 3, "fd00:1::101").await?;
+        let ias = [
+            na(1, &["2001:db8:1::100"]),
+            na(2, &["fd00:1::100"]),
+            na(3, &["fd00:1::101"]),
+        ];
+        assert_eq!(
+            dora.direct(T::Decline, &ias).await?,
+            "NA3 0/0 NoBinding, Success, dns 2001:db8:1::53"
+        );
+        assert_eq!(dora.stored("2001:db8:1::100").await?, Some((None, 500)));
+        assert_eq!(dora.stored("fd00:1::100").await?, Some((None, 5000)));
+        let other = Some(binding_id(&OTHER_DUID, 3));
+        assert_eq!(dora.stored("fd00:1::101").await?, Some((other, 100)));
+        Ok(())
+    }
+
+    /// The link is that of the relay agent, not of the interface, and if we don't
+    /// serve it there is nothing to say (RFC 8415 §13.1, §18.3.3).
+    #[tokio::test]
+    async fn unknown_relay_link_is_not_answered() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.lease(&DUID, 1, "2001:db8:1::100").await?;
+        let ias = [na(1, &["2001:db8:1::100"])];
+        for msg_type in [
+            T::Solicit,
+            T::Request,
+            T::Confirm,
+            T::Renew,
+            T::Rebind,
+            T::Release,
+            T::Decline,
+        ] {
+            let unknown = Via::Relay("2001:db8:99::1");
+            let got = dora.handle(&DUID, msg_type, unknown, &ias).await?;
+            assert_eq!(summary(got), "none", "{msg_type:?}");
+        }
+        let id = Some(binding_id(&DUID, 1));
+        assert_eq!(dora.stored("2001:db8:1::100").await?, Some((id, 100)));
+
+        let ia = [na(2, &[])];
+        for (link, expected) in [
+            (
+                "2001:db8:3::1",
+                "NA2 3000/4800 2001:db8:3::100=6000/6000, dns 2001:db8:3::53",
+            ),
+            // it doesn't say (RFC 6221)
+            (
+                "::",
+                "NA2 1000/1600 2001:db8:1::102=2000/3000, dns 2001:db8:1::53",
+            ),
+        ] {
+            let got = dora.handle(&OTHER_DUID, T::Solicit, Via::Relay(link), &ia);
+            assert_eq!(summary(got.await?), expected, "{link}");
+        }
+        Ok(())
+    }
+
+    /// A client that may use unicast is on the link of its source address, so its
+    /// leases there are not off-link (RFC 8415 §13.1).
+    #[tokio::test]
+    async fn unicast_client_is_on_the_link_of_its_address() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.lease(&DUID, 1, "2001:db8:3::100").await?;
+        for (src, expected) in [
+            (
+                "2001:db8:3::100",
+                "NA1 3000/4800 2001:db8:3::100=6000/6000, dns 2001:db8:3::53",
+            ),
+            ("2001:db8:99::1", "none"),
+            ("fe80::5", "NA1 0/0 2001:db8:3::100=0/0, dns 2001:db8:1::53"),
+        ] {
+            let ias = [na(1, &["2001:db8:3::100"])];
+            let got = dora.handle(&DUID, T::Renew, Via::Unicast(src), &ias);
+            assert_eq!(summary(got.await?), expected, "{src}");
+        }
+        Ok(())
+    }
+
+    /// The order of the networks is fixed, so all servers offer the same.
+    #[tokio::test]
+    async fn selection_is_deterministic() -> Result<()> {
+        for _ in 0..5 {
+            let dora = Dora::new().await?;
+            assert_eq!(
+                dora.direct(T::Solicit, &[na(1, &[]), pd(1, &[])]).await?,
+                "NA1 250/400 2001:db8:1::100=2000/3000, \
+                 PD1 250/400 2001:db8:100::/64=500/900, dns 2001:db8:1::53"
+            );
+        }
+        Ok(())
+    }
+
+    /// Without storage we know nothing about bindings, so there is no response
+    /// with a status code, which would make the client give them up.
+    #[tokio::test]
+    async fn storage_error_is_not_answered() -> Result<()> {
+        let dora = Dora::new().await?;
+        dora.reserve(&OTHER_DUID, "2001:db8:1::102", Some("2001:db8:100:1::/64"));
+        dora.store.fail_for_test().await;
+        for duid in [DUID, OTHER_DUID] {
+            for ia in [na(1, &["2001:db8:1::100"]), pd(1, &["2001:db8:100::/64"])] {
+                for msg_type in [
+                    T::Solicit,
+                    T::Request,
+                    T::Renew,
+                    T::Rebind,
+                    T::Release,
+                    T::Decline,
+                ] {
+                    if msg_type == T::Decline && matches!(ia, DhcpOption::IAPD(_)) {
+                        continue;
+                    }
+                    let off_link = na(2, &["2001:db8:99::1"]);
+                    let ias = [off_link, ia.clone()];
+                    let got = dora.handle(&duid, msg_type, Via::Direct, &ias).await;
+                    assert!(got.is_err(), "{msg_type:?} {ia:?} {got:?}");
+                }
+            }
+        }
+        // a Confirm needs no storage
+        let got = dora
+            .direct(T::Confirm, &[na(1, &["2001:db8:1::9"])])
+            .await?;
+        assert_eq!(got, "Success, dns 2001:db8:1::53");
+        Ok(())
+    }
+
+    fn config_without_server_id() -> Result<Arc<DhcpConfig>> {
+        let cfg = DhcpConfig::parse_str("v6: { networks: {} }")?;
+        cfg.v6()
+            .generated_server_id()
+            .context("this test needs a host without a server identifier file")?;
+        Ok(Arc::new(cfg))
+    }
+
+    /// A generated server identifier is kept in storage: servers that start at the
+    /// same time agree on one, and it survives a restart (RFC 8415 §11).
+    #[tokio::test]
+    async fn generated_server_id_is_shared_and_stable() -> Result<()> {
+        let ip_mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        // it contains the time in seconds
+        let mut first = config_without_server_id()?;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let mut second = config_without_server_id()?;
+        assert_ne!(first.v6().server_id(), second.v6().server_id());
+
+        let candidates = [&first, &second].map(|cfg| cfg.v6().server_id().to_vec());
+        let shared = Arc::clone(&second);
+        let (a, b) = tokio::join!(
+            init_server_id(&mut first, &ip_mgr),
+            init_server_id(&mut second, &ip_mgr)
+        );
+        a.and(b)?;
+        assert_eq!(first.v6().server_id(), second.v6().server_id());
+        assert!(candidates.iter().any(|id| id == first.v6().server_id()));
+        // a config that was already shared is not changed
+        assert_eq!(shared.v6().server_id(), candidates[1]);
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let mut restarted = config_without_server_id()?;
+        init_server_id(&mut restarted, &ip_mgr).await?;
+        assert_eq!(restarted.v6().server_id(), first.v6().server_id());
+        Ok(())
+    }
+
+    /// Without storage a server must not start with an identifier of its own, but
+    /// a configured one doesn't need it.
+    #[tokio::test]
+    async fn server_id_without_storage() -> Result<()> {
+        let store = new_test_store().await?;
+        let ip_mgr = IpManager::new(store.clone())?;
+        store.fail_for_test().await;
+        let mut generated = config_without_server_id()?;
+        assert!(init_server_id(&mut generated, &ip_mgr).await.is_err());
+
+        let mut configured = Arc::new(DhcpConfig::parse_str(include_str!(
+            "../../../libs/config/sample/config_v6_pools.yaml"
+        ))?);
+        let id = configured.v6().server_id().to_vec();
+        init_server_id(&mut configured, &ip_mgr).await?;
+        assert_eq!(configured.v6().server_id(), id);
         Ok(())
     }
 }

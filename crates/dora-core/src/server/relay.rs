@@ -42,8 +42,15 @@ impl RelayChain {
         self.0.is_empty()
     }
     /// The innermost link address — the client's link — used for subnet selection.
+    /// Hops that leave it unspecified don't count: a lightweight relay agent (RFC
+    /// 6221) does, and the relay behind it then identifies the link (RFC 8415
+    /// §13.1). `None` if every hop does.
     pub fn client_link(&self) -> Option<Ipv6Addr> {
-        self.0.last().map(|h| h.link_addr)
+        self.0
+            .iter()
+            .rev()
+            .map(|h| h.link_addr)
+            .find(|link| !link.is_unspecified())
     }
 }
 
@@ -179,6 +186,25 @@ mod tests {
         // outermost first, so client link is the innermost (last) hop
         assert_eq!(chain.0[0].link_addr, outer_link);
         assert_eq!(chain.client_link(), Some(inner_link));
+    }
+
+    #[test]
+    fn ldra_zero_link_is_skipped() {
+        let link: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let peer: Ipv6Addr = "fe80::5".parse().unwrap();
+        let zero = Ipv6Addr::UNSPECIFIED;
+        let solicit = client_solicit().to_vec().unwrap();
+
+        // the example of RFC 6221: LDRA, then a relay agent
+        let ldra = relay_forward(zero, peer, 0, Some(b"port1"), &solicit);
+        let relayed = relay_forward(link, peer, 1, None, &ldra);
+        let (_, chain) = unwrap(&relayed).unwrap();
+        assert_eq!(chain.client_link(), Some(link));
+        // the reply still goes back through the LDRA with a zero link-address
+        assert_eq!(chain.0[1].link_addr, zero);
+
+        let (_, chain) = unwrap(&ldra).unwrap();
+        assert_eq!(chain.client_link(), None);
     }
 
     #[test]

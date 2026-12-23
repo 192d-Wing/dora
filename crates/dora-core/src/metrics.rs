@@ -168,6 +168,9 @@ lazy_static! {
     )
     .unwrap();
 
+    /// replies without the relay agent information option (RFC 3046 §2.2)
+    pub static ref DHCPV4_RELAY_INFO_OMITTED: IntCounter = register_int_counter!("dhcpv4_relay_info_omitted_count", "count of DHCPv4 replies sent without option 82 because it did not fit").unwrap();
+
     // client protection metrics
 
     /// renew cached hit

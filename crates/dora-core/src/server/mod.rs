@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod codec_compat;
 pub mod context;
 pub mod ioctl;
 pub mod msg;
@@ -30,7 +31,7 @@ pub mod typemap;
 pub(crate) mod udp;
 
 use crate::{
-    config::cli::{ALL_DHCP_RELAY_AGENTS_AND_SERVERS, Config},
+    config::cli::{ALL_DHCP_RELAY_AGENTS_AND_SERVERS, ALL_DHCP_SERVERS, Config},
     handler::*,
     metrics,
     server::{context::MsgContext, msg::SerialMsg, udp::UdpStream},
@@ -229,6 +230,10 @@ struct RunInner<T> {
 /// encode as a best effort rather than dropping the reply. The result is then
 /// padded to the 300-byte BOOTP minimum (RFC 1542 §2.1) so legacy relays/clients
 /// accept it.
+///
+/// The relay agent information (option 82) is always the last option of the main
+/// options field. If it is what makes the message too large, the reply is sent
+/// without it (RFC 3046 §2.2).
 fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<u8>> {
     // Option overload reuses the `sname`/`file` header fields to carry options,
     // which would clobber the boot-server / boot-file names when those are in
@@ -237,32 +242,55 @@ fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<
     let boot_fields_used =
         resp.sname().is_some_and(|s| !s.is_empty()) || resp.fname().is_some_and(|f| !f.is_empty());
 
-    let mut buf = Vec::new();
-    let fit = {
-        let mut enc = Encoder::new(&mut buf);
-        // clamp the overload budget to the 300-byte floor we pad up to anyway
-        let res = match max_len {
-            Some(max) if !boot_fields_used => {
-                resp.encode_overloaded(&mut enc, max.max(v4::MIN_PACKET_SIZE))
-            }
-            _ => resp.encode(&mut enc),
-        };
-        if res.is_ok() {
-            // pad on the same encoder — pad_to tracks its own write offset
-            enc.pad_to(v4::MIN_PACKET_SIZE)?;
-            true
-        } else {
-            false
-        }
+    let mut resp = resp.clone();
+    codec_compat::write_partial_fqdn(&mut resp);
+    let relay_info = codec_compat::take_relay_info(&mut resp)?;
+
+    let encode = |max_len: usize| {
+        let mut buf = Vec::new();
+        resp.encode_overloaded(&mut Encoder::new(&mut buf), max_len)
+            .ok()?;
+        Some(buf)
     };
-    if !fit {
-        // didn't fit even with overload; send it un-overloaded (best effort)
-        buf.clear();
-        let mut enc = Encoder::new(&mut buf);
-        resp.encode(&mut enc)?;
-        enc.pad_to(v4::MIN_PACKET_SIZE)?;
-    }
+    // clamp the overload budget to the 300-byte floor we pad up to anyway
+    let max_len = max_len
+        .filter(|_| !boot_fields_used)
+        .map(|max| max.max(v4::MIN_PACKET_SIZE));
+    let with_info = max_len
+        .and_then(|max| max.checked_sub(relay_info.len()))
+        // header and End
+        .filter(|max| *max > codec_compat::OPTIONS)
+        .and_then(encode);
+    let mut buf = if let Some(mut buf) = with_info {
+        codec_compat::append_relay_info(&mut buf, &relay_info);
+        buf
+    } else if let Some(buf) = max_len.and_then(encode) {
+        metrics::DHCPV4_RELAY_INFO_OMITTED.inc();
+        warn!(
+            len = relay_info.len(),
+            "relay agent information does not fit; replying without it"
+        );
+        buf
+    } else {
+        // no limit, or it didn't fit even with overload; send it un-overloaded
+        // (best effort)
+        let mut buf = resp.to_vec()?;
+        codec_compat::append_relay_info(&mut buf, &relay_info);
+        buf
+    };
+    buf.resize(buf.len().max(v4::MIN_PACKET_SIZE), 0);
     Ok(buf)
+}
+
+/// Serialize a v6 response for the wire. If the request was relayed, it is wrapped
+/// in a Relay-reply chain that matches `chain`.
+fn encode_v6_response(resp: &v6::Message, chain: Option<&relay::RelayChain>) -> Option<Vec<u8>> {
+    let mut resp = resp.clone();
+    codec_compat::uncompress_domain_list(&mut resp)?;
+    match chain {
+        Some(chain) => relay::wrap(&resp, chain),
+        None => resp.to_vec().ok(),
+    }
 }
 
 impl RunInner<v4::Message> {
@@ -426,23 +454,14 @@ impl RunInner<v6::Message> {
 
                 if let Some(resp) = self.ctx.resp_msg() {
                     let msg_type = resp.msg_type();
-                    // if the request was relayed, wrap the response in a matching
-                    // Relay-reply chain; otherwise encode the message directly.
-                    let (dst_addr, body) = match self.ctx.relay() {
-                        Some(chain) => match relay::wrap(resp, chain) {
-                            Some(bytes) => (relay_dst, Some(bytes)),
-                            None => {
-                                error!("failed to build relay-reply");
-                                (relay_dst, None)
-                            }
-                        },
-                        None => (
-                            client_dst,
-                            SerialMsg::from_msg(resp, client_dst)
-                                .ok()
-                                .map(|m| m.bytes().to_vec()),
-                        ),
+                    let dst_addr = match self.ctx.relay() {
+                        Some(_) => relay_dst,
+                        None => client_dst,
                     };
+                    let body = encode_v6_response(resp, self.ctx.relay());
+                    if body.is_none() {
+                        error!("failed to encode v6 response");
+                    }
                     if let Some(body) = body {
                         debug!(
                             ?msg_type,
@@ -647,9 +666,11 @@ impl Service<v6::Message> {
         for int in &interfaces {
             debug!("joining multicast");
 
-            socket
-                .join_multicast_v6(&ALL_DHCP_RELAY_AGENTS_AND_SERVERS, int.index)
-                .context("join v6 multicast")?;
+            for group in [&ALL_DHCP_RELAY_AGENTS_AND_SERVERS, &ALL_DHCP_SERVERS] {
+                socket
+                    .join_multicast_v6(group, int.index)
+                    .context("join v6 multicast")?;
+            }
             // socket
             //     .set_multicast_if_v6(int.index)
             //     .context("set multicast interface")?;
@@ -671,6 +692,7 @@ impl Service<v6::Message> {
 #[cfg(test)]
 mod encode_tests {
     use super::*;
+    use dhcproto::Decoder;
     use dhcproto::v4::{DhcpOption, Message, MessageType, OptionCode};
     use std::net::Ipv4Addr;
 
@@ -768,5 +790,185 @@ mod encode_tests {
             decoded.opts().get(OptionCode::DomainNameServer),
             msg.opts().get(OptionCode::DomainNameServer)
         );
+    }
+
+    /// option 82 with `len` bytes of data, in circuit id and remote id
+    fn relay_info(len: usize) -> DhcpOption {
+        use dhcproto::v4::relay::{RelayAgentInformation, RelayInfo};
+        let mut info = RelayAgentInformation::default();
+        let remote = if len > 200 { (len - 4) / 2 } else { 0 };
+        if remote > 0 {
+            info.insert(RelayInfo::AgentRemoteId(vec![0xd2; remote]));
+            info.insert(RelayInfo::AgentCircuitId(vec![0xc1; len - remote - 4]));
+        } else {
+            info.insert(RelayInfo::AgentCircuitId(vec![0xc1; len - 2]));
+        }
+        DhcpOption::RelayAgentInformation(info)
+    }
+
+    fn dns(servers: usize) -> DhcpOption {
+        DhcpOption::DomainNameServer(vec![Ipv4Addr::new(10, 0, 0, 1); servers])
+    }
+
+    /// Exact bytes: option 82 comes last in the main field, before End and the
+    /// padding, without and with overload.
+    #[test]
+    fn relay_info_is_last_in_the_main_field() {
+        let info = [82, 6, 1, 4, 0xc1, 0xc1, 0xc1, 0xc1];
+
+        // 119 has a higher code than 82
+        let opt119 = DhcpOption::Unknown(v4::UnknownOption::new(119.into(), vec![1, b'a', 0]));
+        let bytes = encode_v4_response(&ack_with(vec![relay_info(6), opt119]), None).unwrap();
+        let mut main = vec![53, 1, 5, 119, 3, 1, b'a', 0];
+        main.extend(info);
+        main.push(255);
+        main.resize(60, 0);
+        assert_eq!(&bytes[240..], main);
+
+        // the main field has room for 56 bytes: for the 12 servers, but not for
+        // option 82 as well, so they go to `file`
+        let bytes = encode_v4_response(&ack_with(vec![relay_info(6), dns(12)]), Some(300)).unwrap();
+        let mut main = vec![52, 1, 1, 53, 1, 5];
+        main.extend(info);
+        main.push(255);
+        main.resize(60, 0);
+        assert_eq!(&bytes[240..], main);
+        assert_eq!(bytes[108..110], [6, 48]);
+        assert_eq!(bytes[158..236], [&[255][..], &[0; 77]].concat());
+
+        // a message that has no other options still gets its End
+        let mut msg = Message::default();
+        msg.opts_mut().insert(relay_info(6));
+        let bytes = encode_v4_response(&msg, None).unwrap();
+        assert_eq!(bytes[240..248], info);
+        assert_eq!(bytes[248..], [&[255][..], &[0; 51]].concat());
+    }
+
+    /// Exact bytes: an option 82 of more than 255 bytes is split (RFC 3396).
+    #[test]
+    fn long_relay_info_is_split() {
+        let bytes = encode_v4_response(&ack_with(vec![relay_info(304)]), Some(1500)).unwrap();
+        let mut data = [&[1, 150][..], &[0xc1; 150], &[2, 150], &[0xd2; 150]].concat();
+        let rest = data.split_off(255);
+        let main = [&[53, 1, 5, 82, 255][..], &data, &[82, 49], &rest, &[255]].concat();
+        assert_eq!(&bytes[240..], main);
+    }
+
+    /// Wherever the limit falls, the reply keeps it, and option 82 is complete in
+    /// the main field or left out.
+    #[test]
+    fn relay_info_never_overloaded() {
+        for others in [
+            vec![],
+            vec![dns(4)],
+            vec![dns(30)],
+            vec![dns(30), dns_like(60)],
+        ] {
+            for len in (4..=260).chain([500]) {
+                let info = relay_info(len);
+                let mut opts = others.clone();
+                opts.push(info.clone());
+                let bytes = encode_v4_response(&ack_with(opts), Some(576)).unwrap();
+                assert!(bytes.len() <= 576, "{len}: {}", bytes.len());
+                // the relay agent looks for it in the main field only
+                let main = v4::DhcpOptions::decode(&mut Decoder::new(&bytes[240..])).unwrap();
+                let found = main.get(OptionCode::RelayAgentInformation);
+                assert_eq!(found, (len != 500).then_some(&info), "{len}");
+                let all = Message::from_bytes(&bytes).unwrap();
+                assert_eq!(all.opts().get(OptionCode::RelayAgentInformation), found);
+                for opt in &others {
+                    assert_eq!(all.opts().get(opt.into()), Some(opt));
+                }
+            }
+        }
+    }
+
+    /// an option that isn't option 6
+    fn dns_like(len: usize) -> DhcpOption {
+        DhcpOption::VendorExtensions(vec![7; len])
+    }
+
+    #[test]
+    fn relay_info_that_does_not_fit_is_omitted_and_counted() {
+        // 300 bytes: header, message type, option 82 and End
+        let bytes = encode_v4_response(&ack_with(vec![relay_info(54)]), Some(300)).unwrap();
+        assert_eq!(bytes.len(), 300);
+        assert_eq!(bytes[243..245], [82, 54]);
+        assert_eq!(bytes[299], 255);
+
+        let before = metrics::DHCPV4_RELAY_INFO_OMITTED.get();
+        let bytes = encode_v4_response(&ack_with(vec![relay_info(55)]), Some(300)).unwrap();
+        assert_eq!(bytes.len(), 300);
+        assert_eq!(bytes[240..244], [53, 1, 5, 255]);
+        assert!(metrics::DHCPV4_RELAY_INFO_OMITTED.get() > before);
+
+        // the same without any other option
+        let mut msg = Message::default();
+        for (len, fits) in [(57, true), (58, false)] {
+            msg.opts_mut().insert(relay_info(len));
+            let bytes = encode_v4_response(&msg, Some(300)).unwrap();
+            assert_eq!(bytes.len(), 300);
+            assert_eq!(bytes[240] == 82, fits, "{len}");
+        }
+    }
+
+    /// boot file names are kept, and so is option 82
+    #[test]
+    fn relay_info_with_boot_fields() {
+        let mut msg = ack_with(vec![dns(30), relay_info(6)]);
+        msg.set_fname_str("pxelinux.0");
+        let bytes = encode_v4_response(&msg, Some(300)).unwrap();
+        assert!(bytes[108..].starts_with(b"pxelinux.0"));
+        assert!(bytes.ends_with(&[82, 6, 1, 4, 0xc1, 0xc1, 0xc1, 0xc1, 255]));
+    }
+
+    /// Exact bytes: names in a DHCPv6 message are not compressed (RFC 8415 §10),
+    /// in a direct reply and in one for a relay agent.
+    #[test]
+    fn domain_list_is_uncompressed() {
+        use dhcproto::v6::{DhcpOption, MessageType};
+        let names = ["a.example.com.", "b.example.com."].map(|name| name.parse().unwrap());
+        let mut resp = v6::Message::new_with_id(MessageType::Reply, [1, 2, 3]);
+        resp.opts_mut()
+            .insert(DhcpOption::DomainSearchList(names.to_vec()));
+        let direct = [
+            &[7, 1, 2, 3, 0, 24, 0, 30][..],
+            b"\x01a\x07example\x03com\0",
+            b"\x01b\x07example\x03com\0",
+        ]
+        .concat();
+        assert_eq!(encode_v6_response(&resp, None).unwrap(), direct);
+
+        let chain = relay::RelayChain(vec![relay::RelayHop {
+            link_addr: "2001:db8:1::1".parse().unwrap(),
+            peer_addr: "fe80::5".parse().unwrap(),
+            hop_count: 0,
+            interface_id: None,
+        }]);
+        let relayed = encode_v6_response(&resp, Some(&chain)).unwrap();
+        // type, hop count, two addresses, Relay Message option
+        assert_eq!(relayed[34..38], [0, 9, 0, 38]);
+        assert_eq!(relayed[38..], direct);
+    }
+
+    /// The groups the socket joins, as the kernel lists them.
+    #[tokio::test]
+    async fn joins_both_multicast_groups() -> Result<()> {
+        use crate::config::cli::Parser;
+        let config = Config::try_parse_from(["dora", "--v6-addr", "[::1]:0"])?;
+        let interfaces: Vec<_> = pnet::datalink::interfaces()
+            .into_iter()
+            .filter(|int| int.is_loopback())
+            .collect();
+        let service = Server::<v6::Message>::new(config, interfaces)?.into_service()?;
+        let _soc = service.create_socket().await?;
+        let groups = std::fs::read_to_string("/proc/net/igmp6")?;
+        for group in [
+            "ff020000000000000000000000010002",
+            "ff050000000000000000000000010003",
+        ] {
+            assert!(groups.contains(group), "{group}");
+        }
+        Ok(())
     }
 }

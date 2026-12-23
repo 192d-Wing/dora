@@ -31,7 +31,7 @@ use ip_manager::{
     url::StorageUrl,
 };
 use leases::Leases;
-use leases_v6::LeasesV6;
+use leases_v6::{LeasesV6, init_server_id};
 use message_type::MsgType;
 use static_addr::StaticAddr;
 
@@ -124,12 +124,16 @@ async fn start(cli: EmbeddedCli) -> Result<()> {
     // One process: the API's mode / reservation writes land in the very handles
     // the datapath reads, so no `spawn_state_refresher` here.
     let Shared {
-        dhcp_cfg,
+        mut dhcp_cfg,
         ip_mgr,
         mode,
         reservations,
         token,
     } = bootstrap_with(&config, store).await?;
+    // before the config is shared
+    if dhcp_cfg.has_v6() {
+        init_server_id(&mut dhcp_cfg, &ip_mgr).await?;
+    }
 
     // management API
     let mut api = ExternalApi::new(
@@ -185,7 +189,6 @@ async fn start(cli: EmbeddedCli) -> Result<()> {
     // v6 server, only when the config has a v6 section
     if dhcp_cfg.has_v6() {
         info!("starting v6 server");
-        dhcp_cfg.v6().persist_server_id()?;
         let mut v6_srv: Server<v6::Message> =
             Server::new(config.clone(), dhcp_cfg.v6().interfaces().to_owned())?;
         debug!("starting v6 plugins");

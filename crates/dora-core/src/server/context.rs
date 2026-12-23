@@ -2,7 +2,7 @@
 use std::{
     fmt,
     io::{self, Error, ErrorKind},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +16,7 @@ use unix_udp_sock::RecvMeta;
 use crate::{
     metrics::{self, RECV_TYPE_COUNT, SENT_TYPE_COUNT, V6_RECV_TYPE_COUNT, V6_SENT_TYPE_COUNT},
     server::{
-        State,
+        State, codec_compat,
         msg::SerialMsg,
         relay::{self, RelayChain},
         typemap::TypeMap,
@@ -32,8 +32,9 @@ pub trait ServerDecode: Decodable + Sized {
 
 impl ServerDecode for v4::Message {
     fn server_decode(bytes: &[u8]) -> io::Result<(Self, Option<RelayChain>)> {
-        let msg = Self::decode(&mut Decoder::new(bytes))
+        let mut msg = Self::decode(&mut Decoder::new(bytes))
             .map_err(|op| Error::new(ErrorKind::InvalidData, op))?;
+        codec_compat::read_partial_fqdn(&mut msg, bytes);
         Ok((msg, None))
     }
 }
@@ -456,6 +457,9 @@ impl MsgContext<v4::Message> {
         );
         //
         let yiaddr = self.resp_msg().map(|msg| msg.yiaddr());
+        let nak = self
+            .resp_msg()
+            .is_some_and(|msg| msg.opts().has_msg_type(v4::MessageType::Nak));
         // TODO: set siaddr (dnsmasq does this)? ciaddr?
 
         if !default_port {
@@ -470,6 +474,10 @@ impl MsgContext<v4::Message> {
             trace!("responding using giaddr");
             self.resp_msg.as_mut().map(|resp| resp.set_giaddr(giaddr));
             (giaddr, v4::SERVER_PORT).into()
+        } else if nak {
+            // the client may not be using `ciaddr`, or not be entitled to it
+            trace!("broadcasting NAK");
+            (Ipv4Addr::BROADCAST, v4::CLIENT_PORT).into()
         } else if !ciaddr_zero {
             // giaddr zero, ciaddr nonzero
             trace!("responding using ciaddr");
@@ -597,7 +605,6 @@ impl MsgContext<v4::Message> {
     pub fn update_resp_msg(&mut self, msg_type: v4::MessageType) -> Option<()> {
         let resp = self.resp_msg_mut()?;
         let server_id = resp.opts().get(v4::OptionCode::ServerIdentifier).cloned();
-        let client_id = resp.opts().get(v4::OptionCode::ClientIdentifier).cloned();
 
         #[allow(clippy::single_match)]
         match msg_type {
@@ -607,26 +614,47 @@ impl MsgContext<v4::Message> {
                 resp.clear_fname();
                 resp.clear_sname();
                 resp.set_giaddr(giaddr);
+                if !giaddr.is_unspecified() {
+                    // so that the relay agent broadcasts it (RFC 2131 §4.3.2)
+                    resp.set_flags(resp.flags().set_broadcast());
+                }
                 // remove all opts. in the future, we may need to remove exclusively
                 // what was added in the param req list, for now we will just remove all
-                // and add back server identifier
+                // and add back server identifier and what must be echoed
                 resp.opts_mut().clear();
                 // add back the server identifier
                 if let Some(server_opt) = server_id {
                     resp.opts_mut().insert(server_opt);
                 }
-                if let Some(client_id) = client_id {
-                    resp.opts_mut().insert(client_id);
-                }
+                self.echo_opts()?;
             }
             _ => {
                 // TODO: others?
             }
         };
-        resp.opts_mut()
+        self.resp_msg_mut()?
+            .opts_mut()
             .insert(v4::DhcpOption::MessageType(msg_type));
         Some(())
     }
+
+    /// Copy the options a reply of any type must return unchanged from the
+    /// request: Client Identifier (RFC 6842 §3), Relay Agent Information (RFC
+    /// 3046 §2.2) and Subnet Selection (RFC 3011 §2).
+    fn echo_opts(&mut self) -> Option<()> {
+        let resp = self.resp_msg.as_mut()?;
+        for code in [
+            v4::OptionCode::ClientIdentifier,
+            v4::OptionCode::RelayAgentInformation,
+            v4::OptionCode::SubnetSelection,
+        ] {
+            if let Some(opt) = self.msg.opts().get(code) {
+                resp.opts_mut().insert(opt.clone());
+            }
+        }
+        Some(())
+    }
+
     /// Look in the `decoded_msg` and see if there was a lease time requested
     pub fn requested_lease_time(&self) -> Option<Duration> {
         if let Some(v4::DhcpOption::AddressLeaseTime(t)) =
@@ -641,11 +669,14 @@ impl MsgContext<v4::Message> {
     /// The Maximum DHCP Message Size (option 57) the client advertised, if any.
     /// Used to bound the encoded response — options that don't fit are spilled
     /// into the `sname`/`file` header fields via option overload. RFC 2132 §9.10.
+    /// A smaller value than the legal minimum counts as that minimum, which every
+    /// client must accept (RFC 2131 §2).
     pub fn max_message_size(&self) -> Option<usize> {
+        const MIN: u16 = 576;
         if let Some(v4::DhcpOption::MaxMessageSize(sz)) =
             self.msg().opts().get(v4::OptionCode::MaxMessageSize)
         {
-            Some(*sz as usize)
+            Some(usize::from(*sz.max(&MIN)))
         } else {
             None
         }
@@ -793,80 +824,53 @@ impl MsgContext<v4::Message> {
         })
     }
 
-    /// looks in `decoded_msg` for `DhcpOption::ParameterRequestList` and provides any options
-    /// in `decoded_resp_msg` that match both in `opts` and in the param req list
+    /// Looks in `decoded_msg` for `DhcpOption::ParameterRequestList` and adds the options of
+    /// `param_opts` that are in the list to `decoded_resp_msg`. A client that sends no list gets
+    /// a standard set of them.
     ///
     /// Copies over options from request that should be present on response
     /// Also, looks at `interface` and adds subnetmask/broadcast. If provided by `param_opts`
     /// these will be overwritten.
     pub fn populate_opts(&mut self, param_opts: &v4::DhcpOptions) -> Option<()> {
         use dhcproto::v4::{DhcpOption, OptionCode};
+        self.echo_opts()?;
         let subnet = self.subnet();
-        // https://datatracker.ietf.org/doc/html/rfc3046#section-2.2
-        // copy opt 82 (relay agent) into response
         let resp = self.resp_msg.as_mut()?;
-        if let Some(info) = self.msg.opts().get(OptionCode::RelayAgentInformation) {
-            resp.opts_mut().insert(info.clone());
-        }
+        let requested = match self.msg.opts().get(OptionCode::ParameterRequestList) {
+            Some(DhcpOption::ParameterRequestList(requested)) => Some(requested.as_slice()),
+            _ => None,
+        };
 
-        // https://datatracker.ietf.org/doc/html/rfc6842#section-3
-        // copy client id
-        if let Some(id) = self.msg.opts().get(OptionCode::ClientIdentifier) {
-            resp.opts_mut().insert(id.clone());
-        }
-        let mut interface_match = false;
-        let subnet_ip = subnet.as_ref().ok().copied();
-        // insert router/netmask
-        // if the config provides these also, they will be overwritten
-        if let Some(IpNetwork::V4(interface)) = self.interface {
-            // if we populate from interface, interface must be on same subnet as packet (local)
-            if matches!(subnet, Ok(subnet) if interface.contains(subnet)) {
-                resp.opts_mut()
-                    .insert(DhcpOption::Router(vec![interface.ip()]));
-                resp.opts_mut()
-                    .insert(DhcpOption::SubnetMask(interface.mask()));
-                interface_match = true;
-            }
-            // configured router/netmask will override interface
-            if let Some(v) = param_opts.get(OptionCode::Router) {
-                resp.opts_mut().insert(v.clone());
-            }
-            if let Some(DhcpOption::SubnetMask(mask)) = param_opts.get(OptionCode::SubnetMask) {
-                resp.opts_mut().insert(DhcpOption::SubnetMask(*mask));
-                // If the config/CIDR mask is narrower than the interface
-                // prefix and the interface IP falls outside the resulting
-                // scope, drop the interface-derived router.
-                if interface_match
-                    && param_opts.get(OptionCode::Router).is_none()
-                    && let Some(sub) = subnet_ip
-                {
-                    let s = u32::from(sub);
-                    let m = u32::from(*mask);
-                    let i = u32::from(interface.ip());
-                    if (s & m) != (i & m) {
-                        resp.opts_mut().remove(OptionCode::Router);
-                    }
-                }
-            }
-        }
-
-        if let Some(DhcpOption::ParameterRequestList(requested)) =
-            self.msg.opts().get(OptionCode::ParameterRequestList)
+        // if we populate from interface, interface must be on same subnet as packet (local)
+        if let Some(IpNetwork::V4(interface)) = self.interface
+            && matches!(subnet, Ok(subnet) if interface.contains(subnet))
         {
+            resp.opts_mut()
+                .insert(DhcpOption::SubnetMask(interface.mask()));
             // if broadcast addr is requested, try to fill from interface
-            if let Some(IpNetwork::V4(interface)) = self.interface
-                && requested.contains(&v4::OptionCode::BroadcastAddr)
-                && interface_match
-            {
+            if requested.is_some_and(|codes| codes.contains(&OptionCode::BroadcastAddr)) {
                 resp.opts_mut()
                     .insert(DhcpOption::BroadcastAddr(interface.broadcast()));
             }
-            // look in the requested list of params
-            for code in requested {
-                // if we have that option, add it to the response
-                if let Some(v) = param_opts.get(*code) {
-                    resp.opts_mut().insert(v.clone());
-                }
+        }
+
+        // Router and netmask are sent whether requested or not. There is no
+        // router to fall back on: a parameter that isn't configured MUST NOT be
+        // sent (RFC 2131 §4.3.1).
+        let always = [OptionCode::SubnetMask, OptionCode::Router];
+        // BOOTP (no message type) can't ask for options: it also gets the
+        // vendor extensions of RFC 1497, options 1 to 18
+        let bootp = requested.is_none() && self.msg.opts().msg_type().is_none();
+        let rfc1497 = (1..=18).filter(|_| bootp).map(OptionCode::from);
+        for code in always
+            .iter()
+            .chain(requested.unwrap_or(DEFAULT_OPTS))
+            .copied()
+            .chain(rfc1497)
+        {
+            // if we have that option, add it to the response
+            if let Some(v) = param_opts.get(code) {
+                resp.opts_mut().insert(v.clone());
             }
         }
         Some(())
@@ -915,6 +919,19 @@ impl MsgContext<v4::Message> {
     }
 }
 
+/// The options a client gets, if they are configured, without asking for any:
+/// parameters of its subnet are not only for those that send a parameter request
+/// list (RFC 2131 §4.3.1).
+const DEFAULT_OPTS: &[v4::OptionCode] = &[
+    v4::OptionCode::SubnetMask,
+    v4::OptionCode::Router,
+    v4::OptionCode::DomainNameServer,
+    v4::OptionCode::Hostname,
+    v4::OptionCode::DomainName,
+    v4::OptionCode::BroadcastAddr,
+    v4::OptionCode::NtpServers,
+];
+
 fn whole_seconds(t: Duration) -> u32 {
     if t.subsec_millis() >= 500 {
         t.as_secs() as u32 + 1
@@ -930,6 +947,21 @@ impl MsgContext<v6::Message> {
             IpNetwork::V6(int) => Some(int),
             _ => None,
         })
+    }
+    /// What identifies the client's link (RFC 8415 §13.1), `None` if that is the
+    /// interface the message arrived on. It is the link-address of the relay agent
+    /// or, for a client that sent the message directly to a unicast address and so
+    /// can be elsewhere, its source address, unless that is link-local.
+    pub fn client_link(&self) -> Option<Ipv6Addr> {
+        match (self.relay(), self.meta.dst_ip, self.src_addr().ip()) {
+            (Some(relay), ..) => relay.client_link(),
+            (None, Some(IpAddr::V6(dst)), IpAddr::V6(src))
+                if !dst.is_multicast() && !src.is_unicast_link_local() =>
+            {
+                Some(src)
+            }
+            _ => None,
+        }
     }
     /// get the interface for the message. this should always be set
     pub fn interface(&self) -> Option<Ipv6Network> {
@@ -1178,6 +1210,212 @@ mod tests {
                 .get(v4::OptionCode::from(&opt))
                 .unwrap()
         );
+    }
+
+    /// the context for `msg`, with an empty response
+    fn v4_ctx(msg: &v4::Message) -> anyhow::Result<MsgContext<v4::Message>> {
+        let addr: SocketAddr = "1.2.3.4:67".parse()?;
+        let meta = RecvMeta {
+            addr,
+            ..RecvMeta::default()
+        };
+        let mut ctx = MsgContext::<v4::Message>::new(
+            SerialMsg::from_msg(msg, addr)?,
+            meta,
+            Arc::new(State::new(10)),
+        )?;
+        let mut resp = v4::Message::default();
+        resp.set_giaddr(msg.giaddr());
+        ctx.set_resp_msg(resp);
+        Ok(ctx)
+    }
+
+    /// a DHCPREQUEST with the options that a reply must return
+    fn request_to_echo() -> (v4::Message, [v4::DhcpOption; 3]) {
+        use v4::relay::{RelayAgentInformation, RelayInfo};
+        let mut info = RelayAgentInformation::default();
+        info.insert(RelayInfo::AgentCircuitId(b"ge-0/0/1".to_vec()));
+        let echoed = [
+            v4::DhcpOption::ClientIdentifier(vec![1, 2, 0, 0, 0, 0, 1]),
+            v4::DhcpOption::RelayAgentInformation(info),
+            v4::DhcpOption::SubnetSelection([10, 0, 2, 0].into()),
+        ];
+        let mut msg = v4::Message::default();
+        msg.opts_mut()
+            .insert(v4::DhcpOption::MessageType(v4::MessageType::Request));
+        for opt in &echoed {
+            msg.opts_mut().insert(opt.clone());
+        }
+        (msg, echoed)
+    }
+
+    #[test]
+    fn nak_echoes_client_id_and_relay_info() -> anyhow::Result<()> {
+        let (msg, echoed) = request_to_echo();
+        let mut ctx = v4_ctx(&msg)?;
+        let opts = ctx.resp_msg_mut().unwrap().opts_mut();
+        opts.insert(v4::DhcpOption::ServerIdentifier([10, 0, 0, 1].into()));
+        opts.insert(v4::DhcpOption::AddressLeaseTime(60));
+        ctx.update_resp_msg(v4::MessageType::Nak).unwrap();
+
+        for opt in echoed {
+            assert_opt(&ctx, opt);
+        }
+        assert_opt(&ctx, v4::DhcpOption::MessageType(v4::MessageType::Nak));
+        assert_opt(&ctx, v4::DhcpOption::ServerIdentifier([10, 0, 0, 1].into()));
+        assert_eq!(ctx.resp_msg().unwrap().opts().len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn subnet_selection_is_echoed() -> anyhow::Result<()> {
+        let (msg, echoed) = request_to_echo();
+        let mut ctx = v4_ctx(&msg)?;
+        ctx.populate_opts(&v4::DhcpOptions::new()).unwrap();
+        for opt in echoed {
+            assert_opt(&ctx, opt);
+        }
+        // and nothing else
+        assert_eq!(ctx.resp_msg().unwrap().opts().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn relayed_nak_sets_broadcast() -> anyhow::Result<()> {
+        for (giaddr, broadcast) in [([10, 0, 1, 1], true), ([0, 0, 0, 0], false)] {
+            let mut msg = request_to_echo().0;
+            msg.set_giaddr(giaddr);
+            let mut ctx = v4_ctx(&msg)?;
+            ctx.update_resp_msg(v4::MessageType::Nak).unwrap();
+            let resp = ctx.resp_msg().unwrap();
+            assert_eq!(resp.flags().broadcast(), broadcast, "{giaddr:?}");
+            assert_eq!(resp.giaddr(), Ipv4Addr::from(giaddr));
+        }
+        Ok(())
+    }
+
+    /// RFC 2132 §9.10: the minimum legal value is 576
+    #[test]
+    fn max_message_size_has_a_minimum() -> anyhow::Result<()> {
+        for (sent, expected) in [
+            (None, None),
+            (Some(0), Some(576)),
+            (Some(300), Some(576)),
+            (Some(575), Some(576)),
+            (Some(576), Some(576)),
+            (Some(1500), Some(1500)),
+            (Some(u16::MAX), Some(65535)),
+        ] {
+            let mut msg = request_to_echo().0;
+            if let Some(size) = sent {
+                msg.opts_mut().insert(v4::DhcpOption::MaxMessageSize(size));
+            }
+            assert_eq!(v4_ctx(&msg)?.max_message_size(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nak_to_renewing_client_is_broadcast() -> anyhow::Result<()> {
+        use v4::MessageType as T;
+        let soc = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let cases: [(T, [u8; 4], &str); 4] = [
+            (T::Ack, [0, 0, 0, 0], "10.0.1.50:68"),
+            (T::Nak, [0, 0, 0, 0], "255.255.255.255:68"),
+            (T::Ack, [10, 0, 1, 1], "10.0.1.1:67"),
+            (T::Nak, [10, 0, 1, 1], "10.0.1.1:67"),
+        ];
+        for (msg_type, giaddr, dst) in cases {
+            let mut msg = request_to_echo().0;
+            msg.set_giaddr(giaddr).set_ciaddr([10, 0, 1, 50]);
+            let mut ctx = v4_ctx(&msg)?;
+            ctx.update_resp_msg(msg_type).unwrap();
+            let addr = ctx.resp_addr(true, socket2::SockRef::from(&soc));
+            assert_eq!(addr, dst.parse()?, "{msg_type:?} {giaddr:?}");
+        }
+        Ok(())
+    }
+
+    /// the option codes in the reply to `msg`, received on 10.0.0.2/24
+    fn populated(
+        msg: &v4::Message,
+        params: &v4::DhcpOptions,
+    ) -> anyhow::Result<(Vec<u8>, MsgContext<v4::Message>)> {
+        let mut ctx = v4_ctx(msg)?;
+        ctx.set_interface("10.0.0.2/24".parse::<Ipv4Network>()?);
+        ctx.populate_opts(params).unwrap();
+        let resp = ctx.resp_msg().unwrap();
+        let codes = resp.opts().iter().map(|(code, _)| (*code).into());
+        Ok((codes.collect(), ctx))
+    }
+
+    /// options 1 to 19, 28, 42 and 43
+    fn many_params() -> v4::DhcpOptions {
+        use v4::{DhcpOption, OptionCode, UnknownOption};
+        (1..=19)
+            .chain([28, 42, 43])
+            .map(OptionCode::from)
+            .map(|code| DhcpOption::Unknown(UnknownOption::new(code, vec![1])))
+            .collect()
+    }
+
+    #[test]
+    fn no_router_unless_configured() -> anyhow::Result<()> {
+        use v4::{DhcpOption, OptionCode};
+        let mut msg = v4::Message::default();
+        msg.opts_mut()
+            .insert(DhcpOption::MessageType(v4::MessageType::Discover));
+        msg.opts_mut().insert(DhcpOption::ParameterRequestList(vec![
+            OptionCode::SubnetMask,
+            OptionCode::Router,
+            OptionCode::BroadcastAddr,
+        ]));
+        // mask and broadcast address are those of the interface
+        let (codes, ctx) = populated(&msg, &v4::DhcpOptions::new())?;
+        assert_eq!(codes, [1, 28]);
+        assert_opt(&ctx, DhcpOption::SubnetMask([255, 255, 255, 0].into()));
+        assert_opt(&ctx, DhcpOption::BroadcastAddr([10, 0, 0, 255].into()));
+
+        let mut params = v4::DhcpOptions::new();
+        params.insert(DhcpOption::Router(vec![[10, 0, 0, 1].into()]));
+        params.insert(DhcpOption::SubnetMask([255, 255, 255, 128].into()));
+        let (codes, ctx) = populated(&msg, &params)?;
+        assert_eq!(codes, [1, 3, 28]);
+        assert_opt(&ctx, DhcpOption::Router(vec![[10, 0, 0, 1].into()]));
+        assert_opt(&ctx, DhcpOption::SubnetMask([255, 255, 255, 128].into()));
+
+        // not on the subnet of the interface: nothing is derived from it
+        msg.set_giaddr([10, 0, 9, 1]);
+        assert!(populated(&msg, &v4::DhcpOptions::new())?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_prl_sends_standard_set() -> anyhow::Result<()> {
+        use v4::{DhcpOption, OptionCode};
+        let mut msg = v4::Message::default();
+        msg.opts_mut()
+            .insert(DhcpOption::MessageType(v4::MessageType::Discover));
+        let (codes, _) = populated(&msg, &many_params())?;
+        assert_eq!(codes, [1, 3, 6, 12, 15, 28, 42]);
+        // only what is configured; the mask is the interface's
+        let (codes, _) = populated(&msg, &v4::DhcpOptions::new())?;
+        assert_eq!(codes, [1]);
+        // a client that has a list gets what is in it
+        msg.opts_mut().insert(DhcpOption::ParameterRequestList(vec![
+            OptionCode::VendorExtensions,
+        ]));
+        let (codes, _) = populated(&msg, &many_params())?;
+        assert_eq!(codes, [1, 3, 43]);
+        Ok(())
+    }
+
+    #[test]
+    fn bootp_option_set() -> anyhow::Result<()> {
+        let (codes, _) = populated(&v4::Message::default(), &many_params())?;
+        let rfc1497: Vec<u8> = (1..=18).chain([28, 42]).collect();
+        assert_eq!(codes, rfc1497);
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,2073 @@
+//! Clients with a reservation, as matched by `StaticAddr`.
+//!
+//! A reserved address is claimed in storage like any other before it is offered
+//! or acknowledged: while another client's lease of it runs, it must not be
+//! reallocated (RFC 2131 §2.2, §3.1), and the client gets one from the pool.
+
+use config::{
+    v4::{Network, Reserved, reserved_key},
+    wire::v4::Condition,
+};
+use dora_core::dhcproto::v4::{Message, MessageType, OptionCode};
+use ip_manager::ClientInfo;
+
+use super::*;
+
+/// What identifies the client that sent a message. An address from the pool is
+/// stored under the client identifier, a reserved one under
+/// [`Reserved::lease_key`] of the reservation that applied when the client got it,
+/// and that can have changed or gone since.
+#[derive(Debug, Clone)]
+pub(crate) struct ClientIds {
+    /// the hardware address if the client sent no identifier
+    pub(crate) client_id: Vec<u8>,
+    pub(crate) chaddr: Vec<u8>,
+}
+
+impl ClientIds {
+    /// Whether an address stored under `id` is this client's: under its client
+    /// identifier, for a reservation that all clients on its hardware address
+    /// match, or for one on option 82 that this client matched.
+    fn owns(&self, id: &[u8]) -> bool {
+        id == self.client_id
+            || !self.chaddr.is_empty() && id == reserved_key(&self.chaddr)
+            || !self.client_id.is_empty() && id.starts_with(&reserved_key(&self.client_id))
+    }
+
+    /// What the client holds an address under, if `info` is its entry.
+    pub(crate) fn held_as<'a>(&self, info: &'a ClientInfo) -> Option<&'a [u8]> {
+        info.id().filter(|id| self.owns(id))
+    }
+}
+
+/// What to look for if any address will do that `client_id`, the sender of `msg`,
+/// has. For a client that sends no client identifier that includes an address
+/// that was reserved for all clients on its hardware address.
+pub(crate) fn held_ids(msg: &Message, client_id: &[u8]) -> Vec<Vec<u8>> {
+    let mut ids = vec![client_id.to_vec()];
+    if !client_id.is_empty() && client_id == msg.chaddr() {
+        ids.push(reserved_key(client_id));
+    }
+    ids
+}
+
+/// A client and the reservation that applies to it.
+pub(crate) struct ReservedClient<'a> {
+    res: &'a Reserved,
+    /// what the reserved address is stored under, [`Reserved::lease_key`]
+    key: Vec<u8>,
+    /// whether the reservation is for a hardware address or client identifier
+    by_id: bool,
+    ids: &'a ClientIds,
+}
+
+impl<'a> ReservedClient<'a> {
+    pub(crate) fn new(res: &'a Reserved, ids: &'a ClientIds) -> Self {
+        let by_id = match res.condition() {
+            Condition::Mac(_) => true,
+            condition => matches!(
+                condition.match_option(),
+                Some(DhcpOption::ClientIdentifier(_))
+            ),
+        };
+        Self {
+            res,
+            key: res.lease_key(&ids.chaddr, &ids.client_id),
+            by_id,
+            ids,
+        }
+    }
+
+    /// The identifier the client has the address under now, stored as `state`, or
+    /// may have by the time it is claimed, if that isn't the key.
+    fn also<'b>(&'b self, state: Option<&'b State>) -> Option<&'b [u8]> {
+        let id = state
+            .and_then(|state| self.ids.held_as(state.as_ref()))
+            .unwrap_or(&self.ids.client_id);
+        (id != self.key).then_some(id)
+    }
+
+    fn holds(&self, info: &ClientInfo) -> bool {
+        self.ids.held_as(info).is_some()
+    }
+
+    /// Whether the reserved address, stored as `state`, is free for this client.
+    fn may_claim(&self, state: Option<&State>) -> bool {
+        state
+            .map(State::as_ref)
+            .is_none_or(|info| self.holds(info) || info.expires_at() < SystemTime::now())
+    }
+
+    /// When the entry in storage expires, for a client told `lease`.
+    ///
+    /// Any device can send the option a reservation matches on, so with BOOTP too
+    /// the address is only kept for the lease time then. The client doesn't renew,
+    /// but the address stays out of the pool, and at its next boot the client gets
+    /// it again, whether the entry has expired or not.
+    fn expires_at(&self, grant: Grant, lease: Duration) -> SystemTime {
+        match grant {
+            Grant::Bootp if !self.by_id => Grant::Lease,
+            grant => grant,
+        }
+        .expires_at(lease)
+    }
+}
+
+impl<S> Leases<S>
+where
+    S: Storage,
+{
+    /// Offer the reserved address, or lease it at once with Rapid Commit. As long
+    /// as another client has it, the client is served from the pool.
+    pub(crate) async fn reserved_discover(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        classes: Option<Vec<String>>,
+        rapid_commit: bool,
+    ) -> Result<Action> {
+        let grant = if rapid_commit {
+            Grant::Lease
+        } else {
+            Grant::Offer
+        };
+        if self.hold_reserved(ctx, client, network, grant).await? {
+            self.grant_reserved(ctx, client, network, classes.as_deref(), grant)
+                .await
+        } else {
+            self.discover(ctx, &client.ids.client_id, network, classes, rapid_commit)
+                .await
+        }
+    }
+
+    pub(crate) async fn reserved_bootp(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        classes: Option<Vec<String>>,
+    ) -> Result<Action> {
+        let current = self.ip_mgr.get(client.res.ip().into()).await?;
+        if !self
+            .claim_reserved(ctx, client, network, Grant::Bootp, current.as_ref())
+            .await?
+        {
+            return self
+                .bootp(ctx, &client.ids.client_id, network, classes)
+                .await;
+        }
+        let action = self
+            .grant_reserved(ctx, client, network, classes.as_deref(), Grant::Bootp)
+            .await;
+        // remove options that aren't allowed in a BOOTP response
+        ctx.filter_dhcp_opts();
+        action
+    }
+
+    /// Answer a DHCPREQUEST. The reservation is a record of the client and of its
+    /// address, so INIT-REBOOT needs no lease for a reply (RFC 2131 §4.3.2), and a
+    /// client that got the address before it was stored keeps it.
+    pub(crate) async fn reserved_request(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        classes: Option<Vec<String>>,
+    ) -> Result<Action> {
+        let ip = client.res.ip();
+        let requested = match ctx.request_state() {
+            RequestState::Selecting { requested: ip }
+            | RequestState::InitReboot { requested: ip }
+            | RequestState::Renewing { ciaddr: ip }
+            | RequestState::Rebinding { ciaddr: ip } => Some(ip),
+            RequestState::Unknown => ctx.requested_ip(),
+        };
+        let current = self.ip_mgr.get(ip.into()).await?;
+        if requested == Some(ip) {
+            if self
+                .claim_reserved(ctx, client, network, Grant::Lease, current.as_ref())
+                .await?
+            {
+                return self
+                    .grant_reserved(ctx, client, network, classes.as_deref(), Grant::Lease)
+                    .await;
+            }
+        } else if !client.may_claim(current.as_ref()) {
+            // it has to do with an address from the pool for now
+            debug!(?ip, "reserved address is in use by another client");
+            return self
+                .request(ctx, &client.ids.client_id, network, classes)
+                .await;
+        }
+        debug!(?requested, reserved = ?ip, "client can't have this address -> NAK");
+        ctx.update_resp_msg(MessageType::Nak)
+            .context("failed to set msg type")?;
+        Ok(Action::Respond)
+    }
+
+    /// Extend the lease of a client whose reservation matches on option 82 but
+    /// whose message lacks it: a renewal goes to the server directly, and not every
+    /// relay agent adds the option to it (RFC 3046 §2.1, §2.2). `None` if the
+    /// message is anything else.
+    ///
+    /// Without the option nothing shows that the reservation is for this client,
+    /// except that it has a running lease of the address which was given out for
+    /// that very reservation: see [`Reserved::relay_key`].
+    pub(crate) async fn renew_without_relay_info(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        ids: &ClientIds,
+        network: &Network,
+        classes: Option<&[String]>,
+    ) -> Result<Option<Action>> {
+        let (RequestState::Renewing { ciaddr: ip } | RequestState::Rebinding { ciaddr: ip }) =
+            ctx.request_state()
+        else {
+            return Ok(None);
+        };
+        let opts = ctx.msg().opts();
+        if opts.contains(OptionCode::RelayAgentInformation) || !self.is_reserved(network, ip) {
+            return Ok(None);
+        }
+        let Some(State::Leased(info)) = self.ip_mgr.get(ip.into()).await? else {
+            return Ok(None);
+        };
+        let configured = network.get_reservations().filter(|res| res.ip() == ip);
+        let Some(res) = self
+            .reservations
+            .reserved_v4(network, ip)
+            .into_iter()
+            .chain(configured.cloned())
+            .filter(|res| res.match_class(classes))
+            .find(|res| {
+                let key = res.relay_key(&ids.client_id);
+                key.is_some_and(|key| info.id() == Some(&key[..]))
+            })
+        else {
+            return Ok(None);
+        };
+        let client = ReservedClient::new(&res, ids);
+        let (lease, ..) = res.lease().determine_lease(ctx.requested_lease_time());
+        let expires_at = client.expires_at(Grant::Lease, lease);
+        // only if it is still running and still this client's
+        let renewed = self.ip_mgr.renew(ip.into(), &client.key, expires_at);
+        if renewed.await?.is_none() {
+            return Ok(None);
+        }
+        self.grant_reserved(ctx, &client, network, classes, Grant::Lease)
+            .await
+            .map(Some)
+    }
+
+    /// Hold the reserved address for the answer to a DISCOVER. Returns `false` if
+    /// it is in use by another client.
+    async fn hold_reserved(
+        &self,
+        ctx: &MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        grant: Grant,
+    ) -> Result<bool> {
+        let ip = client.res.ip();
+        let current = self.ip_mgr.get(ip.into()).await?;
+        if !client.may_claim(current.as_ref()) {
+            debug!(?ip, "reserved address is in use by another client");
+            return Ok(false);
+        }
+        // The client's lease is left alone, as in `discover`, but it must last
+        // until the REQUEST.
+        if grant == Grant::Offer
+            && let Some(State::Leased(info)) = &current
+            && info.expires_at() > SystemTime::now()
+            && let Some(id) = info.id()
+        {
+            let offered_until = grant.expires_at(Duration::ZERO);
+            if info.expires_at() >= offered_until
+                || self
+                    .ip_mgr
+                    .renew(ip.into(), id, offered_until)
+                    .await?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        if !self
+            .claim_reserved(ctx, client, network, grant, current.as_ref())
+            .await?
+        {
+            return Ok(false);
+        }
+        // Probe an address that was last someone else's (RFC 2131 §2.2). Without
+        // an entry, the client itself may be using it and would answer.
+        let recycled = current.is_some_and(|state| !client.holds(state.as_ref()));
+        if recycled && let Err(err) = self.ip_mgr.ping_check(ip.into(), network).await {
+            warn!(?err, "reserved address is in use by an unknown host");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Claim the reserved address, last seen in storage as `current`. Returns
+    /// `false` if another client has it.
+    async fn claim_reserved(
+        &self,
+        ctx: &MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        grant: Grant,
+        current: Option<&State>,
+    ) -> Result<bool> {
+        let lease = client.res.lease();
+        let (lease, ..) = lease.determine_lease(ctx.requested_lease_time());
+        match self
+            .ip_mgr
+            .claim_ip(
+                client.res.ip().into(),
+                network.subnet().into(),
+                &client.key,
+                client.also(current),
+                client.expires_at(grant, lease),
+                grant.state(),
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(IpError::AddrInUse(_)) => Ok(false),
+            // no answer: storage says nothing about the address
+            Err(err) => Err(err).context("failed to claim a reserved address"),
+        }
+    }
+
+    /// The client now has the reserved address in storage: fill in the response,
+    /// and give up whatever else it holds.
+    async fn grant_reserved(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        classes: Option<&[String]>,
+        grant: Grant,
+    ) -> Result<Action> {
+        let res = client.res;
+        let ip = res.ip();
+        let lease = res.lease().determine_lease(ctx.requested_lease_time());
+        let expires_at = client.expires_at(grant, lease.0);
+        debug!(?ip, key = ?client.key, ?grant, "using reserved ip");
+        self.set_lease(ctx, lease, ip, expires_at, classes, res.opts())?;
+        let client_id = &client.ids.client_id;
+        for id in [client_id]
+            .into_iter()
+            .chain((client.key != *client_id).then_some(&client.key))
+        {
+            self.release_others(id, network, ip, grant != Grant::Offer)
+                .await;
+        }
+        match grant {
+            Grant::Offer => {}
+            Grant::Lease => self.update_dns(ctx, res.opts(), ip, lease.0).await,
+            // BOOTP clients are not registered, but the previous one may be
+            Grant::Bootp => self.forget_dns(ip).await,
+        }
+        Ok(Action::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use config::reservations::{ResMatch, RuntimeReservation};
+    use dora_core::dhcproto::v4::{self, fqdn};
+    use ip_manager::testing::{TestStore, new_test_store};
+    use message_type::{MsgType, util::blank_ctx};
+    use tracing_test::traced_test;
+
+    use super::*;
+
+    type T = MessageType;
+
+    /// .120 is inside the range, .200 and .201 are outside
+    static YAML: &str = r#"
+v4:
+    rapid_commit: true
+    bootp_enable: true
+    cache_threshold: 50
+    ddns: { forward: [], reverse: [], tsig_keys: {} }
+    client_classes:
+        v4:
+            - { name: fleet, assert: "option[60].hex == 'fleet'", options: { values: {} } }
+    networks:
+        192.168.0.0/24:
+            server_id: 192.168.0.1
+            probation_period: 2
+            options: { values: { 3: { type: ip, value: 192.168.0.254 } } }
+            ranges:
+                - start: 192.168.0.100
+                  end: 192.168.0.150
+                  config: { lease_time: { default: 3600 } }
+                  options: { values: {} }
+            reservations:
+                - ip: 192.168.0.120
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: { 6: { type: ip, value: 192.168.0.53 } } }
+                  match: { chaddr: "02:00:00:00:00:01" }
+                - ip: 192.168.0.200
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: {} }
+                  match: { chaddr: "02:00:00:00:00:02" }
+                - ip: 192.168.0.201
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: {} }
+                  match: { options: { values: { 61: { type: hex, value: "00AABBCC" } } } }
+                - ip: 192.168.0.202
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: {} }
+                  class: fleet
+                  match: { chaddr: "02:00:00:00:00:04" }
+                - ip: 192.168.0.145
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: { 6: { type: ip, value: 192.168.0.53 } } }
+                  match: { options: { values: { 82: { type: hex, value: "0106706f72742037" } } } }
+                - ip: 192.168.0.203
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: {} }
+                  match: { options: { values: { 82: { type: hex, value: "0106706f72742038" } } } }
+                - ip: 192.168.0.204
+                  config: { lease_time: { default: 7200 } }
+                  options: { values: {} }
+                  match: { options: { values: { 12: { type: str, value: "printer" } } } }
+"#;
+    const RESERVED: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 120);
+    const OUTSIDE: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 200);
+    const BY_CLIENT_ID: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 201);
+    /// for what `relayed` adds with `PORT_7`; `PORT_8` has one as well
+    const BY_PORT: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 145);
+    const PORT_7: &[u8] = b"port 7";
+    const PORT_8: &[u8] = b"port 8";
+    /// for a client with this host name
+    const BY_HOST_NAME: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 204);
+    const FOR_CLASS: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 202);
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// what `Client(9)` is stored under, which has no reservation
+    const OTHER: &[u8] = &[2, 0, 0, 0, 0, 9];
+
+    /// The plugins of a DHCPv4 server.
+    struct Server {
+        msg_type: MsgType,
+        static_addr: StaticAddr,
+        leases: Leases<TestStore>,
+    }
+
+    /// The last byte of the hardware address, and option 61
+    #[derive(Clone, Copy)]
+    struct Client(u8, Option<&'static [u8]>);
+
+    impl Server {
+        fn new(yaml: &str, store: TestStore, reservations: &RuntimeReservations) -> Result<Self> {
+            let cfg = Arc::new(DhcpConfig::parse_str(yaml)?);
+            let mgr = Arc::new(IpManager::new(store)?);
+            Ok(Self {
+                msg_type: MsgType::new(cfg.clone())?,
+                static_addr: StaticAddr::new(cfg.clone())?.with_reservations(reservations.clone()),
+                leases: Leases::new(cfg, mgr).with_reservations(reservations.clone()),
+            })
+        }
+
+        async fn start() -> Result<Self> {
+            Self::new(YAML, new_test_store().await?, &RuntimeReservations::new())
+        }
+
+        /// The answer to a message, `None` if there is none.
+        async fn send(
+            &self,
+            Client(mac, id): Client,
+            msg_type: Option<T>,
+            edit: impl FnOnce(&mut Message),
+        ) -> Option<Message> {
+            let addr = self.leases.cfg.v4().networks().values().next()?;
+            let addr = Ipv4Addr::from(u32::from(addr.subnet()) + 1);
+            let mut ctx = blank_ctx((addr, 67).into(), addr, addr, T::Discover).unwrap();
+            let msg = ctx.msg_mut();
+            msg.set_chaddr(&[2, 0, 0, 0, 0, mac]);
+            msg.opts_mut().remove(OptionCode::MessageType);
+            if let Some(msg_type) = msg_type {
+                msg.opts_mut().insert(DhcpOption::MessageType(msg_type));
+            }
+            if let Some(id) = id {
+                msg.opts_mut()
+                    .insert(DhcpOption::ClientIdentifier(id.to_vec()));
+            }
+            edit(msg);
+            let plugins: [&dyn Plugin<Message>; 3] =
+                [&self.msg_type, &self.static_addr, &self.leases];
+            for plugin in plugins {
+                match plugin.handle(&mut ctx).await {
+                    Ok(Action::Continue) => {}
+                    Ok(Action::Respond) => break,
+                    Ok(Action::NoResponse) | Err(_) => return None,
+                }
+            }
+            ctx.resp_msg().cloned()
+        }
+
+        async fn discover(&self, client: Client) -> Option<Message> {
+            self.send(client, Some(T::Discover), |_| {}).await
+        }
+
+        /// The address offered or leased by the answer to a DISCOVER
+        async fn offered(&self, client: Client) -> Ipv4Addr {
+            let offer = self.discover(client).await.expect("an offer");
+            assert!(offer.opts().has_msg_type(T::Offer));
+            offer.yiaddr()
+        }
+
+        async fn selecting(&self, client: Client, ip: Ipv4Addr) -> Option<Message> {
+            self.send(client, Some(T::Request), |msg| {
+                let opts = msg.opts_mut();
+                opts.insert(DhcpOption::RequestedIpAddress(ip));
+                opts.insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+            })
+            .await
+        }
+
+        /// Get a lease of `ip` through the relay agent, which says that the client
+        /// is on `port`.
+        async fn lease_on(&self, port: &[u8], client: Client, ip: Ipv4Addr) {
+            let offer = self
+                .send(client, Some(T::Discover), |msg| relayed(msg, port))
+                .await
+                .unwrap();
+            assert_eq!(offer.yiaddr(), ip);
+            let ack = self
+                .send(client, Some(T::Request), |msg| {
+                    relayed(msg, port);
+                    msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    msg.opts_mut()
+                        .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                })
+                .await;
+            assert!(acked(&ack, ip));
+        }
+
+        async fn expires_at(&self, ip: Ipv4Addr) -> SystemTime {
+            self.state(ip).await.unwrap().as_ref().expires_at()
+        }
+
+        /// Let the running lease of `ip` end at `expires_at`.
+        async fn end_lease(&self, ip: Ipv4Addr, expires_at: SystemTime) {
+            let id = self.leased_to(ip).await.unwrap();
+            let renewed = self.leases.ip_mgr.renew(ip.into(), &id, expires_at).await;
+            assert!(renewed.unwrap().is_some());
+        }
+
+        async fn renewing(&self, client: Client, ip: Ipv4Addr) -> Option<Message> {
+            self.send(client, Some(T::Request), |msg| {
+                msg.set_ciaddr(ip);
+            })
+            .await
+        }
+
+        async fn release(&self, client: Client, ip: Ipv4Addr) {
+            let answer = self
+                .send(client, Some(T::Release), |msg| {
+                    msg.set_ciaddr(ip);
+                })
+                .await;
+            assert!(answer.is_none());
+        }
+
+        async fn decline(&self, client: Client, ip: Ipv4Addr) {
+            self.send(client, Some(T::Decline), |msg| {
+                msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+            })
+            .await;
+        }
+
+        async fn state(&self, ip: Ipv4Addr) -> Option<State> {
+            self.leases.ip_mgr.get(ip.into()).await.unwrap()
+        }
+
+        /// Who has a lease of `ip`
+        async fn leased_to(&self, ip: Ipv4Addr) -> Option<Vec<u8>> {
+            match self.state(ip).await? {
+                State::Leased(info) if info.expires_at() > SystemTime::now() => {
+                    info.id().map(<[u8]>::to_vec)
+                }
+                _ => None,
+            }
+        }
+
+        /// A lease of `Client(9)`, from before the address was reserved
+        async fn lease_to_other(&self, ip: Ipv4Addr, expires_at: SystemTime) {
+            self.lease_to(OTHER, ip, expires_at).await;
+        }
+
+        async fn lease_to(&self, id: &[u8], ip: Ipv4Addr, expires_at: SystemTime) {
+            let network = self.leases.cfg.v4().network(ip).unwrap();
+            self.leases
+                .ip_mgr
+                .try_lease(ip.into(), id, expires_at, network)
+                .await
+                .unwrap();
+        }
+
+        async fn dns_name(&self, ip: Ipv4Addr) -> Option<String> {
+            let mgr = &self.leases.ip_mgr;
+            let record = mgr.swap_dns_record(ip, None).await.unwrap();
+            mgr.swap_dns_record(ip, record.clone()).await.unwrap();
+            record.map(|record| record.name)
+        }
+    }
+
+    fn acked(answer: &Option<Message>, ip: Ipv4Addr) -> bool {
+        answer
+            .as_ref()
+            .is_some_and(|msg| msg.opts().has_msg_type(T::Ack) && msg.yiaddr() == ip)
+    }
+
+    fn naked(answer: &Option<Message>) -> bool {
+        answer
+            .as_ref()
+            .is_some_and(|msg| msg.opts().has_msg_type(T::Nak))
+    }
+
+    /// What a relay agent adds to a message from a client on `port`.
+    fn relayed(msg: &mut Message, port: &[u8]) {
+        let mut info = v4::relay::RelayAgentInformation::default();
+        info.insert(v4::relay::RelayInfo::AgentCircuitId(port.to_vec()));
+        msg.opts_mut()
+            .insert(DhcpOption::RelayAgentInformation(info));
+    }
+
+    /// A reservation for a client on `port`
+    fn port_reservation(port: &[u8], ip: Ipv4Addr) -> RuntimeReservation {
+        let port = [&[1, port.len() as u8], port].concat();
+        let hex: String = port.iter().map(|byte| format!("{byte:02x}")).collect();
+        let opts = format!(
+            r#"{{ "options": {{ "values": {{ "82": {{ "type": "hex", "value": "{hex}" }} }} }} }}"#
+        );
+        RuntimeReservation::from_parts("v4", &ip.to_string(), None, None, &opts, None, None, None)
+            .unwrap()
+    }
+
+    /// What the lease of an address reserved for the client is stored under.
+    fn key(client: u8) -> Vec<u8> {
+        reserved_key(&mac(client))
+    }
+
+    fn mac(client: u8) -> Vec<u8> {
+        vec![2, 0, 0, 0, 0, client]
+    }
+
+    fn reservation(mac: &str, ip: Ipv4Addr) -> RuntimeReservation {
+        RuntimeReservation {
+            ip: ip.into(),
+            prefix: None,
+            network: None,
+            match_: ResMatch::V4(Condition::Mac(mac.parse().unwrap())),
+            options: Default::default(),
+            class: None,
+            lease_time: None,
+        }
+    }
+
+    fn fqdn(name: &str) -> DhcpOption {
+        DhcpOption::ClientFQDN(fqdn::ClientFQDN::new(
+            fqdn::FqdnFlags::default().set_s(true),
+            name.parse().unwrap(),
+        ))
+    }
+
+    /// A client whose reservation matches on option 82 renews its lease without
+    /// the option (RFC 3046 §2.2), with the options and the lease time of the
+    /// reservation, and also releases it without.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_without_relay_info() -> Result<()> {
+        for id in [None, Some(&b"\0os"[..])] {
+            for runtime in [false, true] {
+                let reservations = RuntimeReservations::new();
+                let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+                let (port, ip) = if runtime {
+                    let ip = Ipv4Addr::new(192, 168, 0, 210);
+                    reservations.load([port_reservation(b"port 9", ip)]);
+                    (&b"port 9"[..], ip)
+                } else {
+                    (PORT_7, BY_PORT)
+                };
+                let client = Client(5, id);
+                server.lease_on(port, client, ip).await;
+                let soon = SystemTime::now() + Duration::from_secs(60);
+                server.end_lease(ip, soon).await;
+
+                let ack = server.renewing(client, ip).await;
+                assert!(acked(&ack, ip), "{id:?} {runtime}");
+                let ack = ack.unwrap();
+                let opts = ack.opts();
+                let lease_time = match opts.get(OptionCode::AddressLeaseTime) {
+                    Some(DhcpOption::AddressLeaseTime(time)) => *time,
+                    opt => panic!("{opt:?}"),
+                };
+                let expected = if runtime { 86400 } else { 7200 };
+                assert_eq!(lease_time, expected);
+                assert!(opts.contains(OptionCode::Router));
+                assert_eq!(opts.contains(OptionCode::DomainNameServer), !runtime);
+                assert!(server.expires_at(ip).await > SystemTime::now() + HOUR);
+                // later on, through the relay agent again
+                let ack = server
+                    .send(client, Some(T::Request), |msg| {
+                        relayed(msg, port);
+                        msg.set_ciaddr(ip);
+                    })
+                    .await;
+                assert!(acked(&ack, ip));
+
+                let other = Client(9, id.map(|_| &b"\0other"[..]));
+                server.release(other, ip).await;
+                assert!(server.leased_to(ip).await.is_some());
+                server.release(client, ip).await;
+                assert_eq!(server.leased_to(ip).await, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Without option 82 only a running lease that was given out for this very
+    /// reservation counts. Anyone else is refused, as for any reserved address.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_without_relay_info_needs_the_lease() -> Result<()> {
+        let client = Client(5, None);
+        // no entry at all, and one from before the reservation
+        for older in [None, Some(HOUR)] {
+            for id in [None, Some(&b"\0os"[..])] {
+                let server = Server::start().await?;
+                let client = Client(5, id);
+                if let Some(left) = older {
+                    let key = id.map_or_else(|| mac(5), <[u8]>::to_vec);
+                    let end = SystemTime::now() + left;
+                    server.lease_to(&key, BY_PORT, end).await;
+                }
+                assert!(naked(&server.renewing(client, BY_PORT).await));
+                // with the option the client gets it, and then keeps it
+                server.lease_on(PORT_7, client, BY_PORT).await;
+                assert!(acked(&server.renewing(client, BY_PORT).await, BY_PORT));
+            }
+        }
+
+        let server = Server::start().await?;
+        let request = async |client, port: Option<&[u8]>, edit: fn(&mut Message)| {
+            server
+                .send(client, Some(T::Request), |msg| {
+                    if let Some(port) = port {
+                        relayed(msg, port);
+                    }
+                    edit(msg);
+                })
+                .await
+        };
+        let renew = |msg: &mut Message| {
+            msg.set_ciaddr(BY_PORT);
+        };
+        // only an offer
+        let offer = server
+            .send(client, Some(T::Discover), |msg| relayed(msg, PORT_7))
+            .await;
+        assert_eq!(offer.unwrap().yiaddr(), BY_PORT);
+        assert!(naked(&server.renewing(client, BY_PORT).await));
+
+        server.lease_on(PORT_7, client, BY_PORT).await;
+        let end = server.expires_at(BY_PORT).await;
+        // another client, also one that calls itself by the key of the entry
+        let port_key: &'static [u8] = server.leased_to(BY_PORT).await.unwrap().leak();
+        for other in [
+            Client(9, None),
+            Client(9, Some(b"\0os")),
+            Client(9, Some(port_key)),
+        ] {
+            assert!(naked(&server.renewing(other, BY_PORT).await));
+            server.release(other, BY_PORT).await;
+        }
+        // the client itself on another port, with a reservation and without
+        for port in [PORT_8, b"port 5"] {
+            assert!(naked(&request(client, Some(port), renew).await));
+        }
+        // a new request, and not a renewal
+        let selecting = |msg: &mut Message| {
+            msg.opts_mut()
+                .insert(DhcpOption::RequestedIpAddress(BY_PORT));
+            msg.opts_mut()
+                .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+        };
+        assert!(naked(&request(client, None, selecting).await));
+        assert_eq!(server.leased_to(BY_PORT).await.as_deref(), Some(port_key));
+        assert_eq!(server.expires_at(BY_PORT).await, end);
+
+        // the lease has ended
+        server.end_lease(BY_PORT, SystemTime::now() - HOUR).await;
+        assert!(naked(&server.renewing(client, BY_PORT).await));
+        Ok(())
+    }
+
+    /// The address is reserved for another port while the client has it.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_after_the_reservation_moved_to_another_port() -> Result<()> {
+        let ip = Ipv4Addr::new(192, 168, 0, 131);
+        let reservations = RuntimeReservations::new();
+        let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+        reservations.load([port_reservation(b"port 1", ip)]);
+        let client = Client(5, None);
+        server.lease_on(b"port 1", client, ip).await;
+        assert!(acked(&server.renewing(client, ip).await, ip));
+        reservations.load([port_reservation(b"port 2", ip)]);
+        assert!(naked(&server.renewing(client, ip).await));
+        Ok(())
+    }
+
+    /// A client keeps its lease when the reservation is removed, or changed to its
+    /// other identifier, whatever the reservation matched on (RFC 2131 §2.2).
+    #[tokio::test]
+    #[traced_test]
+    async fn lease_outlives_the_reservation() -> Result<()> {
+        const ID: &[u8] = b"\0os";
+        let ip = Ipv4Addr::new(192, 168, 0, 131);
+        let by_mac = || reservation("02:00:00:00:00:05", ip);
+        let client = Client(5, Some(ID));
+        for reserved in [by_mac(), port_reservation(b"port 1", ip)] {
+            for init_reboot in [false, true] {
+                let reservations = RuntimeReservations::new();
+                let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+                reservations.load([reserved.clone()]);
+                server.lease_on(b"port 1", client, ip).await;
+                assert_ne!(server.leased_to(ip).await.as_deref(), Some(ID));
+
+                reservations.load([]);
+                let other = Client(9, Some(b"\0other"));
+                assert!(naked(&server.renewing(other, ip).await));
+                // for someone else: it is not extended
+                reservations.load([reservation("02:00:00:00:00:06", ip)]);
+                assert!(naked(&server.renewing(client, ip).await));
+
+                reservations.load([]);
+                let ack = server
+                    .send(client, Some(T::Request), |msg| {
+                        if init_reboot {
+                            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                        } else {
+                            msg.set_ciaddr(ip);
+                        }
+                    })
+                    .await;
+                assert!(acked(&ack, ip), "{reserved:?} {init_reboot}");
+                // from now on as any lease from the pool
+                assert_eq!(server.leased_to(ip).await.as_deref(), Some(ID));
+                assert_eq!(server.offered(client).await, ip);
+                assert!(acked(&server.renewing(client, ip).await, ip));
+            }
+        }
+
+        // from one for the hardware address to one for the client identifier
+        let server = Server::start().await?;
+        let client = Client(5, Some(&[0, 0xaa, 0xbb, 0xcc]));
+        let end = SystemTime::now() + HOUR;
+        server.lease_to(&key(5), BY_CLIENT_ID, end).await;
+        assert!(acked(
+            &server.renewing(client, BY_CLIENT_ID).await,
+            BY_CLIENT_ID
+        ));
+        Ok(())
+    }
+
+    /// A lease that is left from a removed reservation can be released.
+    #[tokio::test]
+    #[traced_test]
+    async fn release_after_the_reservation_was_removed() -> Result<()> {
+        let ip = Ipv4Addr::new(192, 168, 0, 131);
+        let client = Client(5, Some(b"\0os"));
+        let reservations = RuntimeReservations::new();
+        let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+        reservations.load([reservation("02:00:00:00:00:05", ip)]);
+        assert!(acked(&server.selecting(client, ip).await, ip));
+        reservations.load([]);
+        server.release(Client(9, None), ip).await;
+        assert!(server.leased_to(ip).await.is_some());
+        server.release(client, ip).await;
+        assert_eq!(server.leased_to(ip).await, None);
+        Ok(())
+    }
+
+    /// With BOOTP a reservation that matches on an option other than the client
+    /// identifier holds the address for its lease time, and the client gets the
+    /// same address at every boot, also after that.
+    #[tokio::test]
+    #[traced_test]
+    async fn bootp_with_a_reservation_for_an_option() -> Result<()> {
+        type Edit = fn(&mut Message);
+        let host_name: Edit = |msg| {
+            msg.opts_mut()
+                .insert(DhcpOption::Hostname(b"printer".to_vec()));
+        };
+        let port: Edit = |msg| relayed(msg, PORT_7);
+        for (ip, edit) in [(BY_HOST_NAME, host_name), (BY_PORT, port)] {
+            let server = Server::start().await?;
+            let client = Client(5, None);
+            for _ in 0..2 {
+                let reply = server.send(client, None, edit).await.unwrap();
+                assert_eq!(reply.yiaddr(), ip);
+                assert!(!reply.opts().contains(OptionCode::AddressLeaseTime));
+                let left = server
+                    .expires_at(ip)
+                    .await
+                    .duration_since(SystemTime::now())?;
+                assert!(left > HOUR && left <= 2 * HOUR, "{left:?}");
+                // again before the entry has expired
+                let reply = server.send(client, None, edit).await.unwrap();
+                assert_eq!(reply.yiaddr(), ip);
+
+                server.end_lease(ip, SystemTime::now() - HOUR).await;
+                // nobody else can get it in between
+                assert_ne!(server.offered(Client(9, None)).await, ip);
+                assert!(naked(&server.selecting(Client(9, None), ip).await));
+            }
+        }
+        // of several options only the first counts, here the host name
+        let server = Server::start().await?;
+        let ip = Ipv4Addr::new(192, 168, 0, 211);
+        let options = r#"{ "options": { "values": {
+            "12": { "type": "str", "value": "scanner" },
+            "61": { "type": "hex", "value": "00aabbdd" } } } }"#;
+        server
+            .leases
+            .reservations
+            .load([RuntimeReservation::from_parts(
+                "v4",
+                &ip.to_string(),
+                None,
+                None,
+                options,
+                None,
+                None,
+                Some(7200),
+            )?]);
+        let reply = server
+            .send(Client(5, None), None, |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::Hostname(b"scanner".to_vec()));
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.yiaddr(), ip);
+        assert!(server.expires_at(ip).await <= SystemTime::now() + 2 * HOUR);
+
+        // a client's own reservation is held for good
+        let server = Server::start().await?;
+        let by_client_id = Client(5, Some(&[0, 0xaa, 0xbb, 0xcc]));
+        for (client, ip) in [(Client(1, None), RESERVED), (by_client_id, BY_CLIENT_ID)] {
+            let reply = server.send(client, None, |_| {}).await.unwrap();
+            assert_eq!(reply.yiaddr(), ip);
+            assert!(server.expires_at(ip).await > SystemTime::now() + BOOTP_TIME / 2);
+        }
+        Ok(())
+    }
+
+    /// Without a domain a partial name can't be completed, so it is not registered
+    /// and the client is told so (RFC 4702 §2.3, §4).
+    #[tokio::test]
+    #[traced_test]
+    async fn partial_name_without_a_domain_is_not_registered() -> Result<()> {
+        let with_domain = YAML.replace(
+            "options: { values: { 3:",
+            "options: { values: { 15: { type: str, value: example.com }, 3:",
+        );
+        for (yaml, registered) in [
+            (YAML, None),
+            (with_domain.as_str(), Some("printer.example.com.")),
+        ] {
+            let server = Server::new(yaml, new_test_store().await?, &RuntimeReservations::new())?;
+            // in the pool, and reserved
+            for (client, ip) in [
+                (Client(9, None), Ipv4Addr::new(192, 168, 0, 110)),
+                (Client(1, None), RESERVED),
+            ] {
+                let ack = server
+                    .send(client, Some(T::Request), |msg| {
+                        msg.opts_mut().insert(fqdn("printer"));
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                        msg.opts_mut()
+                            .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                    })
+                    .await;
+                assert!(acked(&ack, ip));
+                let ack = ack.unwrap();
+                let Some(DhcpOption::ClientFQDN(answer)) = ack.opts().get(OptionCode::ClientFQDN)
+                else {
+                    panic!("no option 81");
+                };
+                let flags = answer.flags();
+                assert_eq!(
+                    (flags.s(), flags.n()),
+                    (registered.is_some(), registered.is_none())
+                );
+                assert_eq!(server.dns_name(ip).await.as_deref(), registered);
+            }
+        }
+        Ok(())
+    }
+
+    /// A client that sends a client identifier and one that doesn't are different
+    /// clients, also with the same hardware address (RFC 2131 §4.2): neither gets,
+    /// extends or ends the other's lease from the pool.
+    #[tokio::test]
+    #[traced_test]
+    async fn lease_belongs_to_the_client_with_that_identifier() -> Result<()> {
+        let ip = Ipv4Addr::new(192, 168, 0, 131);
+        let (plain, with_id) = (Client(5, None), Client(5, Some(b"\0os")));
+        for (holder, other, id) in [(plain, with_id, mac(5)), (with_id, plain, b"\0os".to_vec())] {
+            let reservations = RuntimeReservations::new();
+            let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+            assert!(acked(&server.selecting(holder, ip).await, ip));
+            let end = server.expires_at(ip).await;
+            // for the pool address, and once it is reserved for the hardware address
+            for reserved in [vec![], vec![reservation("02:00:00:00:00:05", ip)]] {
+                reservations.load(reserved);
+                assert!(naked(&server.renewing(other, ip).await));
+                assert!(naked(&server.selecting(other, ip).await));
+                let init_reboot = server
+                    .send(other, Some(T::Request), |msg| {
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    })
+                    .await;
+                assert!(!acked(&init_reboot, ip));
+                assert_ne!(server.offered(other).await, ip);
+                assert_ne!(server.send(other, None, |_| {}).await.unwrap().yiaddr(), ip);
+                server.release(other, ip).await;
+                server.decline(other, ip).await;
+                assert_eq!(server.leased_to(ip).await.as_ref(), Some(&id));
+                assert_eq!(server.expires_at(ip).await, end);
+            }
+            // the holder gets the reservation, and from then on they share it
+            for client in [holder, other, holder] {
+                assert_eq!(server.offered(client).await, ip);
+                assert!(acked(&server.renewing(client, ip).await, ip));
+                assert_eq!(server.leased_to(ip).await, Some(key(5)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A client without a client identifier is offered the address it has when the
+    /// reservation is removed (RFC 2131 §4.3.1).
+    #[tokio::test]
+    #[traced_test]
+    async fn current_address_after_the_reservation_was_removed() -> Result<()> {
+        let ip = Ipv4Addr::new(192, 168, 0, 131);
+        let client = Client(5, None);
+        for bootp in [false, true] {
+            let reservations = RuntimeReservations::new();
+            let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+            reservations.load([reservation("02:00:00:00:00:05", ip)]);
+            let msg_type = (!bootp).then_some(T::Discover);
+            if bootp {
+                let reply = server.send(client, None, |_| {}).await.unwrap();
+                assert_eq!(reply.yiaddr(), ip);
+            } else {
+                assert!(acked(&server.selecting(client, ip).await, ip));
+            }
+            reservations.load([]);
+            let reply = server.send(client, msg_type, |_| {}).await.unwrap();
+            assert_eq!(reply.yiaddr(), ip);
+            assert!(server.leased_to(ip).await.is_some());
+
+            // another client on the hardware address may still use it
+            let next = Ipv4Addr::new(192, 168, 0, 132);
+            assert!(acked(&server.selecting(client, next).await, next));
+            assert!(server.leased_to(ip).await.is_some());
+        }
+        Ok(())
+    }
+
+    /// A kind of reservation for [`SHARED_IP`]
+    struct Kind {
+        name: &'static str,
+        matches: &'static str,
+        class: Option<&'static str>,
+        /// what a client adds to its messages to match, besides its identifiers
+        edit: fn(&mut Message),
+        /// what a client that has the address adds when it renews
+        renew: fn(&mut Message),
+    }
+
+    const SHARED_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 131);
+    const FOR_MAC: &str = r#"{ "chaddr": "02:00:00:00:00:05" }"#;
+    const FOR_PORT_7: &str =
+        r#"{ "options": { "values": { "82": { "type": "hex", "value": "0106706f72742037" } } } }"#;
+
+    fn in_class(msg: &mut Message) {
+        msg.opts_mut()
+            .insert(DhcpOption::ClassIdentifier(b"fleet".to_vec()));
+    }
+
+    const KINDS: [Kind; 6] = [
+        Kind {
+            name: "chaddr",
+            matches: FOR_MAC,
+            class: None,
+            edit: |_| {},
+            renew: |_| {},
+        },
+        Kind {
+            name: "chaddr with a class",
+            matches: FOR_MAC,
+            class: Some("fleet"),
+            edit: in_class,
+            renew: in_class,
+        },
+        Kind {
+            name: "option 12",
+            matches: r#"{ "options": { "values": { "12": { "type": "str", "value": "scanner" } } } }"#,
+            class: None,
+            edit: |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::Hostname(b"scanner".to_vec()));
+            },
+            renew: |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::Hostname(b"scanner".to_vec()));
+            },
+        },
+        Kind {
+            name: "option 61",
+            matches: r#"{ "options": { "values": { "61": { "type": "hex", "value": "006f73" } } } }"#,
+            class: None,
+            edit: |_| {},
+            renew: |_| {},
+        },
+        Kind {
+            name: "option 82",
+            matches: FOR_PORT_7,
+            class: None,
+            edit: |msg| relayed(msg, PORT_7),
+            renew: |_| {},
+        },
+        Kind {
+            name: "option 82 with a class",
+            matches: FOR_PORT_7,
+            class: Some("fleet"),
+            edit: |msg| {
+                relayed(msg, PORT_7);
+                in_class(msg);
+            },
+            renew: in_class,
+        },
+    ];
+
+    impl Kind {
+        fn runtime(&self) -> RuntimeReservation {
+            RuntimeReservation::from_parts(
+                "v4",
+                &SHARED_IP.to_string(),
+                None,
+                None,
+                self.matches,
+                None,
+                self.class.map(str::to_owned),
+                Some(7200),
+            )
+            .unwrap()
+        }
+
+        fn config(&self) -> String {
+            let class = self
+                .class
+                .map(|class| format!("class: {class}, "))
+                .unwrap_or_default();
+            format!(
+                "{YAML}                - {{ ip: {SHARED_IP}, {class}config: {{ lease_time: {{ default: 7200 }} }}, \
+                 options: {{ values: {{}} }}, match: {} }}\n",
+                self.matches
+            )
+        }
+    }
+
+    impl Server {
+        /// Whatever `client` sends, it neither gets `ip` nor changes its entry.
+        async fn keeps_off(
+            &self,
+            client: Client,
+            ip: Ipv4Addr,
+            edit: fn(&mut Message),
+            what: &str,
+        ) {
+            let holder = self.leased_to(ip).await;
+            let expires_at = self.expires_at(ip).await;
+            assert!(holder.is_some(), "{what}");
+            let server_id = || DhcpOption::ServerIdentifier([192, 168, 0, 1].into());
+            type Step<'a> = (&'a str, Option<T>, Box<dyn Fn(&mut Message) + 'a>);
+            let steps: [Step<'_>; 10] = [
+                ("discover", Some(T::Discover), Box::new(|_| {})),
+                (
+                    "discover with the address",
+                    Some(T::Discover),
+                    Box::new(|msg| {
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    }),
+                ),
+                (
+                    "rapid commit",
+                    Some(T::Discover),
+                    Box::new(|msg| {
+                        msg.opts_mut().insert(DhcpOption::RapidCommit);
+                    }),
+                ),
+                (
+                    "selecting",
+                    Some(T::Request),
+                    Box::new(|msg| {
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                        msg.opts_mut().insert(server_id());
+                    }),
+                ),
+                (
+                    "init-reboot",
+                    Some(T::Request),
+                    Box::new(|msg| {
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    }),
+                ),
+                (
+                    "renewing",
+                    Some(T::Request),
+                    Box::new(|msg| {
+                        msg.set_ciaddr(ip);
+                    }),
+                ),
+                ("bootp", None, Box::new(|_| {})),
+                (
+                    "release",
+                    Some(T::Release),
+                    Box::new(|msg| {
+                        msg.set_ciaddr(ip);
+                    }),
+                ),
+                (
+                    "decline",
+                    Some(T::Decline),
+                    Box::new(|msg| {
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    }),
+                ),
+                ("discover again", Some(T::Discover), Box::new(|_| {})),
+            ];
+            for (step, msg_type, change) in steps {
+                let answer = self
+                    .send(client, msg_type, |msg| {
+                        edit(msg);
+                        change(msg);
+                    })
+                    .await;
+                if let Some(answer) = &answer {
+                    assert_ne!(answer.yiaddr(), ip, "{what}: {step}");
+                }
+                // it is served from the pool, and takes what it is offered
+                if let Some(answer) = answer.filter(|msg| msg.opts().has_msg_type(T::Offer)) {
+                    let pool = answer.yiaddr();
+                    let ack = self
+                        .send(client, Some(T::Request), |msg| {
+                            edit(msg);
+                            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(pool));
+                            msg.opts_mut().insert(server_id());
+                        })
+                        .await;
+                    // NAK if it could have its reserved address by now
+                    assert!(acked(&ack, pool), "{what}: {step}");
+                }
+                assert_eq!(self.leased_to(ip).await, holder, "{what}: {step}");
+                assert_eq!(self.expires_at(ip).await, expires_at, "{what}: {step}");
+            }
+        }
+    }
+
+    /// Two clients on one hardware address, one of which has a lease of a reserved
+    /// address. The other can't get, extend, move or end it, with the reservation
+    /// and after it was removed, whether or not it matches the reservation too. The
+    /// exception is a reservation for the hardware address alone: they share it.
+    #[tokio::test]
+    #[traced_test]
+    async fn reserved_lease_belongs_to_the_client_that_got_it() -> Result<()> {
+        const OS: Option<&[u8]> = Some(b"\0os");
+        for (kind, holder, other, runtime) in KINDS.iter().flat_map(|kind| {
+            [(OS, None), (None, OS), (OS, Some(&b"\0other"[..]))]
+                .into_iter()
+                // the reservation on option 61 is for `OS`
+                .filter(|(holder, _)| kind.name != "option 61" || *holder == OS)
+                .flat_map(move |(holder, other)| {
+                    [false, true].map(|runtime| (kind, holder, other, runtime))
+                })
+        }) {
+            let what = format!("{}: {holder:?}, {other:?}, {runtime}", kind.name);
+            let (holder, other) = (Client(5, holder), Client(5, other));
+            let store = new_test_store().await?;
+            let reservations = RuntimeReservations::new();
+            let config = kind.config();
+            let yaml = if runtime { YAML } else { &config };
+            let mut server = Server::new(yaml, store.clone(), &reservations)?;
+            if runtime {
+                reservations.load([kind.runtime()]);
+            }
+            let offer = server.send(holder, Some(T::Discover), kind.edit).await;
+            assert_eq!(offer.unwrap().yiaddr(), SHARED_IP, "{what}");
+            let ack = server
+                .send(holder, Some(T::Request), |msg| {
+                    (kind.edit)(msg);
+                    msg.opts_mut()
+                        .insert(DhcpOption::RequestedIpAddress(SHARED_IP));
+                    msg.opts_mut()
+                        .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                })
+                .await;
+            assert!(acked(&ack, SHARED_IP), "{what}");
+            let renew = async |server: &Server| {
+                let ack = server
+                    .send(holder, Some(T::Request), |msg| {
+                        (kind.renew)(msg);
+                        msg.set_ciaddr(SHARED_IP);
+                    })
+                    .await;
+                acked(&ack, SHARED_IP)
+            };
+            assert!(renew(&server).await, "{what}");
+
+            let shared = kind.name == "chaddr";
+            if shared {
+                for client in [other, holder] {
+                    assert_eq!(server.offered(client).await, SHARED_IP);
+                    assert!(acked(&server.renewing(client, SHARED_IP).await, SHARED_IP));
+                }
+            } else {
+                for edit in [|_: &mut Message| {}, kind.edit] {
+                    server.keeps_off(other, SHARED_IP, edit, &what).await;
+                }
+                assert!(renew(&server).await, "{what}");
+            }
+
+            // the reservation is removed
+            if runtime {
+                reservations.load([]);
+            } else {
+                server = Server::new(YAML, store, &reservations)?;
+            }
+            if !shared {
+                for edit in [|_: &mut Message| {}, kind.edit] {
+                    server.keeps_off(other, SHARED_IP, edit, &what).await;
+                }
+            }
+            // the holder keeps it as a lease from the pool
+            assert!(renew(&server).await, "{what}");
+            for edit in [|_: &mut Message| {}, kind.edit] {
+                server.keeps_off(other, SHARED_IP, edit, &what).await;
+            }
+            assert_eq!(server.offered(holder).await, SHARED_IP, "{what}");
+            server.release(holder, SHARED_IP).await;
+            assert_eq!(server.leased_to(SHARED_IP).await, None, "{what}");
+        }
+        Ok(())
+    }
+
+    /// The reservation gets a class, or loses it, while its lease runs. The client
+    /// that has the lease keeps it, and one outside of the class doesn't end it.
+    #[tokio::test]
+    #[traced_test]
+    async fn class_of_a_reservation_changes() -> Result<()> {
+        const OS: Option<&[u8]> = Some(b"\0os");
+        let [for_all, for_class, ..] = &KINDS;
+        for (holder, other) in [(OS, None), (None, OS)] {
+            let (holder, other) = (Client(5, holder), Client(5, other));
+            let reservations = RuntimeReservations::new();
+            let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+            let renew = async || {
+                server
+                    .send(holder, Some(T::Request), |msg| {
+                        in_class(msg);
+                        msg.set_ciaddr(SHARED_IP);
+                    })
+                    .await
+            };
+            reservations.load([for_all.runtime()]);
+            assert!(acked(&server.selecting(holder, SHARED_IP).await, SHARED_IP));
+            assert_eq!(server.leased_to(SHARED_IP).await, Some(key(5)));
+
+            // the other one has to take an address from the pool
+            reservations.load([for_class.runtime()]);
+            let pool = server.offered(other).await;
+            assert_ne!(pool, SHARED_IP);
+            assert!(acked(&server.selecting(other, pool).await, pool));
+            assert_eq!(server.leased_to(SHARED_IP).await, Some(key(5)));
+            assert!(acked(&renew().await, SHARED_IP));
+            let id = holder.1.map_or_else(|| mac(5), <[u8]>::to_vec);
+            assert_eq!(server.leased_to(SHARED_IP).await, Some(id));
+            server.keeps_off(other, SHARED_IP, |_| {}, "class").await;
+
+            // they share it again once the one that has it has renewed
+            reservations.load([for_all.runtime()]);
+            assert_ne!(server.offered(other).await, SHARED_IP);
+            assert!(acked(&renew().await, SHARED_IP));
+            assert_eq!(server.leased_to(SHARED_IP).await, Some(key(5)));
+            assert_eq!(server.offered(other).await, SHARED_IP);
+        }
+        Ok(())
+    }
+
+    /// Without the option, the renewal of an option 82 reservation with a class
+    /// still needs the class.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_without_relay_info_needs_the_class() -> Result<()> {
+        let [.., kind] = &KINDS;
+        let reservations = RuntimeReservations::new();
+        let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+        reservations.load([kind.runtime()]);
+        let client = Client(5, None);
+        let request = async |edit: fn(&mut Message)| {
+            server
+                .send(client, Some(T::Request), |msg| {
+                    edit(msg);
+                    msg.set_ciaddr(SHARED_IP);
+                })
+                .await
+        };
+        assert!(acked(&request(kind.edit).await, SHARED_IP));
+        assert!(naked(&request(|_| {}).await));
+        assert!(acked(&request(in_class).await, SHARED_IP));
+        Ok(())
+    }
+
+    /// The flags of option 81 in the reply, for each kind of answer. O tells the
+    /// client that the server did not follow its S (RFC 4702 §2.1).
+    #[tokio::test]
+    #[traced_test]
+    async fn fqdn_flags_of_the_reply() -> Result<()> {
+        const DDNS: &str = "ddns: { forward: [], reverse: [], tsig_keys: {} }";
+        let with = |setting: &str| {
+            assert!(YAML.contains(DDNS));
+            YAML.replace(
+                DDNS,
+                &DDNS.replace("{ forward", &format!("{{ {setting}forward")),
+            )
+        };
+        let no_ddns = YAML.replace(DDNS, "");
+        let disabled = with("enable_updates: false, ");
+        let enabled = with("");
+        let overriding = with("override_client_updates: true, override_no_updates: true, ");
+        let full = "pc1.example.com.";
+        // S = 1, O = 2, E = 4, N = 8
+        for (yaml, name, sent, expected) in [
+            (&no_ddns, full, 0x05, 0x0e),
+            (&no_ddns, full, 0x01, 0x0a),
+            (&no_ddns, full, 0x04, 0x0c),
+            (&no_ddns, full, 0x0c, 0x0c),
+            (&disabled, full, 0x05, 0x0e),
+            (&disabled, full, 0x04, 0x0c),
+            // names that are not registered
+            (&enabled, "wpad.example.com.", 0x05, 0x0e),
+            (&enabled, "wpad.example.com.", 0x04, 0x0c),
+            (&enabled, "pc1", 0x05, 0x0e),
+            (&enabled, "", 0x05, 0x0e),
+            // as the client wants
+            (&enabled, full, 0x05, 0x05),
+            (&enabled, full, 0x04, 0x04),
+            (&enabled, full, 0x0c, 0x0c),
+            // the server registers it all the same
+            (&overriding, full, 0x04, 0x07),
+            (&overriding, full, 0x0c, 0x07),
+        ] {
+            let server = Server::new(yaml, new_test_store().await?, &RuntimeReservations::new())?;
+            // in the pool, and reserved
+            for (client, ip) in [
+                (Client(9, None), Ipv4Addr::new(192, 168, 0, 110)),
+                (Client(1, None), RESERVED),
+            ] {
+                let ack = server
+                    .send(client, Some(T::Request), |msg| {
+                        msg.opts_mut()
+                            .insert(DhcpOption::ClientFQDN(fqdn::ClientFQDN::new(
+                                fqdn::FqdnFlags::from(sent),
+                                name.parse().unwrap(),
+                            )));
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                        msg.opts_mut()
+                            .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                    })
+                    .await;
+                assert!(acked(&ack, ip));
+                let opts = ack.unwrap().opts().clone();
+                let Some(DhcpOption::ClientFQDN(answer)) = opts.get(OptionCode::ClientFQDN) else {
+                    panic!("no option 81");
+                };
+                let flags = u8::from(answer.flags());
+                assert_eq!(flags, expected, "{name:?} {sent:#04x} {flags:#04x}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The offer and the lease of a reserved address are stored, inside and
+    /// outside the ranges, and the client gets the options of the reservation.
+    #[tokio::test]
+    #[traced_test]
+    async fn reserved_grant_is_stored() -> Result<()> {
+        let server = Server::start().await?;
+        for (id, ip) in [(1, RESERVED), (2, OUTSIDE)] {
+            let client = Client(id, None);
+            assert_eq!(server.offered(client).await, ip);
+            let State::Reserved(offer) = server.state(ip).await.unwrap() else {
+                panic!("not an offer");
+            };
+            assert_eq!(offer.id(), Some(&key(id)[..]));
+            assert!(offer.expires_at() <= SystemTime::now() + OFFER_TIME);
+
+            let ack = server.selecting(client, ip).await;
+            assert!(acked(&ack, ip));
+            let ack = ack.unwrap();
+            assert_eq!(
+                ack.opts().get(OptionCode::AddressLeaseTime),
+                Some(&DhcpOption::AddressLeaseTime(7200))
+            );
+            assert_eq!(
+                ack.opts().get(OptionCode::Router),
+                Some(&DhcpOption::Router(vec![[192, 168, 0, 254].into()]))
+            );
+            assert_eq!(
+                ack.opts().get(OptionCode::DomainNameServer).is_some(),
+                ip == RESERVED
+            );
+            assert_eq!(server.leased_to(ip).await, Some(key(id)));
+            let expires_at = server.state(ip).await.unwrap().into().expires_at();
+            assert!(expires_at > SystemTime::now() + 2 * HOUR - Duration::from_secs(10));
+
+            // a DISCOVER leaves the lease as it is
+            assert_eq!(server.offered(client).await, ip);
+            assert_eq!(server.leased_to(ip).await, Some(key(id)));
+            let after = server.state(ip).await.unwrap().into().expires_at();
+            assert_eq!(after, expires_at);
+        }
+        Ok(())
+    }
+
+    /// The lease of a client that asks again is only extended if it would end
+    /// before the REQUEST.
+    #[tokio::test]
+    #[traced_test]
+    async fn offered_lease_lasts_until_the_request() -> Result<()> {
+        let server = Server::start().await?;
+        let soon = SystemTime::now() + Duration::from_secs(20);
+        server.lease_to(&mac(1), RESERVED, soon).await;
+        assert_eq!(server.offered(Client(1, None)).await, RESERVED);
+        assert_eq!(server.leased_to(RESERVED).await, Some(mac(1)));
+        let expires_at = server.state(RESERVED).await.unwrap().into().expires_at();
+        assert!(expires_at > soon + Duration::from_secs(30));
+        Ok(())
+    }
+
+    /// While another client has a lease of it, a reserved address is neither
+    /// offered nor acknowledged; the client gets it when that lease has ended.
+    #[tokio::test]
+    #[traced_test]
+    async fn reserved_address_waits_for_the_current_lease() -> Result<()> {
+        let server = Server::start().await?;
+        let (client, other) = (Client(1, None), Client(9, None));
+        server
+            .lease_to_other(RESERVED, SystemTime::now() + HOUR)
+            .await;
+
+        let pool = server.offered(client).await;
+        assert_ne!(pool, RESERVED);
+        for answer in [
+            server.selecting(client, RESERVED).await,
+            server.renewing(client, RESERVED).await,
+            server
+                .send(client, Some(T::Request), |msg| {
+                    msg.opts_mut()
+                        .insert(DhcpOption::RequestedIpAddress(RESERVED));
+                })
+                .await,
+        ] {
+            assert!(naked(&answer));
+        }
+        let rapid = server
+            .send(client, Some(T::Discover), |msg| {
+                msg.opts_mut().insert(DhcpOption::RapidCommit);
+            })
+            .await;
+        assert!(acked(&rapid, pool));
+        let bootp = server.send(client, None, |_| {}).await.unwrap();
+        assert_eq!(bootp.yiaddr(), pool);
+        assert!(acked(&server.selecting(client, pool).await, pool));
+        assert!(acked(&server.renewing(client, pool).await, pool));
+        assert_eq!(server.leased_to(RESERVED).await, Some(OTHER.to_vec()));
+
+        // the other client has to move, which ends its lease
+        assert!(naked(&server.renewing(other, RESERVED).await));
+        let moved = server.offered(other).await;
+        assert!(acked(&server.selecting(other, moved).await, moved));
+
+        // and then the client is sent to its reserved address
+        assert!(naked(&server.renewing(client, pool).await));
+        assert_eq!(server.offered(client).await, RESERVED);
+        assert!(acked(&server.selecting(client, RESERVED).await, RESERVED));
+        assert_eq!(server.leased_to(RESERVED).await, Some(key(1)));
+        assert_eq!(server.leased_to(pool).await, None);
+        Ok(())
+    }
+
+    /// Nothing to fall back on: no response, instead of a leased address.
+    #[tokio::test]
+    #[traced_test]
+    async fn network_without_ranges() -> Result<()> {
+        let mut yaml = YAML.to_owned();
+        let ranges =
+            yaml.find("            ranges:").unwrap()..yaml.find("            reser").unwrap();
+        yaml.replace_range(ranges, "");
+        let server = Server::new(&yaml, new_test_store().await?, &RuntimeReservations::new())?;
+        let client = Client(1, None);
+        server
+            .lease_to_other(RESERVED, SystemTime::now() + HOUR)
+            .await;
+        assert!(server.discover(client).await.is_none());
+        assert!(server.send(client, None, |_| {}).await.is_none());
+        assert!(naked(&server.selecting(client, RESERVED).await));
+
+        server.release(Client(9, None), RESERVED).await;
+        assert_eq!(server.offered(client).await, RESERVED);
+        assert!(acked(&server.selecting(client, RESERVED).await, RESERVED));
+        Ok(())
+    }
+
+    /// A client that uses its reserved address without an entry in storage, or
+    /// next to an expired one of another client, keeps it, whatever it sends.
+    #[tokio::test]
+    #[traced_test]
+    async fn address_in_use_before_it_was_stored() -> Result<()> {
+        let client = Client(2, Some(b"\x01os"));
+        for expired_entry in [false, true] {
+            for state in [
+                "renewing",
+                "rebinding",
+                "init-reboot",
+                "selecting",
+                "ciaddr",
+            ] {
+                let server = Server::start().await?;
+                if expired_entry {
+                    server
+                        .lease_to_other(OUTSIDE, SystemTime::now() - HOUR)
+                        .await;
+                }
+                let requested = DhcpOption::RequestedIpAddress(OUTSIDE);
+                let server_id = DhcpOption::ServerIdentifier([192, 168, 0, 1].into());
+                let ack = server
+                    .send(client, Some(T::Request), |msg| match state {
+                        "init-reboot" => {
+                            msg.opts_mut().insert(requested);
+                        }
+                        "selecting" => {
+                            msg.opts_mut().insert(requested);
+                            msg.opts_mut().insert(server_id);
+                        }
+                        // a renewal that names the server, which it shouldn't
+                        "ciaddr" => {
+                            msg.set_ciaddr(OUTSIDE);
+                            msg.opts_mut().insert(server_id);
+                        }
+                        _ => {
+                            msg.set_ciaddr(OUTSIDE);
+                        }
+                    })
+                    .await;
+                assert!(acked(&ack, OUTSIDE), "{state}");
+                assert_eq!(server.leased_to(OUTSIDE).await, Some(key(2)), "{state}");
+                assert!(acked(&server.renewing(client, OUTSIDE).await, OUTSIDE));
+            }
+        }
+        Ok(())
+    }
+
+    /// Boot firmware and the operating system send different client identifiers.
+    /// A lease from before the reservation, under one of them, is taken over.
+    #[tokio::test]
+    #[traced_test]
+    async fn one_hardware_address_with_several_client_ids() -> Result<()> {
+        let server = Server::start().await?;
+        let (firmware, os) = (Client(1, Some(b"\0firmware")), Client(1, Some(b"\0os")));
+        server
+            .lease_to(b"\0os", RESERVED, SystemTime::now() + HOUR)
+            .await;
+        // offering it changes nothing
+        assert_eq!(server.offered(os).await, RESERVED);
+        assert_eq!(server.leased_to(RESERVED).await, Some(b"\0os".to_vec()));
+        assert!(acked(&server.renewing(os, RESERVED).await, RESERVED));
+        assert_eq!(server.leased_to(RESERVED).await, Some(key(1)));
+
+        for client in [firmware, os, Client(1, None), firmware] {
+            assert_eq!(server.offered(client).await, RESERVED);
+            assert!(acked(&server.selecting(client, RESERVED).await, RESERVED));
+        }
+        Ok(())
+    }
+
+    /// A reservation for a client identifier follows it to another interface.
+    #[tokio::test]
+    #[traced_test]
+    async fn reservation_for_a_client_id() -> Result<()> {
+        const ID: &[u8] = &[0, 0xaa, 0xbb, 0xcc];
+        let server = Server::start().await?;
+        for interface in [7, 8] {
+            let client = Client(interface, Some(ID));
+            assert_eq!(server.offered(client).await, BY_CLIENT_ID);
+            assert!(acked(
+                &server.selecting(client, BY_CLIENT_ID).await,
+                BY_CLIENT_ID
+            ));
+            assert_eq!(server.leased_to(BY_CLIENT_ID).await, Some(ID.to_vec()));
+        }
+        // without the identifier it is another client
+        assert_ne!(server.offered(Client(8, None)).await, BY_CLIENT_ID);
+        assert_eq!(server.leased_to(BY_CLIENT_ID).await, Some(ID.to_vec()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn rapid_commit_and_bootp_store_a_lease() -> Result<()> {
+        let server = Server::start().await?;
+        let client = Client(1, None);
+        let ack = server
+            .send(client, Some(T::Discover), |msg| {
+                msg.opts_mut().insert(DhcpOption::RapidCommit);
+            })
+            .await;
+        assert!(acked(&ack, RESERVED));
+        assert_eq!(server.leased_to(RESERVED).await, Some(key(1)));
+        let expires_at = server.state(RESERVED).await.unwrap().into().expires_at();
+        assert!(expires_at > SystemTime::now() + HOUR);
+
+        let reply = server.send(client, None, |_| {}).await.unwrap();
+        assert_eq!(reply.yiaddr(), RESERVED);
+        for code in [OptionCode::MessageType, OptionCode::AddressLeaseTime] {
+            assert!(reply.opts().get(code).is_none());
+        }
+        assert_eq!(server.leased_to(RESERVED).await, Some(key(1)));
+        let expires_at = server.state(RESERVED).await.unwrap().into().expires_at();
+        assert!(expires_at > SystemTime::now() + BOOTP_TIME / 2);
+        Ok(())
+    }
+
+    /// A declined address is not offered again until its probation has ended
+    /// (RFC 2131 §4.3.3).
+    #[tokio::test]
+    #[traced_test]
+    async fn declined_reserved_address_is_on_probation() -> Result<()> {
+        // a lease from the pool, and one of the reserved address
+        for id in [&b"\0os"[..], &key(1)] {
+            let server = Server::start().await?;
+            let client = Client(1, Some(b"\0os"));
+            server
+                .lease_to(id, RESERVED, SystemTime::now() + HOUR)
+                .await;
+            // not by another client
+            server.decline(Client(9, None), RESERVED).await;
+            assert_eq!(server.leased_to(RESERVED).await, Some(id.to_vec()));
+
+            server.decline(client, RESERVED).await;
+            let state = server.state(RESERVED).await;
+            assert!(matches!(state, Some(State::Probated(_))), "{state:?}");
+            assert!(logs_contain("client declined a reserved address"));
+            let pool = server.offered(client).await;
+            assert_ne!(pool, RESERVED);
+            assert!(acked(&server.selecting(client, pool).await, pool));
+
+            // stored in whole seconds
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+            assert!(naked(&server.renewing(client, pool).await));
+            assert_eq!(server.offered(client).await, RESERVED);
+        }
+        Ok(())
+    }
+
+    /// A client with a reservation can release that address and any other it has
+    /// (RFC 2131 §4.3.4), but nobody else's.
+    #[tokio::test]
+    #[traced_test]
+    async fn release_of_a_client_with_a_reservation() -> Result<()> {
+        let server = Server::start().await?;
+        let client = Client(1, Some(b"\0os"));
+        let pool = Ipv4Addr::new(192, 168, 0, 110);
+        let end = SystemTime::now() + HOUR;
+        server.lease_to(&key(1), RESERVED, end).await;
+        server.lease_to(b"\0os", pool, end).await;
+        server.lease_to_other(OUTSIDE, end).await;
+
+        for ip in [RESERVED, pool] {
+            server.release(Client(9, None), ip).await;
+            assert!(server.leased_to(ip).await.is_some());
+            server.release(client, ip).await;
+            assert_eq!(server.leased_to(ip).await, None);
+        }
+        server.release(client, OUTSIDE).await;
+        assert_eq!(server.leased_to(OUTSIDE).await, Some(OTHER.to_vec()));
+        Ok(())
+    }
+
+    /// If storage fails nothing is known about the address: no OFFER, ACK or NAK.
+    #[tokio::test]
+    #[traced_test]
+    async fn storage_failure_is_not_answered() -> Result<()> {
+        let store = new_test_store().await?;
+        let server = Server::new(YAML, store.clone(), &RuntimeReservations::new())?;
+        store.fail_for_test().await;
+        // with a reservation and without
+        let pool = Ipv4Addr::new(192, 168, 0, 110);
+        for (client, ips) in [
+            (Client(1, None), vec![RESERVED, pool]),
+            (Client(9, None), vec![pool]),
+        ] {
+            assert!(server.discover(client).await.is_none());
+            assert!(server.send(client, None, |_| {}).await.is_none());
+            for ip in ips {
+                assert!(server.selecting(client, ip).await.is_none());
+                assert!(server.renewing(client, ip).await.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    /// The reservation changes, or goes, after the OFFER.
+    #[tokio::test]
+    #[traced_test]
+    async fn reservation_changes_between_offer_and_request() -> Result<()> {
+        const NEXT: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 131);
+        let first = Ipv4Addr::new(192, 168, 0, 130);
+        let client = Client(5, Some(b"\0os"));
+        let set = |store: &RuntimeReservations, ip| {
+            store.load(vec![reservation("02:00:00:00:00:05", ip)]);
+        };
+        let reservations = RuntimeReservations::new();
+        let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+        set(&reservations, first);
+        assert_eq!(server.offered(client).await, first);
+        set(&reservations, NEXT);
+        assert!(naked(&server.selecting(client, first).await));
+        assert_eq!(server.offered(client).await, NEXT);
+
+        // removed: what was offered can't be confirmed, so the client starts over
+        reservations.load(Vec::new());
+        assert!(naked(&server.selecting(client, NEXT).await));
+        let pool = server.offered(client).await;
+        assert!(acked(&server.selecting(client, pool).await, pool));
+
+        // removed while leased: nobody else gets it before the lease ends
+        set(&reservations, NEXT);
+        assert_eq!(server.offered(client).await, NEXT);
+        assert!(acked(&server.selecting(client, NEXT).await, NEXT));
+        reservations.load(Vec::new());
+        let offer = server
+            .send(Client(9, None), Some(T::Discover), |msg| {
+                msg.opts_mut().insert(DhcpOption::RequestedIpAddress(NEXT));
+            })
+            .await
+            .unwrap();
+        assert_ne!(offer.yiaddr(), NEXT);
+        assert!(naked(&server.selecting(Client(9, None), NEXT).await));
+        assert_eq!(server.leased_to(NEXT).await, Some(key(5)));
+        Ok(())
+    }
+
+    /// A reservation for a client class doesn't apply outside of it.
+    #[tokio::test]
+    #[traced_test]
+    async fn reservation_for_a_client_class() -> Result<()> {
+        let server = Server::start().await?;
+        let client = Client(4, None);
+        assert_ne!(server.offered(client).await, FOR_CLASS);
+        assert!(naked(&server.selecting(client, FOR_CLASS).await));
+        let offer = server
+            .send(client, Some(T::Discover), |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::ClassIdentifier(b"fleet".to_vec()));
+            })
+            .await
+            .unwrap();
+        assert_eq!(offer.yiaddr(), FOR_CLASS);
+        Ok(())
+    }
+
+    /// The renew cache has no say once the client's address is reserved, for it
+    /// or for another client.
+    #[tokio::test]
+    #[traced_test]
+    async fn renew_cache_respects_reservations() -> Result<()> {
+        let reservations = RuntimeReservations::new();
+        let server = Server::new(YAML, new_test_store().await?, &reservations)?;
+        let client = Client(5, None);
+        let pool = server.offered(client).await;
+        assert!(acked(&server.selecting(client, pool).await, pool));
+        assert!(
+            server.leases.cached_lease(&mac(5), pool).await?.is_some(),
+            "cached"
+        );
+        // for another client
+        reservations.load(vec![reservation("02:00:00:00:00:06", pool)]);
+        assert!(naked(&server.renewing(client, pool).await));
+        // the client has a reservation of its own
+        reservations.load(vec![reservation(
+            "02:00:00:00:00:05",
+            Ipv4Addr::new(192, 168, 0, 140),
+        )]);
+        assert!(naked(&server.renewing(client, pool).await));
+        Ok(())
+    }
+
+    /// The name of a client with a reservation is registered, in place of the
+    /// one the address had before, and forgotten with the lease.
+    #[tokio::test]
+    #[traced_test]
+    async fn reserved_client_is_registered_in_dns() -> Result<()> {
+        let server = Server::start().await?;
+        let (client, other) = (Client(5, Some(b"\0os")), Client(9, None));
+        let reservations = &server.leases.reservations;
+        let request = async |client, ip, name| {
+            server
+                .send(client, Some(T::Request), |msg| {
+                    msg.opts_mut().insert(fqdn(name));
+                    msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    msg.opts_mut()
+                        .insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                })
+                .await
+        };
+        let ip = Ipv4Addr::new(192, 168, 0, 130);
+        let first = Ipv4Addr::new(192, 168, 0, 131);
+        assert!(acked(&request(other, ip, "old.example.com.").await, ip));
+        assert!(acked(
+            &request(client, first, "printer.example.com.").await,
+            first
+        ));
+        // ends without a release
+        let ended = SystemTime::now() - HOUR;
+        server
+            .leases
+            .ip_mgr
+            .renew(ip.into(), OTHER, ended)
+            .await?
+            .unwrap();
+        assert_eq!(server.dns_name(ip).await.unwrap(), "old.example.com.");
+
+        reservations.load(vec![reservation("02:00:00:00:00:05", ip)]);
+        let ack = request(client, ip, "printer.example.com.").await;
+        assert!(acked(&ack, ip));
+        let ack = ack.unwrap();
+        // the reply says what was done with the name (RFC 4702 §4)
+        let Some(DhcpOption::ClientFQDN(answer)) = ack.opts().get(OptionCode::ClientFQDN) else {
+            panic!("no option 81");
+        };
+        assert!(answer.flags().s());
+        assert_eq!(server.dns_name(ip).await.unwrap(), "printer.example.com.");
+        assert_eq!(server.dns_name(first).await, None);
+
+        server.release(client, ip).await;
+        assert_eq!(server.dns_name(ip).await, None);
+
+        // a BOOTP client is not registered, but takes over the address
+        assert!(request(client, ip, "printer.example.com.").await.is_some());
+        assert!(server.dns_name(ip).await.is_some());
+        assert!(server.send(client, None, |_| {}).await.is_some());
+        assert_eq!(server.dns_name(ip).await, None);
+        Ok(())
+    }
+
+    /// Two servers and two interfaces with one reserved address: one lease.
+    #[tokio::test]
+    #[traced_test]
+    async fn one_address_reserved_for_two_clients() -> Result<()> {
+        let store = new_test_store().await?;
+        let reservations = RuntimeReservations::new();
+        reservations.load(vec![reservation("02:00:00:00:00:05", RESERVED)]);
+        let servers = [
+            Server::new(YAML, store.clone(), &reservations)?,
+            Server::new(YAML, store, &reservations)?,
+        ];
+        let clients = [Client(1, None), Client(5, None)];
+        for _ in 0..10 {
+            let (first, second) = tokio::join!(
+                servers[0].selecting(clients[0], RESERVED),
+                servers[1].selecting(clients[1], RESERVED),
+            );
+            let won = [acked(&first, RESERVED), acked(&second, RESERVED)];
+            assert_eq!(won.iter().filter(|won| **won).count(), 1);
+            assert!(naked(&first) || naked(&second));
+            let winner = clients[usize::from(won[1])];
+            assert_eq!(servers[0].leased_to(RESERVED).await, Some(key(winner.0)));
+            servers[0].release(winner, RESERVED).await;
+        }
+        Ok(())
+    }
+
+    /// Only an address that another client had before is probed, and only for a
+    /// DISCOVER. Every address of this network answers.
+    #[tokio::test]
+    #[traced_test]
+    async fn recycled_reserved_address_is_probed() -> Result<()> {
+        let yaml = r#"
+v4:
+    networks:
+        127.0.0.0/24:
+            ping_check: true
+            server_id: 127.0.0.1
+            reservations:
+                - ip: 127.0.0.5
+                  config: { lease_time: { default: 3600 } }
+                  options: { values: {} }
+                  match: { chaddr: "02:00:00:00:00:01" }
+"#;
+        let ip = Ipv4Addr::new(127, 0, 0, 5);
+        let ended = SystemTime::now() - HOUR;
+        let client = Client(1, None);
+        for (last, discover, answered) in [
+            (None, true, true),
+            (Some(mac(1)), true, true),
+            (Some(OTHER.to_vec()), true, false),
+            (Some(OTHER.to_vec()), false, true),
+        ] {
+            let server = Server::new(yaml, new_test_store().await?, &RuntimeReservations::new())?;
+            if let Some(id) = &last {
+                server.lease_to(id, ip, ended).await;
+            }
+            let answer = if discover {
+                server.discover(client).await
+            } else {
+                server.renewing(client, ip).await
+            };
+            assert_eq!(answer.is_some(), answered, "{last:?} {discover}");
+            let state = server.state(ip).await;
+            assert_eq!(matches!(state, Some(State::Probated(_))), !answered);
+        }
+        Ok(())
+    }
+
+    /// INFORM asks for options only: the address is not claimed.
+    #[tokio::test]
+    #[traced_test]
+    async fn inform_is_not_a_claim() -> Result<()> {
+        let server = Server::start().await?;
+        let ack = server
+            .send(Client(1, None), Some(v4::MessageType::Inform), |msg| {
+                msg.set_ciaddr(RESERVED);
+            })
+            .await
+            .unwrap();
+        assert!(ack.opts().has_msg_type(T::Ack));
+        assert!(ack.opts().get(OptionCode::DomainNameServer).is_some());
+        assert_eq!(server.state(RESERVED).await, None);
+        Ok(())
+    }
+}

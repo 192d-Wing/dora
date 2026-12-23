@@ -20,7 +20,7 @@ use dora_core::{
 use dora_runtime::{
     Shared, bootstrap, build_runtime, flatten, run, shutdown_signal, spawn_state_refresher,
 };
-use leases_v6::LeasesV6;
+use leases_v6::{LeasesV6, init_server_id};
 use message_type::MsgType;
 
 #[cfg(not(target_env = "musl"))]
@@ -63,7 +63,7 @@ async fn start(config: cli::Config) -> Result<()> {
     // the (separate-process) management API writes to the database.
     spawn_state_refresher(&shared);
     let Shared {
-        dhcp_cfg,
+        mut dhcp_cfg,
         ip_mgr,
         mode,
         reservations,
@@ -71,7 +71,7 @@ async fn start(config: cli::Config) -> Result<()> {
     } = shared;
 
     info!("starting v6 server");
-    dhcp_cfg.v6().persist_server_id()?;
+    init_server_id(&mut dhcp_cfg, &ip_mgr).await?;
     let mut v6: Server<v6::Message> =
         Server::new(config.clone(), dhcp_cfg.v6().interfaces().to_owned())?;
     info!("starting v6 plugins");

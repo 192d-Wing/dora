@@ -3,16 +3,13 @@
 use std::{net::Ipv4Addr, str::FromStr, sync::OnceLock, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use config::{
-    v4::{Ddns, NetRange},
-    wire::v4::ddns::DdnsServer,
-};
+use config::{v4::Ddns, wire::v4::ddns::DdnsServer};
 use dora_core::tracing;
 use dora_core::{
     dhcproto::{
         Name, NameError,
         v4::{
-            self, DhcpOption, OptionCode,
+            self, DhcpOption, DhcpOptions, OptionCode,
             fqdn::{ClientFQDN, FqdnFlags},
         },
     },
@@ -165,7 +162,7 @@ impl DdnsUpdate {
         ctx: &mut MsgContext<v4::Message>,
         duid: DhcId,
         cfg: Option<&Ddns>,
-        server_opts: &NetRange,
+        server_opts: &DhcpOptions,
         lease_length: Duration,
     ) -> Result<Option<Update>, DdnsError> {
         let Some(cfg) = cfg else {
@@ -173,7 +170,7 @@ impl DdnsUpdate {
             if let Some(DhcpOption::ClientFQDN(fqdn)) = ctx.msg().opts().get(OptionCode::ClientFQDN)
             {
                 let domain = fqdn.domain().clone();
-                let resp_flags = FqdnFlags::default().set_e(fqdn.flags().e()).set_n(true);
+                let resp_flags = no_update_flags(fqdn.flags());
                 ctx.resp_msg_mut().map(|msg| {
                     msg.opts_mut()
                         .insert(DhcpOption::ClientFQDN(ClientFQDN::new(resp_flags, domain)))
@@ -189,8 +186,7 @@ impl DdnsUpdate {
                 (domain, forward, reverse)
             }
             Action::UpdateHostname((domain, forward, reverse, _)) => (domain, forward, reverse),
-            Action::DontUpdateFQDN(mut resp_fqdn) => {
-                resp_fqdn.set_flags(resp_fqdn.flags().set_n(true));
+            Action::DontUpdateFQDN(resp_fqdn) => {
                 ctx.resp_msg_mut()
                     .map(|msg| msg.opts_mut().insert(DhcpOption::ClientFQDN(resp_fqdn)));
                 return Ok(None);
@@ -208,12 +204,12 @@ impl DdnsUpdate {
         &self,
         ctx: &mut MsgContext<v4::Message>,
         cfg: &'a Ddns,
-        server_opts: &NetRange,
+        server_opts: &DhcpOptions,
     ) -> Result<Action<'a>, DdnsError> {
         let req = ctx.msg();
         let fqdn = req.opts().get(OptionCode::ClientFQDN);
         let hostname = req.opts().get(OptionCode::Hostname);
-        let network_domain = match server_opts.opts().get(OptionCode::DomainName) {
+        let network_domain = match server_opts.get(OptionCode::DomainName) {
             Some(DhcpOption::DomainName(domain)) => {
                 Some(Name::from_str(&String::from_utf8_lossy(domain))?)
             }
@@ -228,9 +224,8 @@ impl DdnsUpdate {
                     "FQDN option received, using it for ddns update. Ignoring any hostname."
                 );
                 let domain = fqdn.domain();
-                let resp_flags = FqdnFlags::default().set_e(fqdn.flags().e());
                 // RFC 4702 says the 2 1-byte RCODE flags should be set to 255
-                let mut resp_fqdn = ClientFQDN::new(resp_flags, domain.clone());
+                let mut resp_fqdn = ClientFQDN::new(no_update_flags(fqdn.flags()), domain.clone());
                 if !cfg.enable_updates() {
                     info!("got client FQDN but DDNS updates are disabled. No update performed");
                     return Ok(Action::DontUpdateFQDN(resp_fqdn));
@@ -246,6 +241,7 @@ impl DdnsUpdate {
                     );
                     return Ok(Action::DontUpdateFQDN(resp_fqdn));
                 };
+                let resp_flags = FqdnFlags::default().set_e(fqdn.flags().e());
                 resp_fqdn = ClientFQDN::new(resp_flags, domain);
                 let Some((resp_flags, forward, reverse)) =
                     handle_flags(fqdn.flags(), cfg, resp_flags)
@@ -315,7 +311,7 @@ fn same_labels<'a>(
 /// The name to register for a Client FQDN option (RFC 4702), or `None` if the
 /// client may not have it. When the network has a domain name (option 15) the
 /// client's name must be directly below it, and a bare host name is completed
-/// with it; otherwise any well-formed host name goes.
+/// with it; otherwise any well-formed host name goes, if it is fully qualified.
 fn client_fqdn(name: &Name, network_domain: Option<&Name>) -> Option<Name> {
     let mut labels = name.iter();
     if !is_host_label(labels.next()?) {
@@ -330,6 +326,8 @@ fn client_fqdn(name: &Name, network_domain: Option<&Name>) -> Option<Name> {
             }
             true
         }
+        // the client doesn't know the rest of the name (§2.3), and nor do we
+        None if !name.is_fqdn() => return None,
         None => {
             if !labels.all(|label| {
                 label
@@ -555,6 +553,15 @@ pub fn tsigner(key_name: &str, config: &Ddns) -> Result<TSigner, TsigError> {
     Ok(signer)
 }
 
+/// The flags of a reply that says that no records are updated: N=1 and S=0, and
+/// O=1 if that is not the S the client sent (RFC 4702 §2.1).
+fn no_update_flags(client_flags: FqdnFlags) -> FqdnFlags {
+    FqdnFlags::default()
+        .set_e(client_flags.e())
+        .set_n(true)
+        .set_o(client_flags.s())
+}
+
 fn handle_flags(
     client_flags: FqdnFlags,
     cfg: &Ddns,
@@ -610,11 +617,18 @@ fn handle_flags(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
 
     use config::wire::v4::ddns;
     use dora_core::{
-        hickory_proto::{self, op},
+        hickory_proto::{
+            op::{self, UpdateMessage},
+            rr::{DNSClass, RData, RecordType, TSigResponseContext, rdata::NULL},
+        },
         tokio::net::UdpSocket,
     };
 
@@ -803,6 +817,25 @@ mod tests {
     async fn recording_server(
         code: op::ResponseCode,
     ) -> (SocketAddr, mpsc::UnboundedReceiver<op::Message>) {
+        dns_server(move |_| code).await
+    }
+
+    /// A DNS server that answers every update as `answer` says and passes it on.
+    async fn dns_server(
+        answer: impl Fn(&op::Message) -> op::ResponseCode + Send + 'static,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<op::Message>) {
+        signing_dns_server(None, answer).await
+    }
+
+    /// The keys of a DNS server that requires TSIG: for requests and for answers.
+    type Keys = (TSigner, TSigner);
+
+    /// As `dns_server`. With keys, a request without a valid signature is refused,
+    /// and not looked at any further, and the answers are signed (RFC 8945 §5).
+    async fn signing_dns_server(
+        keys: Option<Keys>,
+        answer: impl Fn(&op::Message) -> op::ResponseCode + Send + 'static,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<op::Message>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -815,8 +848,23 @@ mod tests {
                     op::MessageType::Response,
                     op::OpCode::Update,
                 );
-                response.metadata.response_code = code;
                 response.queries = request.queries.clone();
+                if let Some((requests, answers)) = &keys {
+                    match requests.verify_message_byte(&buf[..len], None, true) {
+                        Ok((mac, time, _)) => {
+                            response.metadata.response_code = answer(&request);
+                            let id = request.metadata.id;
+                            let signed =
+                                TSigResponseContext::new(id, time, answers.clone(), mac, None)
+                                    .sign(&response.to_vec().unwrap())
+                                    .unwrap();
+                            response.set_signature(signed);
+                        }
+                        Err(_) => response.metadata.response_code = op::ResponseCode::NotAuth,
+                    }
+                } else {
+                    response.metadata.response_code = answer(&request);
+                }
                 socket
                     .send_to(&response.to_vec().unwrap(), src)
                     .await
@@ -878,10 +926,6 @@ mod tests {
     /// The previous client's records go before the new ones are registered.
     #[tokio::test]
     async fn previous_records_are_removed_first() {
-        use hickory_proto::{
-            op::UpdateMessage,
-            rr::{DNSClass, RecordType},
-        };
         let leased = Ipv4Addr::new(192, 168, 1, 10);
         let (dns, mut rx) = recording_server(op::ResponseCode::NoError).await;
         let old = Name::from_str("old.example.com.").unwrap();
@@ -917,6 +961,246 @@ mod tests {
         let reverse = next();
         assert_eq!(reverse.updates()[0].dns_class, DNSClass::ANY);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The records of one name, updated as RFC 2136 §3 says.
+    type Records = Arc<Mutex<Vec<RData>>>;
+
+    fn update_records(records: &Records, msg: &op::Message) -> op::ResponseCode {
+        let mut records = records.lock().unwrap();
+        let of_type =
+            |records: &[RData], ty| records.iter().filter(|r| r.record_type() == ty).count();
+        for pre in msg.prerequisites() {
+            let ty = pre.record_type();
+            match (pre.dns_class, ty) {
+                (DNSClass::NONE, RecordType::ANY) if !records.is_empty() => {
+                    return op::ResponseCode::YXDomain;
+                }
+                (DNSClass::ANY, RecordType::ANY) if records.is_empty() => {
+                    return op::ResponseCode::NXDomain;
+                }
+                (DNSClass::NONE, _) if of_type(&records, ty) > 0 => {
+                    return op::ResponseCode::YXRRSet;
+                }
+                (DNSClass::IN, _) if of_type(&records, ty) != 1 || !records.contains(&pre.data) => {
+                    return op::ResponseCode::NXRRSet;
+                }
+                _ => {}
+            }
+        }
+        for update in msg.updates() {
+            match update.dns_class {
+                DNSClass::ANY => records.retain(|r| r.record_type() != update.record_type()),
+                DNSClass::NONE => records.retain(|r| *r != update.data),
+                _ => records.push(update.data.clone()),
+            }
+        }
+        op::ResponseCode::NoError
+    }
+
+    fn a_record(ip: Ipv4Addr) -> RData {
+        RData::A(ip.into())
+    }
+
+    fn dhcid_record(id: &DhcId, name: &Name) -> RData {
+        RData::Unknown {
+            code: RecordType::Unknown(49),
+            rdata: NULL::with(id.rdata(name).unwrap()),
+        }
+    }
+
+    fn rfc4361_id(iaid: u8) -> DhcId {
+        DhcId::client_id([255, 0, 0, 0, iaid, 0, 3, 0, 1, 2, 3, 4, 5, 6, 7])
+    }
+
+    /// Update or remove `name` for `id` and return how many messages it took.
+    async fn change(
+        records: &Records,
+        id: DhcId,
+        leased: Ipv4Addr,
+        cleanup: bool,
+    ) -> (bool, usize) {
+        change_signed(None, records, id, leased, cleanup).await
+    }
+
+    const KEY_NAME: &str = "test.key.";
+
+    fn tsig_key(algorithm: ddns::Algorithm, secret: &[u8]) -> ddns::TsigKey {
+        ddns::TsigKey {
+            algorithm: algorithm.into(),
+            data: BASE64_STANDARD.encode(secret),
+        }
+    }
+
+    /// As `change`. `keys` are the one we and the server have, and the one the
+    /// server signs its answers with.
+    async fn change_signed(
+        keys: Option<[ddns::TsigKey; 2]>,
+        records: &Records,
+        id: DhcId,
+        leased: Ipv4Addr,
+        cleanup: bool,
+    ) -> (bool, usize) {
+        let name = Name::from_str("lap1.example.com.").unwrap();
+        let state = records.clone();
+        let with_key = |key: &ddns::TsigKey| Ddns {
+            tsig_keys: HashMap::from([(KEY_NAME.to_owned(), key.clone())]),
+            ..Default::default()
+        };
+        let signers = keys.as_ref().map(|keys| {
+            let [requests, answers] = keys.each_ref().map(|key| {
+                let signer = tsigner(KEY_NAME, &with_key(key));
+                signer.unwrap()
+            });
+            (requests, answers)
+        });
+        let (dns, mut rx) =
+            signing_dns_server(signers, move |msg| update_records(&state, msg)).await;
+        let mut cfg = zones(dns, dns);
+        cfg.reverse.clear();
+        if let Some([key, _]) = &keys {
+            cfg.tsig_keys = with_key(key).tsig_keys;
+            cfg.forward[0].key = Some(KEY_NAME.to_owned());
+        }
+        let done = apply(
+            &cfg,
+            id,
+            leased,
+            Duration::from_secs(3600),
+            Some(name),
+            cleanup,
+        )
+        .await;
+        let mut sent = 0;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        (done.is_ok(), sent)
+    }
+
+    /// The DHCID that 0.9.0 made of an RFC 4361 client identifier is replaced in
+    /// the update that finds it, and only if it is this client's.
+    #[tokio::test]
+    async fn legacy_dhcid_is_replaced() {
+        let name = Name::from_str("lap1.example.com.").unwrap();
+        let (old_ip, new_ip) = (
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 1, 20),
+        );
+        let id = rfc4361_id(1);
+        let (current, _) = id.clone().current();
+        let expected = vec![dhcid_record(&current, &name), a_record(new_ip)];
+
+        // a name registered by 0.9.0
+        let records = Records::default();
+        *records.lock().unwrap() = vec![a_record(old_ip), dhcid_record(&id, &name)];
+        assert_eq!(change(&records, id.clone(), new_ip, false).await, (true, 3));
+        assert_eq!(*records.lock().unwrap(), expected);
+        // from then on it is found at once, also through another interface
+        assert_eq!(
+            change(&records, rfc4361_id(2), new_ip, false).await,
+            (true, 2)
+        );
+        assert_eq!(*records.lock().unwrap(), expected);
+
+        // a new name gets the DUID's DHCID right away
+        let records = Records::default();
+        assert_eq!(change(&records, id.clone(), new_ip, false).await, (true, 1));
+        assert!(records.lock().unwrap().contains(&expected[0]));
+
+        // another client's, in either form, and one without a DHCID
+        let other = DhcId::client_id([255, 0, 0, 0, 1, 0, 3, 0, 1, 9, 9, 9, 9, 9, 9]);
+        for theirs in [
+            vec![a_record(old_ip), dhcid_record(&other, &name)],
+            vec![
+                a_record(old_ip),
+                dhcid_record(&other.clone().current().0, &name),
+            ],
+            vec![
+                a_record(old_ip),
+                dhcid_record(&DhcId::chaddr([1; 6]), &name),
+            ],
+            vec![a_record(old_ip)],
+        ] {
+            let records = Records::default();
+            *records.lock().unwrap() = theirs.clone();
+            assert_eq!(
+                change(&records, id.clone(), new_ip, false).await,
+                (false, 3)
+            );
+            assert_eq!(*records.lock().unwrap(), theirs);
+            assert!(change(&records, id.clone(), old_ip, true).await.0);
+            assert_eq!(*records.lock().unwrap(), theirs);
+        }
+    }
+
+    /// The same at a DNS server that requires TSIG: every message is signed, and an
+    /// answer with a wrong signature counts for nothing (RFC 8945 §5.3).
+    #[tokio::test]
+    async fn legacy_dhcid_is_replaced_with_tsig() {
+        let name = Name::from_str("lap1.example.com.").unwrap();
+        let (old_ip, new_ip) = (
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(192, 168, 1, 20),
+        );
+        let id = rfc4361_id(1);
+        let old = vec![a_record(old_ip), dhcid_record(&id, &name)];
+        let new = vec![
+            dhcid_record(&id.clone().current().0, &name),
+            a_record(new_ip),
+        ];
+        let algorithms = [ddns::Algorithm::HmacSha384, ddns::Algorithm::HmacSha512];
+        for algorithm in algorithms {
+            let key = tsig_key(algorithm, &[7; 64]);
+            let records = Records::default();
+            *records.lock().unwrap() = old.clone();
+            let keys = Some([key.clone(), key.clone()]);
+            assert_eq!(
+                change_signed(keys.clone(), &records, id.clone(), new_ip, false).await,
+                (true, 3)
+            );
+            assert_eq!(*records.lock().unwrap(), new);
+            assert_eq!(
+                change_signed(keys, &records, id.clone(), new_ip, true).await,
+                (true, 2)
+            );
+            assert!(records.lock().unwrap().is_empty());
+        }
+
+        // the answer to the first message is not from our server, so the
+        // name is not converted, and the message is sent again until the timeout
+        let records = Records::default();
+        *records.lock().unwrap() = old.clone();
+        let keys = [[7; 64], [8; 64]].map(|key| tsig_key(ddns::Algorithm::HmacSha384, &key));
+        let (changed, _) = change_signed(Some(keys), &records, id, new_ip, false).await;
+        assert!(!changed);
+        assert_eq!(*records.lock().unwrap(), old);
+    }
+
+    /// Both a name registered by 0.9.0 and a converted one are removed.
+    #[tokio::test]
+    async fn legacy_dhcid_is_removed() {
+        let name = Name::from_str("lap1.example.com.").unwrap();
+        let leased = Ipv4Addr::new(192, 168, 1, 10);
+        let id = rfc4361_id(1);
+        for (stored, messages) in [(id.clone(), 3), (id.clone().current().0, 2)] {
+            let records = Records::default();
+            *records.lock().unwrap() = vec![a_record(leased), dhcid_record(&stored, &name)];
+            assert_eq!(
+                change(&records, id.clone(), leased, true).await,
+                (true, messages)
+            );
+            assert!(records.lock().unwrap().is_empty());
+        }
+        // the name has moved to another address: it stays
+        let records = Records::default();
+        let moved = vec![
+            a_record(Ipv4Addr::new(192, 168, 1, 20)),
+            dhcid_record(&id, &name),
+        ];
+        *records.lock().unwrap() = moved.clone();
+        assert!(change(&records, id, leased, true).await.0);
+        assert_eq!(*records.lock().unwrap(), moved);
     }
 
     /// A DNS server that never answers costs the DHCP path nothing, and the
@@ -993,6 +1277,9 @@ mod tests {
         }
         // without a network domain the zone can't be checked, the host still is
         assert!(client_fqdn(&name("pc1.any.example.com."), None).is_some());
+        // but a partial name can't be completed
+        assert_eq!(client_fqdn(&name("pc1"), None), None);
+        assert_eq!(client_fqdn(&name("pc1.any"), None), None);
         assert!(client_fqdn(&name("*.any.example.com."), None).is_none());
         assert!(client_fqdn(&name("pc1.*.example.com."), None).is_none());
 

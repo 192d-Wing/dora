@@ -1,0 +1,94 @@
+# For tests/wire.rs: the servers listen on the real ports, so replies are
+# broadcast, sent to the relay agent or to the client's address.
+v4:
+    interfaces:
+        - dhcpsrv
+    bootp_enable: true
+    ddns:
+        forward:
+            - name: "example.com."
+              ip: 192.168.2.99:9953
+        reverse:
+            - name: "2.168.192.in-addr.arpa."
+              ip: 192.168.2.99:9953
+        tsig_keys: {}
+    networks:
+        192.168.2.0/24:
+            probation_period: 86400
+            options:
+                values:
+                    6:
+                        type: ip
+                        value: 192.168.2.53
+                    15:
+                        type: str
+                        value: example.com
+            ranges:
+                - start: 192.168.2.100
+                  end: 192.168.2.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+            reservations:
+                - ip: 192.168.2.170
+                  config:
+                      lease_time:
+                          default: 7200
+                  options:
+                      values: {}
+                  match:
+                      chaddr: "02:00:00:00:00:01"
+                # one address for two interfaces of a host
+                - ip: 192.168.2.180
+                  config:
+                      lease_time:
+                          default: 7200
+                  options:
+                      values: {}
+                  match:
+                      chaddr: "02:00:00:00:00:02"
+                - ip: 192.168.2.180
+                  config:
+                      lease_time:
+                          default: 7200
+                  options:
+                      values: {}
+                  match:
+                      chaddr: "02:00:00:00:00:03"
+                # whoever is on "port 8" of the relay agent
+                - ip: 192.168.2.190
+                  config:
+                      lease_time:
+                          default: 7200
+                  options:
+                      values: {}
+                  match:
+                      options:
+                          values:
+                              82:
+                                  type: hex
+                                  value: "0106706f72742038"
+v6:
+    interfaces:
+        - dhcpsrv
+    networks:
+        2001:db8:1::/64:
+            interfaces:
+                - dhcpsrv
+            config:
+                lease_time:
+                    default: 3600
+                preferred_time:
+                    default: 3600
+            ranges:
+                - start: 2001:db8:1::100
+                  end: 2001:db8:1::1ff
+                  config:
+                      lease_time:
+                          default: 3600
+                      preferred_time:
+                          default: 3600
+                  options:
+                      values: {}

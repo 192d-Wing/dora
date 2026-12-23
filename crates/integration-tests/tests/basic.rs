@@ -95,6 +95,7 @@ fn test_rapid_commit() -> Result<()> {
     let resp = client.run(MsgType::Discover(msg_args))?;
 
     assert_eq!(resp.opts().msg_type().unwrap(), v4::MessageType::Ack);
+    assert!(resp.opts().contains(v4::OptionCode::RapidCommit));
 
     // pedantic drop
     drop(_srv);

@@ -211,6 +211,12 @@ impl PostgresDb {
         Ok(Self::from_pool(inner).await)
     }
 
+    /// From now on every call on this store and its clones fails.
+    #[doc(hidden)]
+    pub async fn fail_for_test(&self) {
+        self.inner.close().await;
+    }
+
     async fn from_pool(inner: PgPool) -> Self {
         let clock = Arc::new(DbClock::new());
         clock.check(&inner).await;
@@ -1279,6 +1285,18 @@ impl Storage for PostgresDb {
         .execute(&self.inner)
         .await?;
         Ok(())
+    }
+
+    async fn server_duid_or_insert(&self, candidate: &[u8]) -> Result<Vec<u8>, Self::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO server_state (id, server_duid) VALUES (TRUE, $1) \
+             ON CONFLICT (id) DO UPDATE \
+             SET server_duid = COALESCE(server_state.server_duid, EXCLUDED.server_duid) \
+             RETURNING server_duid",
+        )
+        .bind(candidate)
+        .fetch_one(&self.inner)
+        .await
     }
 }
 

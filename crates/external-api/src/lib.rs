@@ -5107,6 +5107,34 @@ v4:
         Ok(())
     }
 
+    // reservations on different values of one option are independent; on the same
+    // value they conflict.
+    #[tokio::test]
+    async fn two_reservations_on_one_option_code() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        let client = reqwest::Client::new();
+        for (ip, id, status) in [
+            ("192.168.9.51", "one", reqwest::StatusCode::OK),
+            ("192.168.9.52", "two", reqwest::StatusCode::OK),
+            ("192.168.9.53", "two", reqwest::StatusCode::CONFLICT),
+        ] {
+            let response = client
+                .post(format!("http://{addr}/v1/actions/create-reservation"))
+                .json(&serde_json::json!({
+                    "family": "v4",
+                    "reservation": {
+                        "ip": ip,
+                        "match": { "options": { "values": { "12": { "type": "str", "value": id } } } }
+                    }
+                }))
+                .send()
+                .await?;
+            assert_eq!(response.status(), status, "{ip}");
+        }
+        token.cancel();
+        Ok(())
+    }
+
     // delete removes a reservation; deleting a missing one is 404.
     #[tokio::test]
     async fn test_delete_reservation() -> anyhow::Result<()> {
