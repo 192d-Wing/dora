@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import { editableConfig, listAll, pendingCandidates, stageConfig, type ConfigCandidate } from "../src/api.ts";
+import { editableConfig, keepsHiddenKeys, listAll, pendingCandidates, stageConfig, type ConfigCandidate } from "../src/api.ts";
 
 const candidate = (candidate_id: string, status: string) =>
   ({ candidate_id, status, created_at: "" }) as ConfigCandidate;
@@ -31,9 +31,22 @@ test("candidates older than the last activated one are not pending", () => {
   assert.deepEqual(pendingCandidates(list.slice(3)).map((c) => c.candidate_id), ["a"]);
 });
 
-test("a config with hidden keys is never sent", async () => {
-  await assert.rejects(stageConfig({ v4: { ddns: { tsig_keys: { k: { data: "**REDACTED**" } } } } }), /TSIG/);
-  assert.deepEqual(requests, []);
+test("a config with hidden keys is only sent to a dora that keeps them", async () => {
+  const document = { v4: { ddns: { tsig_keys: { k: { data: "**REDACTED**" } } } } };
+  answers["GET /v1/server"] = { version: "0.10.0" };
+  await assert.rejects(stageConfig(document), /TSIG/);
+  assert.deepEqual(requests, ["GET /v1/server"]);
+
+  answers["GET /v1/server"] = { version: "0.11.0" };
+  answers["POST /v1/config/candidates"] = { operation_id: "x", status: "accepted" };
+  answers["GET /v1/config/candidates/x"] = candidate("x", "valid");
+  await stageConfig(document);
+  assert.ok(requests.includes("POST /v1/config/candidates"));
+});
+
+test("dora keeps hidden keys after 0.10.0", () => {
+  for (const version of ["0.10.1", "0.11.0", "1.0.0", "1.0.0-rc.1"]) assert.ok(keepsHiddenKeys(version), version);
+  for (const version of ["0.10.0", "0.9.9", "0.2.0", "", "unknown"]) assert.ok(!keepsHiddenKeys(version), version);
 });
 
 test("staging reports why dora rejects a config", async () => {
