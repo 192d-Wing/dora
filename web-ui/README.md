@@ -30,9 +30,10 @@ Use HTTPS: the API token is sent with each request.
 - A commit writes the config file and stops dora, which reads it at the next
   start. Something has to restart dora: Kubernetes, systemd, a container restart
   policy.
-- dora doesn't show TSIG keys, so the UI can't write them back. With TSIG keys in
-  the config, it refuses to stage pool changes. Change the config file instead, or
-  enter the real keys in the editor on the Configuration page.
+- dora doesn't show TSIG keys. Versions after 0.10.0 keep the current ones when a
+  config comes back without them. With 0.10.0 or earlier, the UI refuses to stage
+  such a config: change the config file instead, or enter the real keys in the
+  editor on the Configuration page.
 
 ## Check it
 

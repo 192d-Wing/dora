@@ -245,16 +245,27 @@ export function pendingCandidates(newestFirst: ConfigCandidate[]): ConfigCandida
 /** What dora shows in place of a TSIG key. */
 const REDACTED = "**REDACTED**";
 
+/** Whether dora puts hidden TSIG keys back itself, as it does after 0.10.0. */
+export function keepsHiddenKeys(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return false;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  return major > 0 || minor > 10 || (minor === 10 && patch > 0);
+}
+
 /**
- * Stage a changed config. dora hides the TSIG keys in the config it returns, so
- * a config with hidden keys isn't complete and must not be sent back.
+ * Stage a changed config. dora hides the TSIG keys in the config it returns. A
+ * version that doesn't put them back must not get such a config.
  */
 export async function stageConfig(document: Record<string, unknown>) {
   if (JSON.stringify(document).includes(REDACTED)) {
-    throw new Error(
-      `This config has TSIG keys, which dora shows as "${REDACTED}", so it can't be saved from here. ` +
-        "Enter the real keys in the editor on the Configuration page, or change the config file instead."
-    );
+    const { version } = await api.server();
+    if (!keepsHiddenKeys(version)) {
+      throw new Error(
+        `This config has TSIG keys, which dora shows as "${REDACTED}". dora ${version} can't save it from here: ` +
+          "enter the real keys in the editor on the Configuration page, change the config file, or update dora."
+      );
+    }
   }
   // it answers "accepted" for an invalid config too
   const { operation_id } = await post<{ operation_id: string }>("/v1/config/candidates", { document });
