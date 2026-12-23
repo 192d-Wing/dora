@@ -61,6 +61,14 @@ pub struct ClientInfo {
     id: ClientId,
     network: IpAddr,
     expires_at: SystemTime,
+    /// see [`ClientInfo::delegated_len`]
+    delegated_len: Option<u8>,
+}
+
+/// The length of the prefix stored with `prefix_len`, or `None` if that is a
+/// single DHCPv6 address, which is stored as a /128.
+fn delegated_len(prefix_len: u8) -> Option<u8> {
+    (prefix_len != 128).then_some(prefix_len)
 }
 
 impl ClientInfo {
@@ -75,6 +83,11 @@ impl ClientInfo {
     }
     pub fn expires_at(&self) -> SystemTime {
         self.expires_at
+    }
+    /// If this is a delegated prefix (IA_PD), its length; [`ClientInfo::ip`] is
+    /// its first address then. `None` for the lease of an address.
+    pub fn delegated_len(&self) -> Option<u8> {
+        self.delegated_len
     }
 }
 

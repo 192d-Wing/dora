@@ -148,6 +148,9 @@ impl<S: Storage> ExternalApi<S> {
     /// Create a new ExternalApi instance
     pub fn new(addr: SocketAddr, cfg: Arc<DhcpConfig>, ip_mgr: Arc<IpManager<S>>) -> Self {
         trace!("starting external api");
+        // it is set on first use: count the uptime from now, not from the first
+        // request for metrics
+        let _ = dora_core::metrics::START_TIME.elapsed();
         let (tx, rx) = mpsc::channel(10);
         let state = models::blank_health();
         Self {
@@ -654,6 +657,12 @@ mod handlers {
         )
     }
 
+    /// All metrics, with the current uptime.
+    fn gather_metrics() -> Vec<prometheus::proto::MetricFamily> {
+        UPTIME.set(START_TIME.elapsed().as_secs() as i64);
+        prometheus::gather()
+    }
+
     pub(crate) async fn metrics_summary(
         headers: HeaderMap,
         Extension(auth): Extension<crate::ApiAuth>,
@@ -662,7 +671,7 @@ mod handlers {
         let request_id = request_id();
         Ok((
             request_id_header(&request_id)?,
-            axum::Json(build_metrics_summary(&prometheus::gather())),
+            axum::Json(build_metrics_summary(&gather_metrics())),
         ))
     }
 
@@ -672,7 +681,7 @@ mod handlers {
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
         let request_id = request_id();
-        let families = prometheus::gather();
+        let families = gather_metrics();
         Ok((
             request_id_header(&request_id)?,
             axum::Json(build_metrics_detailed(&families)),
@@ -688,7 +697,7 @@ mod handlers {
         Ok((
             request_id_header(&request_id)?,
             axum::Json(OpenMetricsJson {
-                families: prometheus::gather()
+                families: gather_metrics()
                     .into_iter()
                     .map(metric_family_to_json)
                     .collect(),
@@ -1460,7 +1469,6 @@ mod handlers {
     }
 
     fn build_metrics_summary(families: &[prometheus::proto::MetricFamily]) -> MetricsSummary {
-        UPTIME.set(START_TIME.elapsed().as_secs() as i64);
         MetricsSummary {
             uptime_seconds: metric_family_total_by_name(families, "uptime") as u64,
             in_flight: metric_family_total_by_name(families, "in_flight") as u64,
@@ -1952,12 +1960,17 @@ mod handlers {
             info.network().to_string()
         };
 
+        let (lease_type, address, prefix) = match info.delegated_len() {
+            Some(len) => ("ia_pd", None, Some(format!("{ip}/{len}"))),
+            None => ("ia_na", Some(ip.to_string()), None),
+        };
+
         Ok(Some(V6Lease {
             family: "v6".to_string(),
             state: lease_state_name(&lease).to_string(),
-            lease_type: "ia_na".to_string(),
-            ip: Some(ip.to_string()),
-            prefix: None,
+            lease_type: lease_type.to_string(),
+            ip: address,
+            prefix,
             network,
             client_id: info.id().map(hex::encode),
             iaid: None,
@@ -2001,6 +2014,7 @@ mod handlers {
     /// both `V4Lease` and `V6Lease` so the query logic is shared.
     pub(crate) trait LeaseRow {
         fn state(&self) -> &str;
+        /// the leased address or delegated prefix
         fn ip(&self) -> Option<&str>;
         fn network(&self) -> &str;
         fn client_id(&self) -> Option<&str>;
@@ -2030,7 +2044,7 @@ mod handlers {
             &self.state
         }
         fn ip(&self) -> Option<&str> {
-            self.ip.as_deref()
+            self.ip.as_deref().or(self.prefix.as_deref())
         }
         fn network(&self) -> &str {
             &self.network
@@ -2237,18 +2251,22 @@ mod handlers {
     /// Value substituted for any secret we strip out of the config before display.
     const REDACTED: &str = "**REDACTED**";
 
+    fn parse_wire_config(raw: &str) -> anyhow::Result<config::wire::Config> {
+        // Mirror the server's own loader (config::DhcpConfig::new), which tries
+        // JSON first and then YAML. yaml_serde alone is not enough: it rejects
+        // some inputs serde_json accepts (e.g. tab-indented JSON), which would
+        // make /config return 500 for a JSON config that otherwise boots fine.
+        serde_json::from_str(raw)
+            .or_else(|_| yaml_serde::from_str(raw))
+            .context("could not parse config")
+    }
+
     /// Parse `raw` (YAML or JSON) into the typed wire config, replace all TSIG key
     /// material with [`REDACTED`], and return the typed config.
     /// Returns `Err` if the config cannot be parsed so a failure can never fall
     /// back to echoing the raw (secret-bearing) file.
     pub(crate) fn redact_config(raw: &str) -> anyhow::Result<config::wire::Config> {
-        // Mirror the server's own loader (config::DhcpConfig::new), which tries
-        // JSON first and then YAML. yaml_serde alone is not enough: it rejects
-        // some inputs serde_json accepts (e.g. tab-indented JSON), which would
-        // make /config return 500 for a JSON config that otherwise boots fine.
-        let mut cfg: config::wire::Config = serde_json::from_str(raw)
-            .or_else(|_| yaml_serde::from_str(raw))
-            .context("could not parse config")?;
+        let mut cfg = parse_wire_config(raw)?;
         if let Some(ddns) = cfg.v4.ddns.as_mut() {
             for key in ddns.tsig_keys.values_mut() {
                 key.data = REDACTED.to_string();
@@ -2362,23 +2380,111 @@ mod handlers {
         message
     }
 
+    /// Put the current TSIG keys, those in the config file at `path`, back where
+    /// `document` has [`REDACTED`] instead: a client that changes what it got from
+    /// `GET /v1/config` sends that back. Keys go by name. The inner error has the
+    /// names of those that the config file has no key for.
+    async fn restore_tsig_keys(
+        document: &str,
+        path: Option<&std::path::Path>,
+    ) -> anyhow::Result<Result<String, Vec<String>>> {
+        let tsig_keys = |cfg: config::wire::Config| {
+            cfg.v4
+                .ddns
+                .map(|ddns| ddns.tsig_keys)
+                .unwrap_or_default()
+                .into_iter()
+        };
+        // the parser quotes what it did not expect, which can be a key
+        let parse =
+            |raw: &str| parse_wire_config(raw).map_err(|err| anyhow::anyhow!(config_error(&err)));
+
+        let mut names: Vec<String> = tsig_keys(parse(document)?)
+            .filter(|(_, key)| key.data == REDACTED)
+            .map(|(name, _)| name)
+            .collect();
+        if names.is_empty() {
+            return Ok(Ok(document.to_owned()));
+        }
+        names.sort();
+        let current: HashMap<_, _> = match path {
+            Some(path) => {
+                let raw = tokio::fs::read_to_string(path)
+                    .await
+                    .with_context(|| format!("failed to read config at {}", path.display()))?;
+                tsig_keys(parse(&raw)?)
+                    .filter(|(_, key)| key.data != REDACTED)
+                    .collect()
+            }
+            None => HashMap::new(),
+        };
+
+        // candidates are stored as JSON
+        let mut document: serde_json::Value = serde_json::from_str(document)?;
+        names.retain(|name| {
+            let data = ["v4", "ddns", "tsig_keys", name.as_str(), "data"]
+                .into_iter()
+                .try_fold(&mut document, |value, key| value.get_mut(key));
+            match (data, current.get(name)) {
+                (Some(data), Some(key)) => {
+                    *data = key.data.clone().into();
+                    false
+                }
+                _ => true,
+            }
+        });
+        Ok(if names.is_empty() {
+            Ok(serde_json::to_string_pretty(&document)?)
+        } else {
+            Err(names)
+        })
+    }
+
     /// Validate a candidate document by parsing it as a `DhcpConfig`. Returns the
     /// status (`valid`/`invalid`), any validation messages, and the text to
-    /// persist / write to disk on activation.
-    fn validate_document(document: &serde_json::Value) -> (String, Vec<ValidationMessage>, String) {
+    /// persist. `path` is the current config file.
+    ///
+    /// SECURITY: where the document has [`REDACTED`] for a TSIG key, so has the
+    /// text: the key is only checked to exist, and put back on activation. That
+    /// keeps it out of the database, its backups and the messages.
+    async fn validate_document(
+        document: &serde_json::Value,
+        path: Option<&std::path::Path>,
+    ) -> anyhow::Result<(String, Vec<ValidationMessage>, String)> {
+        let error = |path: Option<String>, message: String| ValidationMessage {
+            level: "error".to_string(),
+            path,
+            message,
+        };
         let text = serde_json::to_string_pretty(document).unwrap_or_default();
-        match config::DhcpConfig::parse_str(&text) {
-            Ok(_) => ("valid".to_string(), Vec::new(), text),
-            Err(err) => (
-                "invalid".to_string(),
-                vec![ValidationMessage {
-                    level: "error".to_string(),
-                    path: None,
-                    message: config_error(&err),
-                }],
-                text,
-            ),
-        }
+        let messages = match config::DhcpConfig::parse_str(&text) {
+            Err(err) => vec![error(None, config_error(&err))],
+            Ok(_) => match restore_tsig_keys(&text, path).await? {
+                Ok(_) => Vec::new(),
+                Err(names) => names
+                    .iter()
+                    .map(|name| {
+                        error(
+                            Some(format!("v4.ddns.tsig_keys.{name}.data")),
+                            no_tsig_key(name),
+                        )
+                    })
+                    .collect(),
+            },
+        };
+        let status = if messages.is_empty() {
+            "valid"
+        } else {
+            "invalid"
+        };
+        Ok((status.to_string(), messages, text))
+    }
+
+    fn no_tsig_key(name: &str) -> String {
+        format!(
+            "the TSIG key `{name}` is redacted, and the current config has no key of that \
+             name to keep: send the key itself"
+        )
     }
 
     /// Map a stored candidate to the API shape. The document is redacted (and
@@ -2499,7 +2605,14 @@ mod handlers {
                 config_error(&err)
             ))
         })?;
-        let undo = replace_file(path, candidate.document.as_bytes())?;
+        // also refuses candidates that earlier versions took for valid
+        let document = restore_tsig_keys(&candidate.document, Some(path))
+            .await?
+            .map_err(|names| {
+                let messages: Vec<_> = names.iter().map(|name| no_tsig_key(name)).collect();
+                crate::models::ServerError::conflict(messages.join("; "))
+            })?;
+        let undo = replace_file(path, document.as_bytes())?;
         // supersede the previous active candidate and mark this one activated in
         // one transaction, so the single active marker is never split
         if let Err(err) = ip_mgr
@@ -2580,12 +2693,13 @@ mod handlers {
         headers: HeaderMap,
         Extension(auth): Extension<crate::ApiAuth>,
         Extension(ip_mgr): Extension<Arc<IpManager<S>>>,
+        Extension(cfg): Extension<Arc<DhcpConfig>>,
         body: Bytes,
     ) -> ServerResult<axum::response::Response> {
         authorize_privileged(&headers, &auth)?;
         let request_id = request_id();
         let req: ConfigUpdateRequest = parse_required_body(&body)?;
-        let (status, validation, text) = validate_document(&req.document);
+        let (status, validation, text) = validate_document(&req.document, cfg.path()).await?;
         let candidate_id = new_candidate_id();
         let record = ConfigCandidateRecord {
             candidate_id: candidate_id.clone(),
@@ -3069,10 +3183,9 @@ mod handlers {
         Extension(auth): Extension<crate::ApiAuth>,
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
-        UPTIME.set(START_TIME.elapsed().as_secs() as i64);
         let encoder = ProtobufEncoder::new();
         let mut buf = Vec::new();
-        let mf = prometheus::gather();
+        let mf = gather_metrics();
         let resp = Response::builder().header(header::CONTENT_TYPE, encoder.format_type());
 
         match encoder.encode(&mf, &mut buf) {
@@ -3091,10 +3204,9 @@ mod handlers {
         Extension(auth): Extension<crate::ApiAuth>,
     ) -> ServerResult<impl IntoResponse> {
         authorize(&headers, &auth)?;
-        UPTIME.set(START_TIME.elapsed().as_secs() as i64);
         let encoder = TextEncoder::new();
         let mut buf = String::new();
-        let mf = prometheus::gather();
+        let mf = gather_metrics();
         let resp = Response::builder().header(header::CONTENT_TYPE, encoder.format_type());
 
         match encoder.encode_utf8(&mf, &mut buf) {
@@ -4168,6 +4280,15 @@ mod tests {
         cfg: Arc<DhcpConfig>,
     ) -> anyhow::Result<(SocketAddr, CancellationToken)> {
         let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        spawn_test_api_with_store(health, auth, cfg, mgr).await
+    }
+
+    async fn spawn_test_api_with_store(
+        health: Health,
+        auth: ApiAuth,
+        cfg: Arc<DhcpConfig>,
+        mgr: Arc<IpManager<TestStore>>,
+    ) -> anyhow::Result<(SocketAddr, CancellationToken)> {
         let state = models::blank_health();
         *state.lock() = health;
         let token = CancellationToken::new();
@@ -4439,6 +4560,36 @@ v4:
         Ok(())
     }
 
+    /// The uptime is the current one, not that of the previous request.
+    #[tokio::test]
+    async fn uptime_is_current() -> anyhow::Result<()> {
+        let (addr, token) = spawn_test_api(Health::Good).await?;
+        const STALE: i64 = 1_000_000_000;
+        for (path, pointer) in [
+            ("metrics/summary", "/uptime_seconds"),
+            ("metrics", "/summary/uptime_seconds"),
+            ("metrics", "/gauges/uptime"),
+        ] {
+            dora_core::metrics::UPTIME.set(STALE);
+            let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/{path}"))
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let uptime = body.pointer(pointer).and_then(|uptime| uptime.as_f64());
+            let uptime = uptime.with_context(|| format!("no {pointer} in {path}"))?;
+            assert!(uptime < STALE as f64, "{path}: {uptime}");
+        }
+        dora_core::metrics::UPTIME.set(STALE);
+        let body: serde_json::Value = reqwest::get(format!("http://{addr}/v1/metrics/prometheus"))
+            .await?
+            .json()
+            .await?;
+        assert!(!body.to_string().contains(&STALE.to_string()));
+        token.cancel();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_server_info() -> anyhow::Result<()> {
         let (addr, token) = spawn_test_api(Health::Good).await?;
@@ -4533,6 +4684,77 @@ v4:
                 .is_some_and(|items| items.is_empty())
         );
 
+        token.cancel();
+        Ok(())
+    }
+
+    /// Addresses and delegated prefixes are told apart, also at the same address.
+    #[tokio::test]
+    async fn v6_leases_are_addresses_or_prefixes() -> anyhow::Result<()> {
+        use ip_manager::{IpState, Storage};
+
+        let store = new_test_store().await?;
+        let expires_at = SystemTime::now() + Duration::from_secs(600);
+        let network = "2001:db8:1::".parse()?;
+        let (address, shared) = ("2001:db8:1::100".parse()?, "2001:db8:100::".parse()?);
+        let lease = Some(IpState::Lease);
+        store
+            .insert(address, network, &[1], expires_at, lease)
+            .await?;
+        store
+            .insert(shared, network, &[2], expires_at, lease)
+            .await?;
+        store
+            .upsert_pd(shared, 56, network, &[3], expires_at, lease)
+            .await?;
+        let (addr, token) = spawn_test_api_with_store(
+            Health::Good,
+            ApiAuth::disabled(),
+            Arc::new(DhcpConfig::default()),
+            Arc::new(IpManager::new(store)?),
+        )
+        .await?;
+
+        let null = serde_json::Value::Null;
+        for (query, expected) in [
+            // (sorted as text)
+            (
+                "sort=ip",
+                vec![
+                    ("02", "ia_na", "2001:db8:100::".into(), null.clone()),
+                    ("03", "ia_pd", null.clone(), "2001:db8:100::/56".into()),
+                    ("01", "ia_na", "2001:db8:1::100".into(), null.clone()),
+                ],
+            ),
+            (
+                "ip=2001:db8:100::",
+                vec![("02", "ia_na", "2001:db8:100::".into(), null.clone())],
+            ),
+            (
+                "ip=2001:db8:100::/56",
+                vec![("03", "ia_pd", null.clone(), "2001:db8:100::/56".into())],
+            ),
+        ] {
+            let body: serde_json::Value =
+                reqwest::get(format!("http://{addr}/v1/leases/v6?{query}"))
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+            let items = body["items"].as_array().context("items")?;
+            let leases: Vec<(&str, &str, serde_json::Value, serde_json::Value)> = items
+                .iter()
+                .map(|lease| {
+                    (
+                        lease["client_id"].as_str().unwrap_or_default(),
+                        lease["lease_type"].as_str().unwrap_or_default(),
+                        lease["ip"].clone(),
+                        lease["prefix"].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(leases, expected, "{query}");
+        }
         token.cancel();
         Ok(())
     }
@@ -5690,6 +5912,167 @@ v4:
         assert_eq!(cfg_doc["version"], id);
 
         token.cancel();
+        Ok(())
+    }
+
+    /// A config file with a TSIG key, and an API that uses it.
+    struct ConfigApi {
+        addr: SocketAddr,
+        token: CancellationToken,
+        mgr: Arc<IpManager<TestStore>>,
+        path: PathBuf,
+        client: reqwest::Client,
+    }
+
+    impl ConfigApi {
+        const KEY: &str = "Y3VycmVudCBrZXk=";
+
+        async fn new() -> anyhow::Result<Self> {
+            let path =
+                std::env::temp_dir().join(format!("dora-tsig-{}-{}", std::process::id(), unique()));
+            let mut document = sample_config_document();
+            document["v4"]["ddns"] = serde_json::json!({
+                "enable_updates": true, "forward": [], "reverse": [],
+                "tsig_keys": { "key.foo": { "algorithm": "hmac-sha512", "data": Self::KEY } },
+            });
+            std::fs::write(&path, document.to_string())?;
+            let cfg = Arc::new(DhcpConfig::parse(&path)?);
+            let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+            let (addr, token) =
+                spawn_test_api_with_store(Health::Good, ApiAuth::disabled(), cfg, Arc::clone(&mgr))
+                    .await?;
+            Ok(Self {
+                addr,
+                token,
+                mgr,
+                path,
+                client: reqwest::Client::new(),
+            })
+        }
+
+        async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+            let url = format!("http://{}/v1/{path}", self.addr);
+            let response = self.client.get(url).send().await?.error_for_status()?;
+            Ok(response.json().await?)
+        }
+
+        /// stage `document` and return the candidate
+        async fn stage(&self, document: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+            let staged: serde_json::Value = self
+                .client
+                .put(format!("http://{}/v1/config", self.addr))
+                .json(&serde_json::json!({ "document": document }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let id = staged["operation_id"].as_str().context("operation_id")?;
+            self.get(&format!("config/candidates/{id}")).await
+        }
+
+        async fn activate(&self, id: &str) -> anyhow::Result<reqwest::Response> {
+            Ok(self
+                .client
+                .post(format!("http://{}/v1/actions/activate-config", self.addr))
+                .json(&serde_json::json!({ "candidate_id": id }))
+                .send()
+                .await?)
+        }
+
+        fn file(&self) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&std::fs::read(&self.path)?)?)
+        }
+    }
+
+    impl Drop for ConfigApi {
+        fn drop(&mut self) {
+            self.token.cancel();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// What `GET /v1/config` returns can be changed and sent back: the redacted
+    /// key stays the current one, and is in no candidate.
+    #[tokio::test]
+    async fn redacted_tsig_keys_are_kept() -> anyhow::Result<()> {
+        let api = ConfigApi::new().await?;
+        let mut document = api.get("config").await?["document"].clone();
+        let keys = "/v4/ddns/tsig_keys";
+        let redacted = serde_json::json!("**REDACTED**");
+        assert_eq!(document.pointer(keys).unwrap()["key.foo"]["data"], redacted);
+        document["v4"]["chaddr_only"] = true.into();
+        document["v4"]["ddns"]["tsig_keys"]["new"] =
+            serde_json::json!({ "algorithm": "hmac-sha384", "data": "bmV3" });
+
+        let candidate = api.stage(&document).await?;
+        assert_eq!(candidate["status"], "valid", "{candidate}");
+        assert!(!candidate.to_string().contains(ConfigApi::KEY));
+        let id = candidate["candidate_id"].as_str().context("id")?;
+        let stored = api.mgr.get_config_candidate(id).await?.context("stored")?;
+        assert!(!format!("{stored:?}").contains(ConfigApi::KEY));
+        let list = api.get("config/candidates").await?;
+        assert!(!list.to_string().contains(ConfigApi::KEY));
+
+        let activated = api.activate(id).await?;
+        assert_eq!(activated.status(), reqwest::StatusCode::ACCEPTED);
+        let file = api.file()?;
+        assert_eq!(file["v4"]["chaddr_only"], true);
+        let keys = file.pointer(keys).unwrap();
+        assert_eq!(keys["key.foo"]["data"], ConfigApi::KEY);
+        assert_eq!(keys["new"]["data"], "bmV3");
+        // still in no candidate
+        let stored = api.mgr.get_config_candidate(id).await?.context("stored")?;
+        assert_eq!(stored.status, "activated");
+        assert!(!format!("{stored:?}").contains(ConfigApi::KEY));
+        let config = api.get("config").await?;
+        assert!(!config.to_string().contains(ConfigApi::KEY));
+        Ok(())
+    }
+
+    /// Without a current key of that name there is nothing to keep.
+    #[tokio::test]
+    async fn redacted_tsig_keys_without_a_current_key_are_refused() -> anyhow::Result<()> {
+        let api = ConfigApi::new().await?;
+        let before = api.file()?;
+        let mut document = api.get("config").await?["document"].clone();
+        let keys = document
+            .pointer_mut("/v4/ddns/tsig_keys")
+            .and_then(|keys| keys.as_object_mut())
+            .context("tsig_keys")?;
+        let key = keys["key.foo"].clone();
+        keys.insert("renamed".into(), key);
+
+        let candidate = api.stage(&document).await?;
+        assert_eq!(candidate["status"], "invalid");
+        let messages = candidate["validation"].as_array().context("validation")?;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["path"], "v4.ddns.tsig_keys.renamed.data");
+        assert!(!candidate.to_string().contains(ConfigApi::KEY));
+
+        // serde also accepts a struct as a list of its fields
+        let mut list = document.clone();
+        list["v4"]["ddns"]["tsig_keys"] =
+            serde_json::json!({ "key.foo": ["hmac-sha512", "**REDACTED**"] });
+        assert_eq!(api.stage(&list).await?["status"], "invalid");
+
+        // a candidate that an earlier version took for valid
+        api.mgr
+            .upsert_config_candidate(&ip_manager::ConfigCandidateRecord {
+                candidate_id: "old".into(),
+                status: "valid".into(),
+                document: document.to_string(),
+                message: None,
+                validation: None,
+                created_at: SystemTime::now(),
+                activated_at: None,
+            })
+            .await?;
+        let refused = api.activate("old").await?;
+        assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+        let refused = refused.text().await?;
+        assert!(refused.contains("`renamed`"), "{refused}");
+        assert_eq!(api.file()?, before);
         Ok(())
     }
 

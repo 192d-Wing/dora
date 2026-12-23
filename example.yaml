@@ -133,7 +133,7 @@ v4:
                 -
                     # (optional) specifies the class name that must have been matched on
                     class: "my_class"
-                    # start of your range
+                    # start of your range. It must be in the network, and so must the end
                     start: 192.168.5.2
                     # end of your range
                     end: 192.168.5.250
@@ -497,7 +497,8 @@ v6:
                             - 2001:db8::1
                             - 2001:db8::2
             # IA_NA address pools (RFC 8415). Each range hands out non-temporary
-            # addresses between start and end (inclusive), skipping `except`.
+            # addresses between start and end (inclusive), skipping `except`. Both must
+            # be in the network.
             ranges:
                 - start: 2001:db8:1::100
                   end: 2001:db8:1::1ff

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use client_classification::PacketDetails;
 use dora_core::{
     dhcproto::{
@@ -87,6 +87,12 @@ impl TryFrom<wire::Config> for Config {
             .networks
             .into_iter()
             .map(|(subnet, net)| {
+                for range in &net.ranges {
+                    let (start, end) = (range.range.start(), range.range.end());
+                    if !subnet.contains(start) || !subnet.contains(end) {
+                        bail!("range {start}-{end} is not within its network {subnet}");
+                    }
+                }
                 let mut network = build_network(net, policies, &global_opts)?;
                 network.set_subnet(subnet);
                 // set total addr space for metrics
@@ -961,6 +967,36 @@ mod tests {
                 192, 168, 1, 1
             ])]))
         );
+    }
+
+    /// A range must be in its network, whose first and last address count too.
+    #[test]
+    fn ranges_outside_their_network_are_refused() {
+        let parse = |start: &str, end: &str| {
+            Config::new(format!(
+                "
+v4:
+    networks:
+        10.20.0.0/24:
+            ranges:
+                - {{ start: {start}, end: {end}, options: {{ values: {{}} }} }}
+"
+            ))
+        };
+        for (start, end) in [("10.20.0.100", "10.20.0.140"), ("10.20.0.0", "10.20.0.255")] {
+            parse(start, end).unwrap();
+        }
+        for (start, end) in [
+            ("10.20.0.100", "10.99.0.140"),
+            ("10.20.0.100", "10.20.1.0"),
+            ("10.19.255.255", "10.20.0.140"),
+            ("10.19.0.1", "10.21.0.1"),
+            ("10.99.0.100", "10.99.0.140"),
+        ] {
+            let err = parse(start, end).unwrap_err().to_string();
+            let expected = format!("range {start}-{end} is not within its network 10.20.0.0/24");
+            assert_eq!(err, expected);
+        }
     }
 
     #[test]
