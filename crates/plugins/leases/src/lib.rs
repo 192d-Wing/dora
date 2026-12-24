@@ -1068,6 +1068,7 @@ mod tests {
         assert_eq!(leases.cache_threshold(b"a", ip), None, "forgotten");
 
         // stored as well, with less time left
+        let stored = std::time::Instant::now();
         mgr.try_lease(ip.into(), b"a", SystemTime::now() + hour / 2, network)
             .await?;
         leases.cache_insert(b"a", ip, hour);
@@ -1078,8 +1079,8 @@ mod tests {
         // storing the lease in whole seconds doesn't shorten it
         leases.cache_insert(b"a", ip, hour / 2);
         let left = leases.cached_lease(b"a", ip).await?.context("cached")?;
-        let later = leases.cache_threshold(b"a", ip).context("cached")?;
-        assert!(left >= later, "{left:?} < {later:?}");
+        let elapsed = stored.elapsed();
+        assert!(left + elapsed >= hour / 2, "{left:?} after {elapsed:?}");
 
         // someone else's
         leases.cache_insert(b"b", ip, hour);
