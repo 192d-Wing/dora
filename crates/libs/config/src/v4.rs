@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
     ops::RangeInclusive,
+    sync::Arc,
     time::Duration,
 };
 
@@ -83,7 +84,7 @@ impl TryFrom<wire::Config> for Config {
         let global_opts = v4.options.clone().map(|o| o.get()).unwrap_or_default();
         let policies = &v4.policies;
         // transform wire::v4::Config into a more optimized format
-        let networks = v4
+        let mut networks = v4
             .networks
             .into_iter()
             .map(|(subnet, net)| {
@@ -99,7 +100,8 @@ impl TryFrom<wire::Config> for Config {
                 dora_core::metrics::TOTAL_AVAILABLE_ADDRS.set(network.total_addrs() as i64);
                 Ok((subnet, network))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<HashMap<_, _>>>()?;
+        set_nested(&mut networks);
 
         Ok(Self {
             interfaces,
@@ -267,16 +269,17 @@ impl Config {
         }
     }
 
-    /// get a `Network` with a subnet that contains the given IP
+    /// get the `Network` with a subnet that contains the given IP. Of several, that
+    /// is the one with the longest prefix, so that all servers select an address
+    /// from the same subnet (RFC 2131 §4.3.1).
     pub fn network<I: Into<Ipv4Addr>>(&self, subnet: I) -> Option<&Network> {
         let contains = subnet.into();
-        self.networks.iter().find_map(|(network_subnet, network)| {
-            if network_subnet.contains(&contains) {
-                Some(network)
-            } else {
-                None
-            }
-        })
+        self.networks
+            .iter()
+            .filter(|(subnet, _)| subnet.contains(&contains))
+            // the keys can have host bits, so two may name the same network
+            .max_by_key(|(subnet, _)| (subnet.prefix_len(), **subnet))
+            .map(|(_, network)| network)
     }
 
     /// given a list of matched classes and a range
@@ -359,6 +362,48 @@ fn fold_opts(mut acc: DhcpOptions, broader: &[&DhcpOptions]) -> DhcpOptions {
     acc
 }
 
+/// Tell each network which others are nested in it. Warns about networks of which
+/// a part is never used.
+fn set_nested(networks: &mut HashMap<Ipv4Net, Network>) {
+    let mut keys: Vec<Ipv4Net> = networks.keys().copied().collect();
+    // a network comes before those nested in it
+    keys.sort_unstable_by_key(|key| (key.trunc(), *key));
+
+    let mut nested: HashMap<Ipv4Net, Vec<Ipv4Net>> = HashMap::new();
+    // the networks around the current one, from the outside in
+    let mut outer: Vec<Ipv4Net> = Vec::new();
+    for same in keys.chunk_by(|a, b| a.trunc() == b.trunc()) {
+        let [.., used] = same else { continue };
+        let subnet = used.trunc();
+        if same.len() > 1 {
+            warn!(%subnet, %used, "network is configured more than once, only one is used");
+        }
+        while outer.pop_if(|net| !net.contains(&subnet)).is_some() {}
+        if let Some(net) = outer.last() {
+            nested.entry(*net).or_default().push(subnet);
+        }
+        outer.push(subnet);
+    }
+
+    let nested: HashMap<Ipv4Net, Arc<[Ipv4Net]>> = nested
+        .into_iter()
+        .map(|(subnet, nested)| (subnet, nested.into()))
+        .collect();
+    for (subnet, network) in networks {
+        // keys for the same network share the list
+        if let Some(nested) = nested.get(&subnet.trunc()) {
+            network.nested = nested.clone();
+        }
+        if let Some(ip) = network.first_not_owned() {
+            warn!(
+                %subnet, %ip,
+                "a range or reservation has addresses of a network nested in this one, \
+                 whose clients may not be able to renew them"
+            );
+        }
+    }
+}
+
 /// Build a [`Network`], resolving the option-inheritance chain
 /// (range/reservation > network > policy > global) for every range and
 /// reservation it contains.
@@ -424,6 +469,7 @@ fn build_network(
     Ok(Network {
         server_id,
         subnet: Default::default(), // This will be set in the calling function
+        nested: Arc::default(),     // and this
         ping_check,
         probation_period: Duration::from_secs(probation_period),
         ranges,
@@ -444,6 +490,9 @@ pub struct Network {
     server_id: Option<Ipv4Addr>,
     /// the subnet that this network owns, all ranges be within this subnet
     subnet: Ipv4Net,
+    /// other configured networks within `subnet`, in ascending order and without
+    /// those that are nested in one of them
+    nested: Arc<[Ipv4Net]>,
     /// A list of ranges available on the network
     ranges: Vec<NetRange>,
     /// Reserved addresses based on MAC
@@ -514,6 +563,37 @@ impl Network {
     }
     pub fn full_subnet(&self) -> Ipv4Net {
         self.subnet
+    }
+    /// Whether this is the network that `ip` belongs to, not one that is nested in
+    /// it: the same as [`Config::network`] finds.
+    pub fn owns(&self, ip: Ipv4Addr) -> bool {
+        self.subnet.contains(&ip) && self.nested_in(&(ip..=ip)).next().is_none()
+    }
+    /// The nested networks that have addresses in `addrs`
+    fn nested_in(&self, addrs: &RangeInclusive<Ipv4Addr>) -> impl Iterator<Item = &Ipv4Net> {
+        let (start, end) = (*addrs.start(), *addrs.end());
+        let first = self.nested.partition_point(|net| net.broadcast() < start);
+        self.nested
+            .iter()
+            .skip(first)
+            .take_while(move |net| net.network() <= end)
+    }
+    /// An address that a range or reservation has but that belongs to a nested
+    /// network, if there is one
+    fn first_not_owned(&self) -> Option<Ipv4Addr> {
+        let reserved = self.reserved_ips.iter().copied();
+        reserved
+            .filter(|ip| self.nested_in(&(*ip..=*ip)).next().is_some())
+            .min()
+            .or_else(|| {
+                self.ranges.iter().find_map(|range| {
+                    self.nested_in(&range.addrs).find_map(|net| {
+                        let start = net.network().max(range.start());
+                        let end = net.broadcast().min(range.end());
+                        Ipv4AddrRange::new(start, end).find(|ip| range.contains(ip))
+                    })
+                })
+            })
     }
     pub fn authoritative(&self) -> bool {
         self.authoritative
@@ -1429,5 +1509,132 @@ v4:
         msg.opts_mut()
             .insert(DhcpOption::ClientIdentifier(key.clone()));
         assert_eq!(cfg.client_id(&msg)[..], [&[0], &key[..]].concat());
+    }
+
+    /// RFC 2131 §4.3.1: the subnet of an address is the most specific network, the
+    /// same one after every start.
+    #[test]
+    fn network_is_the_most_specific_one() {
+        // a new map has a new order
+        for _ in 0..32 {
+            let cfg = Config::new(
+                "
+v4:
+    networks:
+        10.0.0.0/8: {}
+        10.0.0.0/16: {}
+        10.0.5.0/24: {}
+        10.0.5.128/25: {}
+        10.0.6.0/24: {}
+        10.0.6.5/24: {}
+",
+            )
+            .unwrap();
+            for (ip, expected) in [
+                ([10, 1, 0, 1], "10.0.0.0/8"),
+                ([10, 0, 1, 1], "10.0.0.0/16"),
+                ([10, 0, 5, 1], "10.0.5.0/24"),
+                ([10, 0, 5, 200], "10.0.5.128/25"),
+                // one network under two keys
+                ([10, 0, 6, 1], "10.0.6.5/24"),
+            ] {
+                let net = cfg.network(ip).unwrap();
+                assert_eq!(net.full_subnet().to_string(), expected);
+                for other in cfg.networks().values() {
+                    let same_prefix = other.full_subnet().trunc() == net.full_subnet().trunc();
+                    assert_eq!(other.owns(ip.into()), same_prefix, "{other:?}");
+                }
+            }
+            assert_eq!(cfg.network([11, 0, 0, 1]), None);
+        }
+    }
+
+    /// Many keys for one network share one list, which has only the networks
+    /// directly nested in it.
+    #[test]
+    fn nested_networks_are_stored_once() {
+        let net = |addr: [u8; 4], len| Ipv4Net::new(addr.into(), len).unwrap();
+        let mut networks = HashMap::new();
+        for i in 0..5_000u16 {
+            let [hi, lo] = i.to_be_bytes();
+            networks.insert(net([10, hi, lo, 1], 8), Network::default());
+            networks.insert(net([10, hi, lo, 0], 24), Network::default());
+            networks.insert(net([10, hi, lo, 9], 32), Network::default());
+        }
+        set_nested(&mut networks);
+        let first = networks[&net([10, 0, 0, 1], 8)].nested.clone();
+        assert_eq!(first.len(), 5_000);
+        assert!(first.is_sorted());
+        for (subnet, network) in &networks {
+            match subnet.prefix_len() {
+                8 => assert!(Arc::ptr_eq(&network.nested, &first)),
+                24 => assert_eq!(network.nested.len(), 1),
+                _ => assert!(network.nested.is_empty()),
+            }
+        }
+    }
+
+    /// The addresses that are warned about: configured in one network, but part of
+    /// another one that is nested in it.
+    #[test]
+    fn addresses_of_a_nested_network_are_found() {
+        let first_not_owned = |ranges: &str, reserved: &str| {
+            let cfg = Config::new(format!(
+                "
+v4:
+    networks:
+        10.0.5.0/24: {{}}
+        10.0.7.0/30: {{}}
+        10.0.0.0/16:
+            ranges: [{ranges}]
+            reservations: [{reserved}]
+"
+            ))
+            .unwrap();
+            let net = cfg.network([10, 0, 0, 1]).unwrap();
+            net.first_not_owned().map(|ip| ip.to_string())
+        };
+        let range = |start: &str, end: &str, except: &str| {
+            format!(
+                "{{ start: {start}, end: {end}, except: [{except}], options: {{ values: {{}} }} }}"
+            )
+        };
+        let reserved = |ip: &str| {
+            format!(
+                "{{ ip: {ip}, match: {{ chaddr: 'aa:bb:cc:dd:ee:ff' }}, options: {{ values: {{}} }} }}"
+            )
+        };
+        let nested = "10.0.7.0, 10.0.7.1, 10.0.7.2, 10.0.7.3";
+        for (ranges, reservations, expected) in [
+            (String::new(), String::new(), None),
+            (
+                range("10.0.1.0", "10.0.4.255", ""),
+                reserved("10.0.6.1"),
+                None,
+            ),
+            // not in this network, but not in a nested one either
+            (String::new(), reserved("10.1.5.1"), None),
+            (String::new(), reserved("10.0.5.9"), Some("10.0.5.9")),
+            (
+                range("10.0.4.0", "10.0.5.0", ""),
+                String::new(),
+                Some("10.0.5.0"),
+            ),
+            (
+                range("10.0.5.7", "10.0.5.9", ""),
+                String::new(),
+                Some("10.0.5.7"),
+            ),
+            (
+                range("10.0.6.0", "10.0.8.0", ""),
+                String::new(),
+                Some("10.0.7.0"),
+            ),
+            // the nested network is left out of the range
+            (range("10.0.6.0", "10.0.8.0", nested), String::new(), None),
+        ] {
+            let found = first_not_owned(&ranges, &reservations);
+            assert_eq!(found.as_deref(), expected, "{ranges} {reservations}");
+        }
     }
 }

@@ -126,6 +126,14 @@ network has none, until that lease ends or is released. For machines that boot f
 the network, reserve on `chaddr` without a class, or give the reservation a short
 `lease_time`. In 0.9.0 both got the reserved address.
 
+### Nested networks
+
+If networks are nested, such as 10.0.0.0/16 and 10.0.5.0/24, an address belongs to
+the one with the longest prefix, on every server and after every start. A reservation
+made through the management API applies only there. If one network is configured
+twice, as 10.0.5.0/24 and 10.0.5.1/24, the higher address is used and dora logs a
+warning.
+
 ### Known deviations
 
 #### Broadcast flag forced on DHCPREQUEST replies (§4.3.1)
@@ -145,6 +153,16 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
   renewal (REBINDING) of its old address is not told that it is wrong.
 - A returning client whose lease has expired is not given preference for its
   previous address unless it asks for it.
+
+#### Nested networks
+
+- A range or a reservation in the config of the outer network can have addresses that
+  belong to a nested one. dora warns about it at the start. A renewal that reaches
+  dora without a relay agent then goes to the nested network, which refuses or ignores
+  it, or renews the address with its own options. Exclude those addresses from the
+  range with `except`, and move the reservations to the nested network.
+- INIT-REBOOT on the outer network for an address of the nested one: no reply instead
+  of a NAK.
 
 #### Fields and options of replies
 
@@ -293,6 +311,15 @@ could get addresses of that network.
   conforming clients, except that option 12 makes dora accept unicast messages.
 - The limits of the timer options 32, 82 and 83 are not checked.
 - With an infinite preferred lifetime, T1 and T2 are finite.
+
+#### Options from the config
+
+- A value that doesn't fit the format of its option is left out with a warning, or
+  sent as far as it could be read, and the config still loads. Options whose format
+  dora doesn't know are sent unchecked.
+- Vendor Class (16) and Vendor-specific Information (17) are sent exactly as
+  configured. dora checks only that they start with an enterprise number, and warns if
+  the items of a Vendor Class don't add up.
 
 #### Addresses and transport
 

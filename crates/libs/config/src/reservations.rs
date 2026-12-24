@@ -384,14 +384,14 @@ impl RuntimeReservations {
         mac.and_then(|mac| inner.reserved_macs.get(&mac))
             .into_iter()
             .chain(inner.reserved_opts.search(opts))
-            .find(|res| net.full_subnet().contains(&res.ip()) && res.match_class(classes))
+            .find(|res| net.owns(res.ip()) && res.match_class(classes))
             .map(|res| net.resolve_reserved(res.clone()))
     }
 
     /// The reservation of the v4 address `ip`, whoever it is for, with what it
     /// inherits from its network `net`.
     pub fn reserved_v4(&self, net: &Network, ip: Ipv4Addr) -> Option<Reserved> {
-        if !net.full_subnet().contains(&ip) {
+        if !net.owns(ip) {
             return None;
         }
         let inner = self.inner.read();
@@ -897,6 +897,30 @@ mod tests {
                 store.insert(v4_opt("10.0.1.53", same), false),
                 Err(ReservationError::MatchExists)
             );
+        }
+    }
+
+    /// An address in a nested network is not on the link of the outer one
+    #[test]
+    fn runtime_reservation_in_a_nested_network() {
+        let cfg = crate::v4::Config::new(
+            "
+v4:
+    networks:
+        10.0.0.0/16: {}
+        10.0.5.0/24: {}
+",
+        )
+        .unwrap();
+        let store = RuntimeReservations::new();
+        let mac = MacAddr::new(1, 2, 3, 4, 5, 6);
+        let ip = Ipv4Addr::new(10, 0, 5, 50);
+        store.insert(v4_mac("10.0.5.50", mac), false).unwrap();
+        for (link, found) in [([10, 0, 5, 1], true), ([10, 0, 1, 1], false)] {
+            let net = cfg.network(link).unwrap();
+            let res = store.lookup_v4(net, Some(mac), &DhcpOptions::new(), None);
+            assert_eq!(res.map(|res| res.ip()), found.then_some(ip));
+            assert_eq!(store.reserved_v4(net, ip).is_some(), found);
         }
     }
 }
