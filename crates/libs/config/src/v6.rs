@@ -681,6 +681,17 @@ fn differs_each_time(server_id: &ServerDuidInfo) -> bool {
     }
 }
 
+/// The server identifier must not change (RFC 8415 §11).
+fn warn_if_differs_each_time(server_id: &ServerDuidInfo) {
+    if differs_each_time(server_id) {
+        warn!(
+            "the server identifier changes at every start, and Renew and Release \
+             messages get no answer after that: with `persist: false`, \
+             `server_id` needs a `time` (LLT) or `identifier` (EN)"
+        );
+    }
+}
+
 /// Generate a server DUID. It is kept from then on, whatever happens to the
 /// interfaces.
 fn generate_duid(interfaces: &[NetworkInterface]) -> Result<Duid> {
@@ -772,14 +783,7 @@ impl TryFrom<wire::v6::Config> for Config {
                     Path::new(&server_id.path)
                 };
                 if !server_id.persist {
-                    // it must not change (RFC 8415 §11)
-                    if differs_each_time(&server_id.info) {
-                        warn!(
-                            "the server identifier changes at every start, and Renew and Release \
-                             messages get no answer after that: with `persist: false`, \
-                             `server_id` needs a `time` (LLT) or `identifier` (EN)"
-                        );
-                    }
+                    warn_if_differs_each_time(&server_id.info);
                     generate_duid_from_config(&server_id.info, link_local.ip())
                         .context("can not generate duid from config")?
                 } else if !server_id_path.exists() {

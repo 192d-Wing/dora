@@ -597,12 +597,9 @@ where
                     )
                     .await;
                 if unless_storage_failed(pinned)?.is_some() {
-                    // release a prior different binding on this link so it doesn't leak
-                    let on_link = |prev: &Ipv6Addr| network_of(networks, *prev).is_some();
-                    for prev in held_addrs(&held).filter(on_link) {
-                        if commit && prev != addr {
-                            self.ip_mgr.release_ip(IpAddr::V6(prev), id).await?;
-                        }
+                    if commit {
+                        let replaced = held_addrs(&held).filter(|prev| *prev != addr);
+                        self.release_on_link(networks, replaced, id).await?;
                     }
                     return Ok(Some((addr, preferred, valid, network)));
                 }
@@ -654,6 +651,32 @@ where
                 return Ok(Some((existing, preferred, valid, network)));
             }
         }
+        self.allocate_from_ranges(networks, id, state).await
+    }
+
+    /// Release addresses the client no longer needs, so that they don't leak. Those
+    /// of other links stay.
+    async fn release_on_link(
+        &self,
+        networks: &[&Network],
+        addrs: impl Iterator<Item = Ipv6Addr>,
+        id: &[u8],
+    ) -> Result<()> {
+        for addr in addrs {
+            if network_of(networks, addr).is_some() {
+                self.ip_mgr.release_ip(IpAddr::V6(addr), id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first available address of the networks' ranges, for [`Self::allocate`].
+    async fn allocate_from_ranges<'a>(
+        &self,
+        networks: &[&'a Network],
+        id: &[u8],
+        state: IpState,
+    ) -> Result<Option<(Ipv6Addr, Duration, Duration, &'a Network)>> {
         for &network in networks {
             for range in network.ranges() {
                 let (preferred, valid) = range_lifetimes(range);
