@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- If DHCPv4 networks are nested, such as 10.0.0.0/16 and 10.0.5.0/24, an address
+  always belongs to the most specific one, as it does for DHCPv6. It used to be a
+  random one, which could change at every start. Clients that hold an address of the
+  wrong network keep it as long as they renew it directly with dora, and get one of
+  the right network when they start over, for example after a reboot. dora warns at the
+  start if the outer network has ranges or reservations in the nested one: exclude
+  those addresses from the range with `except`, and move the reservations to the
+  nested network.
+- A DHCPv6 option with an invalid value is left out, or sent as far as it could be
+  read, with a warning. It used to take other options with it, without a warning, so
+  options that were missing can now appear in replies.
+
+### Fixed
+
+- Activating a config that was edited in the web UI, or made from `GET /v1/config`,
+  no longer damages the DHCPv6 options 16, 17 and 61, DHCPv4 options of more than 255
+  bytes, the DHCPv4 options 81, 120 and 151, and text that isn't UTF-8.
+- The same DHCPv4 options reach the client undamaged if they are in a reservation made
+  through the management API.
+- DHCPv6 Vendor Class (option 16) is sent with the right length. Clients could not
+  read the options after it.
+- DHCPv6 Vendor-specific Information (option 17) is sent as configured. Some vendor
+  settings in it were changed or missing.
+
+### Upgrading from 0.11.0
+
+- dora can't repair option values that were already damaged. If you activated a config
+  from the web UI or from `GET /v1/config`, check the options listed above and enter
+  them again. Do the same for reservations made through the management API that have one
+  of these DHCPv4 options.
+
 ## [0.11.0] - 2026-12-23
 
 ### Changed

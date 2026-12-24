@@ -1685,7 +1685,7 @@ mod handlers {
                         return Ok(None);
                     }
                 };
-                if let Some(net) = cfg.v4().network(netv4) {
+                if let Some(net) = lease_network_v4(&cfg, ip, netv4) {
                     Ok(match lease {
                         S::Leased(_) => Some((net, LeaseState::Leased(lease_info))),
                         S::Probated(_) => Some((net, LeaseState::Probated(lease_info))),
@@ -1912,6 +1912,21 @@ mod handlers {
         pub(crate) sort: Option<String>,
     }
 
+    /// The network of a lease, found by its address: networks nested in each other
+    /// can start at the same one. If the address is in none any more, it is the one
+    /// for the network address stored with the lease.
+    fn lease_network_v4(
+        cfg: &DhcpConfig,
+        ip: std::net::IpAddr,
+        stored: std::net::Ipv4Addr,
+    ) -> Option<&config::v4::Network> {
+        let by_ip = match ip {
+            std::net::IpAddr::V4(ip) => cfg.v4().network(ip),
+            std::net::IpAddr::V6(_) => None,
+        };
+        by_ip.or_else(|| cfg.v4().network(stored))
+    }
+
     fn v4_lease_from_state(
         cfg: &DhcpConfig,
         lease: ip_manager::State,
@@ -1921,9 +1936,7 @@ mod handlers {
             return Ok(None);
         };
         let network = match info.network() {
-            std::net::IpAddr::V4(network) => cfg
-                .v4()
-                .network(network)
+            std::net::IpAddr::V4(network) => lease_network_v4(cfg, ip.into(), network)
                 .map(|network| network.full_subnet().to_string())
                 .unwrap_or_else(|| network.to_string()),
             std::net::IpAddr::V6(network) => network.to_string(),
@@ -4684,6 +4697,63 @@ v4:
                 .is_some_and(|items| items.is_empty())
         );
 
+        token.cancel();
+        Ok(())
+    }
+
+    /// Leases are listed under the network their own address is in.
+    #[tokio::test]
+    async fn v4_leases_of_nested_networks() -> anyhow::Result<()> {
+        use ip_manager::{IpState, Storage};
+
+        let store = new_test_store().await?;
+        let expires_at = SystemTime::now() + Duration::from_secs(600);
+        for (id, ip, network) in [
+            (1, "10.0.0.7", "10.0.0.0"),
+            (2, "10.0.200.7", "10.0.0.0"),
+            // the address is in no network any more, but the stored one is
+            (3, "10.9.0.7", "10.0.0.0"),
+        ] {
+            let (ip, network) = (ip.parse()?, network.parse()?);
+            store
+                .insert(ip, network, &[id], expires_at, Some(IpState::Lease))
+                .await?;
+        }
+        let cfg = "v4: { networks: { 10.0.0.0/16: {}, 10.0.0.0/24: {} } }";
+        let (addr, token) = spawn_test_api_with_store(
+            Health::Good,
+            ApiAuth::disabled(),
+            Arc::new(DhcpConfig::parse_str(cfg)?),
+            Arc::new(IpManager::new(store.clone())?),
+        )
+        .await?;
+        let get = async |path: &str| -> anyhow::Result<serde_json::Value> {
+            let response = reqwest::get(format!("http://{addr}/v1/{path}")).await?;
+            Ok(response.error_for_status()?.json().await?)
+        };
+
+        let body = get("leases/v4?sort=ip").await?;
+        let networks: Vec<_> = body["items"]
+            .as_array()
+            .context("items")?
+            .iter()
+            .map(|lease| lease["network"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(networks, ["10.0.0.0/24", "10.0.0.0/16", "10.0.0.0/24"]);
+
+        let body = get("leases").await?;
+        for (network, count) in [("10.0.0.0/24", 2), ("10.0.0.0/16", 1)] {
+            let ips = body["networks"][network]["ips"].as_array();
+            assert_eq!(ips.map(Vec::len), Some(count), "{body}");
+        }
+
+        // neither the address nor the stored network is configured
+        let gone = ("172.16.0.7".parse()?, "172.16.0.0".parse()?);
+        store
+            .insert(gone.0, gone.1, &[4], expires_at, Some(IpState::Lease))
+            .await?;
+        let body = get("leases/v4?ip=172.16.0.7").await?;
+        assert_eq!(body["items"][0]["network"], "172.16.0.0");
         token.cancel();
         Ok(())
     }

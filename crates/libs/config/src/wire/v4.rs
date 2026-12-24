@@ -536,9 +536,9 @@ fn write_opt(enc: &mut Encoder<'_>, code: u8, opt: Opt) -> anyhow::Result<()> {
     Ok(())
 }
 
-// NOTE: this will be used in tests, so a complete mapping of different
-// opt types is not necessary. Using B64, everything will still be decoded
-// to it's proper type
+// NOTE: GET /v1/config returns this and API reservations are stored with it, so
+// every option must read back as the same one. Those without a readable form are
+// written as hex.
 impl Serialize for Opts {
     fn serialize<S>(&self, ser: S) -> Result<S::Ok, S::Error>
     where
@@ -611,32 +611,60 @@ fn to_opt(code: &OptionCode, opt: &DhcpOption) -> Option<(u8, Opt)> {
         | O::NetBiosScope(s)
         | O::Message(s) => Some((
             (*code).into(),
-            Opt::Str(MaybeList::Val(String::from_utf8_lossy(s).into_owned())),
+            match std::str::from_utf8(s) {
+                Ok(s) => Opt::Str(MaybeList::Val(s.to_owned())),
+                Err(_) => Opt::Hex(hex::encode(s)),
+            },
         )),
         O::BootFileSize(num)
         | O::MaxDatagramSize(num)
         | O::InterfaceMtu(num)
         | O::MaxMessageSize(num) => Some(((*code).into(), Opt::U16(MaybeList::Val(*num)))),
         O::Unknown(opt) => Some(((*code).into(), Opt::Hex(hex::encode(opt.data())))),
+        _ => match option_data(opt) {
+            Ok(data) => Some(((*code).into(), Opt::Hex(hex::encode(data)))),
+            Err(err) => {
+                warn!(?err);
+                None
+            }
+        },
+    }
+}
+
+/// The data of an option in the form that usg-dhcproto decodes
+fn option_data(opt: &DhcpOption) -> anyhow::Result<Vec<u8>> {
+    use dora_core::dhcproto::v4::{DhcpOption as O, SipServers};
+    let mut data = Vec::new();
+    match opt {
+        // these three are encoded in a way that does not decode to the same option:
+        // an ASCII name, pointers that are off by one, a length that overflows
+        O::ClientFQDN(fqdn) => {
+            data.extend([fqdn.flags().into(), fqdn.r1(), fqdn.r2()]);
+            data.extend(fqdn.domain().to_bytes()?);
+        }
+        O::SipServers(SipServers::DomainNames(names)) => {
+            data.push(0);
+            for name in names {
+                data.extend(name.to_bytes()?);
+            }
+        }
+        O::BulkLeaseQueryStatusCode(status, msg) => {
+            data.push((*status).into());
+            data.extend(msg.as_bytes());
+        }
         _ => {
-            // the data includes the code & len, let's slice that off
-            match opt.to_vec() {
-                Ok(buf) => Some((
-                    (*code).into(),
-                    Opt::Hex(if buf.is_empty() {
-                        "".into()
-                    } else {
-                        // [code: u8][len: u8][data...]
-                        hex::encode(&buf[2..])
-                    }),
-                )),
-                Err(err) => {
-                    warn!(?err);
-                    None
-                }
+            // [code: u8][len: u8][data...], and that again for each further part of
+            // an option with more than 255 bytes (RFC 3396 §5)
+            let buf = opt.to_vec()?;
+            let mut rest = &buf[..];
+            while let [_code, len, tail @ ..] = rest {
+                let (part, tail) = tail.split_at(tail.len().min(usize::from(*len)));
+                data.extend_from_slice(part);
+                rest = tail;
             }
         }
     }
+    Ok(data)
 }
 
 pub mod ddns {
@@ -1208,5 +1236,95 @@ mod tests {
         println!("{opts:?}");
         println!("{vendor:?}");
         // TODO: add test for sub-opts in vendor extensions
+    }
+
+    fn load(code: u8, data: &[u8]) -> Opts {
+        let opt = serde_json::json!({ "type": "hex", "value": hex::encode(data) });
+        serde_json::from_value(serde_json::json!({ code.to_string(): opt })).unwrap()
+    }
+
+    /// Every type of option reads back as the same one, also if it is longer than
+    /// 255 bytes (RFC 3396) or has text that isn't UTF-8.
+    #[test]
+    fn options_read_back_the_same() {
+        let route = [&[24, 10, 1, 2][..], &[10, 0, 0, 1]].concat();
+        let names = b"\x03www\x07Example\x03com\0\x04mail\x07Example\x03com\0";
+        let values = [
+            vec![],
+            vec![1],
+            vec![1, 0],
+            vec![1, 0, 2],
+            vec![1, 2, 3, 4],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            b"text \"quoted\" \n\x01".to_vec(),
+            // longer than an option can be, as text, addresses, routes and names
+            b"text".repeat(75),
+            vec![255; 300],
+            vec![10; 280],
+            route.repeat(40),
+            names.repeat(12),
+            // the encoding and SIP servers (RFC 3361)
+            [&[0][..], names].concat(),
+            [&[0][..], &names.repeat(12)].concat(),
+            [&[1][..], &[10; 280]].concat(),
+            // the flags and a name, in both encodings (RFC 4702)
+            b"\0\0\0\x04Host\x07example\0".to_vec(),
+            b"\x04\0\0\x04Host\x07example\0".to_vec(),
+            // relay agent sub-options
+            [&[1, 200][..], &[7; 200], &[2, 200], &[8; 200], &[9, 1, 0]].concat(),
+        ];
+        // Rapid Commit has no data, and an option without data can't be configured
+        for code in (1..=254).filter(|code| *code != 80) {
+            let mut held = 0;
+            for data in &values {
+                // the decoder has debug assertions on the length of these
+                let len_is_valid = match code {
+                    81 => data.len() >= 3,
+                    94 => data.len() == 3,
+                    152..=155 => data.len() == 4,
+                    _ => true,
+                };
+                if !len_is_valid {
+                    continue;
+                }
+                let opts = load(code, data);
+                let Some((_, opt)) = opts.0.iter().next() else {
+                    continue;
+                };
+                // an invalid value can leave an option of which nothing is sent
+                if option_data(opt).unwrap().is_empty() {
+                    continue;
+                }
+                held += 1;
+                let json = serde_json::to_string(&opts).unwrap();
+                assert_eq!(serde_json::from_str::<Opts>(&json).unwrap(), opts, "{json}");
+                let yaml = yaml_serde::to_string(&opts).unwrap();
+                assert_eq!(yaml_serde::from_str::<Opts>(&yaml).unwrap(), opts, "{yaml}");
+            }
+            assert!(held > 0, "no value for option {code}");
+        }
+    }
+
+    /// The parts of a long option are joined, with nothing between them.
+    #[test]
+    fn long_option_is_written_whole() {
+        let data: Vec<u8> = (0..=255).cycle().take(600).collect();
+        for code in [43, 60, 125, 224] {
+            let value = serde_json::to_value(load(code, &data)).unwrap();
+            assert_eq!(value[code.to_string()]["value"], hex::encode(&data));
+        }
+    }
+
+    #[test]
+    fn text_is_written_as_hex_if_it_is_not_utf8() {
+        let value = |data: &[u8]| serde_json::to_value(load(12, data)).unwrap()["12"].clone();
+        assert_eq!(
+            value(b"host"),
+            serde_json::json!({ "type": "str", "value": "host" })
+        );
+        assert_eq!(
+            value(b"h\xf6st"),
+            serde_json::json!({ "type": "hex", "value": "68f67374" })
+        );
     }
 }

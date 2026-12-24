@@ -216,7 +216,7 @@ where
         .transpose()
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub(crate) enum MaybeList<T> {
     Val(T),

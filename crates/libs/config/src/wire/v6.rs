@@ -2,7 +2,7 @@ use base64::Engine;
 use dora_core::{
     dhcproto::{
         Decodable, Decoder, Encodable, Encoder,
-        v6::{DhcpOption, DhcpOptions, EncodeResult, NtpSuboption, OptionCode},
+        v6::{DhcpOption, DhcpOptions, EncodeResult, NtpSuboption, OptionCode, UnknownOption},
     },
     hickory_proto::{
         rr::Name,
@@ -202,7 +202,7 @@ pub struct Opts(pub DhcpOptions);
 /// this type is only used as an intermediate representation
 /// Opts are received as essentially a HashMap<u8, Opt>
 /// and transformed into DhcpOptions
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 enum Opt {
     Ip(MaybeList<Ipv6Addr>),
@@ -229,17 +229,79 @@ impl<'de> serde::Deserialize<'de> for Opts {
     {
         // decode what was on the wire to a map
         let map: HashMap<u16, Opt> = Deserialize::deserialize(de)?;
-        // we'll encode the map to buf so we can use DhcpOptions::decode
-        let mut buf = vec![];
-        let mut enc = Encoder::new(&mut buf);
+        // encode and decode each option on its own: DhcpOptions::decode stops at
+        // the first one it can't decode, and drops those after it
+        let mut opts = DhcpOptions::new();
         for (code, opt) in map {
-            write_opt(&mut enc, code, opt).map_err(de::Error::custom)?;
+            let mut buf = vec![];
+            write_opt(&mut Encoder::new(&mut buf), code, opt).map_err(de::Error::custom)?;
+            if let Some(opt) = read_opt(code.into(), &buf) {
+                opts.insert(opt);
+            }
         }
-
-        // buffer now has binary data for DhcpOptions -- decode it
-        let opts = DhcpOptions::decode(&mut Decoder::new(&buf)).map_err(de::Error::custom)?;
         Ok(Self(opts))
     }
+}
+
+/// Decode an option written by [`write_opt`]. One that can't be sent is left out
+/// with a warning, so that the rest of the config still loads.
+fn read_opt(code: OptionCode, buf: &[u8]) -> Option<DhcpOption> {
+    let data = buf.get(4..).unwrap_or_default();
+    if u16::try_from(data.len()).is_err() {
+        warn!(code = code.0, "DHCPv6 option is too long, leaving it out");
+        return None;
+    }
+    // Only the vendor knows what is in these (RFC 8415 §21.16, §21.17), so keep
+    // the bytes. usg-dhcproto writes a wrong length for the first, and takes the
+    // vendor's sub-options in the second for DHCPv6 options.
+    if matches!(code, OptionCode::VendorClass | OptionCode::VendorOpts) {
+        let Some((_enterprise_number, rest)) = data.split_at_checked(4) else {
+            warn!(
+                code = code.0,
+                "DHCPv6 option has no enterprise number, leaving it out"
+            );
+            return None;
+        };
+        if code == OptionCode::VendorClass && !is_vendor_class_data(rest) {
+            warn!(
+                code = code.0,
+                "DHCPv6 option is not a list of items that each start with a 2-byte length, sending it as it is"
+            );
+        }
+        return Some(DhcpOption::Unknown(UnknownOption::new(code, data.to_vec())));
+    }
+    match DhcpOption::decode(&mut Decoder::new(buf)) {
+        Ok(opt) => {
+            if !option_data(&opt).is_ok_and(|read| read == data) {
+                warn!(
+                    code = code.0,
+                    "DHCPv6 option has an invalid value, only a part of it is used"
+                );
+            }
+            Some(opt)
+        }
+        Err(err) => {
+            warn!(
+                code = code.0,
+                ?err,
+                "DHCPv6 option has an invalid value, leaving it out"
+            );
+            None
+        }
+    }
+}
+
+/// Whether `data` is a sequence of items, each a 2-byte length and that many bytes
+/// (RFC 8415 §21.16).
+fn is_vendor_class_data(mut data: &[u8]) -> bool {
+    while let [hi, lo, rest @ ..] = data {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        let Some((_, rest)) = rest.split_at_checked(len) else {
+            return false;
+        };
+        data = rest;
+    }
+    data.is_empty()
 }
 
 fn encode_opt<'a, T, F>(data: &[T], f: F, e: &mut Encoder<'a>) -> EncodeResult<()>
@@ -294,7 +356,9 @@ fn write_opt(enc: &mut Encoder<'_>, code: u16, opt: Opt) -> anyhow::Result<()> {
             enc.write_slice(s.as_bytes())?;
         }
         Opt::Str(MaybeList::List(list)) => {
-            encode_opt(&list, |n, e| e.write_slice(n.as_bytes()), enc)?;
+            let s = list.concat();
+            enc.write_u16(s.len() as u16)?;
+            enc.write_slice(s.as_bytes())?;
         }
         Opt::Domain(MaybeList::Val(domain)) => {
             let mut buf = Vec::new();
@@ -362,9 +426,9 @@ fn write_opt(enc: &mut Encoder<'_>, code: u16, opt: Opt) -> anyhow::Result<()> {
     Ok(())
 }
 
-// NOTE: this will be used in tests, so a complete mapping of different
-// opt types is not necessary. Using B64, everything will still be decoded
-// to it's proper type
+// NOTE: GET /v1/config returns this, and it is loaded again when it is staged, so
+// every option must read back as the same one. Those without a readable form are
+// written as hex.
 impl Serialize for Opts {
     fn serialize<S>(&self, ser: S) -> Result<S::Ok, S::Error>
     where
@@ -379,20 +443,54 @@ impl Serialize for Opts {
     }
 }
 
+/// The data of an option as it is sent. Domain names are not compressed (RFC 8415
+/// §10), which usg-dhcproto does.
+fn option_data(opt: &DhcpOption) -> anyhow::Result<Vec<u8>> {
+    if let DhcpOption::DomainSearchList(names) = opt {
+        let mut data = Vec::new();
+        let mut name_encoder = BinEncoder::new(&mut data);
+        name_encoder.set_name_encoding(NameEncoding::Uncompressed);
+        for name in names {
+            name.emit(&mut name_encoder)?;
+        }
+        return Ok(data);
+    }
+    // [code: u16][len: u16][data...] (RFC 8415 §21.1)
+    Ok(opt.to_vec()?.into_iter().skip(4).collect())
+}
+
 fn decode_opt(opt: &DhcpOption) -> Option<(u16, Opt)> {
+    let code = OptionCode::from(opt).into();
+    let data = match option_data(opt) {
+        Ok(data) => data,
+        Err(err) => {
+            warn!(?err);
+            return None;
+        }
+    };
+    // not every name reads back as the same bytes, for example
+    let reads_back = |opt: &Opt| {
+        let mut buf = Vec::new();
+        write_opt(&mut Encoder::new(&mut buf), code, opt.clone()).is_ok()
+            && buf.get(4..) == Some(&data[..])
+    };
+    let opt = readable_opt(opt)
+        .filter(reads_back)
+        .unwrap_or_else(|| Opt::Hex(hex::encode(&data)));
+    Some((code, opt))
+}
+
+/// The readable form of an option, if it has one
+fn readable_opt(opt: &DhcpOption) -> Option<Opt> {
     use dora_core::dhcproto::v6::DhcpOption::*;
-    let code: OptionCode = opt.into();
     match opt {
         // inspiration: https://kea.readthedocs.io/en/kea-2.2.0/arm/dhcp6-srv.html?highlight=router%20advertisement#dhcp6-std-options-list
-        Preference(n) => Some((code.into(), Opt::U8(MaybeList::Val(*n)))),
-        ServerUnicast(ip) => Some((code.into(), Opt::Ip(MaybeList::Val(*ip)))),
-        DomainNameServers(addrs) => Some((code.into(), Opt::Ip(MaybeList::List(addrs.clone())))),
-        DomainSearchList(names) => Some((
-            code.into(),
-            Opt::Domain(MaybeList::List(
-                names.iter().map(|n| n.to_string()).collect(),
-            )),
-        )),
+        Preference(n) => Some(Opt::U8(MaybeList::Val(*n))),
+        ServerUnicast(ip) => Some(Opt::Ip(MaybeList::Val(*ip))),
+        DomainNameServers(addrs) => Some(Opt::Ip(MaybeList::List(addrs.clone()))),
+        DomainSearchList(names) => Some(Opt::Domain(MaybeList::List(
+            names.iter().map(|n| n.to_string()).collect(),
+        ))),
         NtpServer(subopts) => {
             let mut fqdns = Vec::new();
             let mut addrs = Vec::new();
@@ -404,42 +502,13 @@ fn decode_opt(opt: &DhcpOption) -> Option<(u16, Opt)> {
                     }
                 }
             }
-            if !fqdns.is_empty() && addrs.is_empty() {
-                Some((code.into(), Opt::NtpFqdn(MaybeList::List(fqdns))))
-            } else if !addrs.is_empty() && fqdns.is_empty() {
-                Some((code.into(), Opt::NtpAddr(MaybeList::List(addrs))))
-            } else if !subopts.is_empty() {
-                let mut buf = Vec::new();
-                let mut sub_enc = Encoder::new(&mut buf);
-                for s in subopts {
-                    if let Err(err) = s.encode(&mut sub_enc) {
-                        warn!(?err, "failed to encode NTP suboption");
-                        return None;
-                    }
-                }
-                Some((code.into(), Opt::Hex(hex::encode(&buf))))
-            } else {
-                None
+            match (fqdns.is_empty(), addrs.is_empty()) {
+                (false, true) => Some(Opt::NtpFqdn(MaybeList::List(fqdns))),
+                (true, false) => Some(Opt::NtpAddr(MaybeList::List(addrs))),
+                _ => None,
             }
         }
-        Unknown(opt) => Some((code.into(), Opt::Hex(hex::encode(opt.data())))),
-        _ => {
-            // the data includes the code value, let's slice that off
-            match opt.to_vec() {
-                Ok(buf) => Some((
-                    code.into(),
-                    Opt::Hex(if buf.is_empty() {
-                        "".into()
-                    } else {
-                        hex::encode(&buf[1..])
-                    }),
-                )),
-                Err(err) => {
-                    warn!(?err);
-                    None
-                }
-            }
-        }
+        _ => None,
     }
 }
 
@@ -467,5 +536,120 @@ mod tests {
             ],
             &buf[..]
         );
+    }
+
+    fn load(options: serde_json::Value) -> Opts {
+        serde_json::from_value(options).unwrap()
+    }
+
+    fn hex_opt(data: &[u8]) -> serde_json::Value {
+        serde_json::json!({ "type": "hex", "value": hex::encode(data) })
+    }
+
+    /// Every type of option reads back as the same one.
+    #[test]
+    fn options_read_back_the_same() {
+        let addr = Ipv6Addr::LOCALHOST.octets();
+        let name = b"\x04host\x07example\0";
+        let values = [
+            vec![],
+            vec![1],
+            vec![1, 2],
+            vec![0, 0, 1, 87],
+            // 16 or 17: an enterprise number and items or sub-options
+            b"\0\0\x01\x57\0\x0aHTTPClient".to_vec(),
+            b"\0\0\x7e\xd9\0\x03\0\x03abc\0\x64\0\x02de".to_vec(),
+            [&addr[..], &addr].concat(),
+            vec![7; 300],
+            // domain names, the second in a form that is not written as text
+            [&name[..], name].concat(),
+            b"\x04HOST\x03a.b\0".to_vec(),
+            // NTP servers: addresses, names, and both
+            [&[0, 1, 0, 16][..], &addr, &[0, 1, 0, 16], &addr].concat(),
+            [&[0, 3, 0, 14][..], name].concat(),
+            [&[0, 1, 0, 16][..], &addr, &[0, 3, 0, 14], name].concat(),
+        ];
+        for code in 0..=150u16 {
+            let mut held = 0;
+            for data in &values {
+                let opts = load(serde_json::json!({ code.to_string(): hex_opt(data) }));
+                held += opts.0.iter().count();
+                let json = serde_json::to_string(&opts).unwrap();
+                assert_eq!(serde_json::from_str::<Opts>(&json).unwrap(), opts, "{json}");
+                let yaml = yaml_serde::to_string(&opts).unwrap();
+                assert_eq!(yaml_serde::from_str::<Opts>(&yaml).unwrap(), opts, "{yaml}");
+            }
+            assert!(held > 0, "no value for option {code}");
+        }
+    }
+
+    /// What is configured for options 16 and 17 is sent byte for byte, and so are
+    /// the options after it (RFC 8415 §21.16, §21.17).
+    #[test]
+    fn vendor_options_are_sent_as_configured() {
+        for (code, data) in [
+            (16, &b"\0\0\x01\x57\0\x0aHTTPClient"[..]),
+            (16, b"\0\0\x01\x57\0\x01a\0\0\0\x02bc"),
+            (16, b"\0\0\x01\x57"),
+            // the length of the item is missing: sent, with a warning
+            (16, b"\0\0\x01\x57HTTPClient"),
+            // vendor codes that DHCPv6 has as well, with other content
+            (17, b"\0\0\x7e\xd9\0\x03\0\x03abc\0\x64\0\x02de"),
+            (17, b"\0\0\x7e\xd9\0\x0e\0\x03abc\0\x64\0\x02de"),
+            (17, b"\0\0\x7e\xd9\0\x07\0\x04\0\0\0\x01"),
+        ] {
+            let opts = load(serde_json::json!({
+                code.to_string(): hex_opt(data),
+                "23": { "type": "ip", "value": "::1" },
+            }));
+            assert!(opts.0.get(OptionCode::from(code)).is_some());
+            let mut expected = vec![0, code as u8, 0, data.len() as u8];
+            expected.extend(data);
+            expected.extend([0, 23, 0, 16]);
+            expected.extend(Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(opts.0.to_vec().unwrap(), expected);
+            // and this is what GET /v1/config returns
+            let value = serde_json::to_value(&opts).unwrap();
+            assert_eq!(value[code.to_string()], hex_opt(data));
+        }
+    }
+
+    /// An option that can't be decoded doesn't take the others with it.
+    #[test]
+    fn invalid_option_is_left_out_alone() {
+        let too_long = vec![0; 65_536];
+        for (code, data) in [
+            (16, &b"\0\0\x01"[..]),
+            (17, b""),
+            (23, b"\0\0\0\x01"),
+            (13, b"\0"),
+            (200, &too_long),
+        ] {
+            let opts = load(serde_json::json!({
+                code.to_string(): hex_opt(data),
+                "7": { "type": "u8", "value": 9 },
+                "24": { "type": "domain", "value": "example.com" },
+                "59": { "type": "str", "value": ["http://", "host"] },
+            }));
+            let codes: Vec<u16> = opts.0.iter().map(|opt| OptionCode::from(opt).0).collect();
+            assert_eq!(codes, [7, 24, 59], "{code}");
+            assert_eq!(
+                opts.0.get(OptionCode::OptBootfileUrl),
+                Some(&DhcpOption::Unknown(UnknownOption::new(
+                    OptionCode::OptBootfileUrl,
+                    b"http://host".to_vec()
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_class_items_must_add_up() {
+        for data in [&b""[..], b"\0\0", b"\0\x01a", b"\0\x01a\0\x02bc"] {
+            assert!(is_vendor_class_data(data), "{data:?}");
+        }
+        for data in [&b"\0"[..], b"\0\x01", b"\0\x01ab", b"HTTPClient"] {
+            assert!(!is_vendor_class_data(data), "{data:?}");
+        }
     }
 }
