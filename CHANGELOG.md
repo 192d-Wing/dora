@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
 ### Changed
 
 - If DHCPv4 networks are nested, such as 10.0.0.0/16 and 10.0.5.0/24, an address
@@ -20,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A DHCPv6 option with an invalid value is left out, or sent as far as it could be
   read, with a warning. It used to take other options with it, without a warning, so
   options that were missing can now appear in replies.
+- Update to `jsonschema` 0.67, and build the images with Rust 1.100.1. The web UI uses
+  React 19, TypeScript 7 and Vite 8.
 
 ### Fixed
 
@@ -603,7 +607,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/192d-Wing/dora/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/192d-Wing/dora/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/192d-Wing/dora/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/192d-Wing/dora/compare/v0.8.2...v0.9.0
