@@ -16,7 +16,8 @@ use dhcproto::{
     v6::{self, DhcpOption, MessageType, OptionCode, RelayMessage},
 };
 
-/// Guards against a malicious/looping relay chain (RFC 8415 caps hop-count at 32).
+/// Guards against a malicious/looping relay chain. More than enough: relay agents
+/// discard a message with a hop-count of HOP_COUNT_LIMIT, 8 (RFC 8415 §7.6, §19.1.2).
 const MAX_HOPS: usize = 32;
 
 /// One relay agent's addressing info, needed to rebuild the Relay-reply chain.

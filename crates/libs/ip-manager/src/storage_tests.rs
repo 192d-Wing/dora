@@ -655,7 +655,7 @@ macro_rules! storage_conformance_tests {
 
         // the reserved v6 binding is found by DUID+IAID identity, and not by the
         // v4 identity lookup
-        assert_eq!(mgr.lookup_id_v6(&[1, 1, 1]).await?, a);
+        assert_eq!(mgr.held_v6(&[1, 1, 1]).await?[0].as_ref().ip(), a);
         assert!(mgr.lookup_id(&[1, 1, 1]).await.is_err());
 
         // commit the lease (Request/Reply) and confirm it persists as Leased
@@ -851,6 +851,58 @@ macro_rules! storage_conformance_tests {
         Ok(())
     }
 
+    // only a lease of another client makes an address taken, not a failure to add
+    // one, for which the client must not get a NAK
+    #[tokio::test]
+    async fn try_lease_tells_failure_from_address_in_use() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let mut network = Network::default();
+        network.set_subnet("10.14.0.0/24".parse()?).set_authoritative(true);
+        let free = IpAddr::V4(Ipv4Addr::new(10, 14, 0, 51));
+        db.insert(RESERVED, RESERVED_NET, &[2], in_secs(60), Some(IpState::Lease)).await?;
+        db.fail_inserts_for_test().await;
+        let lease = async |ip| mgr.try_lease(ip, &[1], in_secs(60), &network).await;
+        let taken = lease(RESERVED).await;
+        assert!(matches!(taken, Err(IpError::AddrInUse(RESERVED))), "{taken:?}");
+        let failed = lease(free).await;
+        assert!(matches!(failed, Err(IpError::DbError(_))), "{failed:?}");
+        Ok(())
+    }
+
+    // a prefix that is excluded, or of another pool, is not reused, and one that
+    // can be is found among several
+    #[tokio::test]
+    async fn allocate_pd_reuses_a_prefix_of_the_pool() -> Result<()> {
+        use config::DhcpConfig;
+        let mgr = IpManager::new($new.await?)?;
+        let cfg = DhcpConfig::parse_str(
+            "
+v6:
+    server_id: { type: LL, identifier: 'fe80::1', persist: false }
+    networks:
+        2001:db8:1::/64:
+            config: { lease_time: { default: 3600 }, preferred_time: { default: 3600 } }
+            pd_pools:
+                - { prefix: '2001:db8:100::/56', delegated_len: 60, except: [ '2001:db8:100:5::/64' ] }
+",
+        )?;
+        let (_, network) = cfg.v6().get_first().unwrap();
+        let pool = &network.pd_pools()[0];
+        let subnet = IpAddr::V6(network.subnet());
+        let lease = IpState::Lease;
+        for held in ["2001:db8:99::", "2001:db8:100::", "2001:db8:100:30::"] {
+            let held = mgr.reserve_pd(held.parse()?, 60, subnet, &[1], in_secs(60), lease);
+            assert!(held.await?.is_some());
+        }
+        let got = mgr.allocate_pd(pool, subnet, &[1], in_secs(60), lease, &[]).await?;
+        assert_eq!(got, Some(("2001:db8:100:30::".parse()?, 60)));
+        // the first one of the pool contains the excluded prefix
+        let got = mgr.allocate_pd(pool, subnet, &[2], in_secs(60), lease, &[]).await?;
+        assert_eq!(got, Some(("2001:db8:100:10::".parse()?, 60)));
+        Ok(())
+    }
+
     // a storage failure says nothing about the address or the range
     #[tokio::test]
     async fn storage_failure_is_reported_as_such() -> Result<()> {
@@ -948,6 +1000,12 @@ macro_rules! storage_conformance_tests {
         }
     }
 
+    /// The address, and the length if it is a prefix, of each entry
+    fn held(states: Vec<State>) -> Vec<(IpAddr, Option<u8>)> {
+        let info = states.iter().map(State::as_ref);
+        info.map(|info| (info.ip(), info.delegated_len())).collect()
+    }
+
     /// mimics IpManager::reserve_first's two-step: try next_expired (or id
     /// match), else insert the next available address in the range.
     async fn alloc<S: Storage>(
@@ -1002,7 +1060,7 @@ macro_rules! storage_conformance_tests {
             }
             other => panic!("expected Leased, got {other:?}"),
         }
-        assert_eq!(db.get_id_v6(id).await?, Some(addr));
+        assert_eq!(held(db.held_v6(id).await?), [(addr, None)]);
 
         // a release carrying the wrong id must NOT delete another client's lease
         let wrong = db.release_ip(addr, &[0xde, 0xad]).await?;
@@ -1021,7 +1079,7 @@ macro_rules! storage_conformance_tests {
             "released address is retained as reclaimable, not leased/deleted"
         );
         assert!(
-            db.get_id_v6(id).await?.is_none(),
+            db.held_v6(id).await?.is_empty(),
             "released id no longer maps to a live lease"
         );
         Ok(())
@@ -1113,11 +1171,11 @@ macro_rules! storage_conformance_tests {
 
         assert!(matches!(db.get(v4).await?, Some(State::Leased(i)) if i.ip() == v4));
         assert!(matches!(db.get(a6).await?, Some(State::Leased(i)) if i.ip() == a6));
-        assert_eq!(db.get_id_v6(&[4, 5, 6]).await?, Some(a6));
+        assert_eq!(held(db.held_v6(&[4, 5, 6]).await?), [(a6, None)]);
         assert_eq!(db.get_id(&[1, 2, 3]).await?, Some(v4));
         // family lookups do not cross tables: v6 id absent from v4 table and vice versa
         assert_eq!(db.get_id(&[4, 5, 6]).await?, None);
-        assert_eq!(db.get_id_v6(&[1, 2, 3]).await?, None);
+        assert_eq!(db.held_v6(&[1, 2, 3]).await?, []);
 
         // select_all and count(Lease) include both families
         assert_eq!(db.select_all().await?.len(), 2);
@@ -1321,10 +1379,10 @@ macro_rules! storage_conformance_tests {
         assert_eq!(db.get_pd(addr, 64).await?.unwrap().as_ref().id(), Some(&[2u8][..]));
         // a /128 "prefix" addresses the IA_NA binding
         assert_eq!(db.get_pd(addr, 128).await?.unwrap().as_ref().id(), Some(&[1u8][..]));
-        assert_eq!(db.get_id_v6(&[1]).await?, Some(addr));
-        assert_eq!(db.get_id_v6(&[2]).await?, None, "PD rows are not IA_NA");
-        assert_eq!(db.get_id_pd(&[2]).await?, Some((addr, 64)));
-        assert_eq!(db.get_id_pd(&[1]).await?, None, "IA_NA rows are not PD");
+        assert_eq!(held(db.held_v6(&[1]).await?), [(addr, None)]);
+        assert_eq!(db.held_v6(&[2]).await?, [], "PD rows are not IA_NA");
+        assert_eq!(held(db.held_pd(&[2]).await?), [(addr, Some(64))]);
+        assert_eq!(db.held_pd(&[1]).await?, [], "IA_NA rows are not PD");
         // every way to read them tells an address from a prefix
         let len = |state: Option<State>| state.unwrap().as_ref().delegated_len();
         assert_eq!(len(db.get(addr).await?), None);
@@ -1344,6 +1402,46 @@ macro_rules! storage_conformance_tests {
         // v4 inputs are a no-op
         assert!(db.get_pd(v4("10.0.0.1"), 24).await?.is_none());
         assert!(!db.claim_pd(v4("10.0.0.1"), 24, v4("10.0.0.0"), &[1], exp, None).await?);
+        Ok(())
+    }
+
+    // a client that moved has entries on several links: all of them are found,
+    // whatever their state, but no expired ones and nobody else's
+    #[tokio::test]
+    async fn v6_entries_of_a_client_on_all_links() -> TestResult {
+        let db = $new.await?;
+        let (one, two) = (v6("2001:db8:1::"), v6("2001:db8:2::"));
+        let live = secs_from_now(60);
+        let lease = Some(IpState::Lease);
+        db.insert(v6("2001:db8:2::9"), two, &[1], live, lease).await?;
+        db.insert(v6("2001:db8:1::9"), one, &[1], live, None).await?;
+        db.insert(v6("2001:db8:1::8"), one, &[1], secs_from_now(-10), lease).await?;
+        db.insert(v6("2001:db8:1::7"), one, &[2], live, lease).await?;
+        let found = db.held_v6(&[1]).await?;
+        assert!(matches!(found[..], [State::Reserved(_), State::Leased(_)]), "{found:?}");
+        assert_eq!(found[0].as_ref().id(), Some(&[1][..]));
+        assert_eq!(found[1].as_ref().network(), two);
+        assert!(found[1].as_ref().expires_at() > secs_from_now(30));
+        assert_eq!(
+            held(found),
+            [(v6("2001:db8:1::9"), None), (v6("2001:db8:2::9"), None)]
+        );
+
+        db.upsert_pd(v6("2001:db8:b::"), 56, two, &[1], live, lease).await?;
+        db.upsert_pd(v6("2001:db8:a::"), 64, one, &[1], live, None).await?;
+        db.upsert_pd(v6("2001:db8:a::"), 60, one, &[1], live, lease).await?;
+        db.upsert_pd(v6("2001:db8:9::"), 64, one, &[1], secs_from_now(-10), lease).await?;
+        db.upsert_pd(v6("2001:db8:8::"), 64, one, &[2], live, lease).await?;
+        let found = db.held_pd(&[1]).await?;
+        assert!(matches!(found[1], State::Reserved(_)), "{found:?}");
+        assert_eq!(
+            held(found),
+            [
+                (v6("2001:db8:a::"), Some(60)),
+                (v6("2001:db8:a::"), Some(64)),
+                (v6("2001:db8:b::"), Some(56)),
+            ]
+        );
         Ok(())
     }
 
@@ -1382,7 +1480,7 @@ macro_rules! storage_conformance_tests {
         assert_eq!(prior.ip(), p);
         assert_eq!(prior.id(), Some(&[1u8][..]));
         assert!(db.get_pd(p, 60).await?.is_none(), "released delegations are deleted");
-        assert_eq!(db.get_id_pd(&[1]).await?, None);
+        assert_eq!(db.held_pd(&[1]).await?, []);
         Ok(())
     }
 

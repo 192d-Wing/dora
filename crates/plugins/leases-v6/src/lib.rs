@@ -34,18 +34,15 @@ use config::{
     reservations::RuntimeReservations,
     v6::{NetRange, Network, PdPool},
 };
-use ip_manager::{IpError, IpManager, IpState, Storage};
+use ip_manager::{IpError, IpManager, IpState, State, Storage};
 use ipnet::Ipv6Net;
-use message_type::{MatchedClasses, MsgType};
+use message_type::{MAX_DUID_LEN, MatchedClasses, MsgType};
 use register_derive::Register;
 
 /// how long an offered-but-uncommitted (Advertise) binding is held before it can
 /// be reclaimed, so Solicit-only clients can't exhaust the pool by never sending
 /// a Request. Committed leases persist for their full valid lifetime.
 const OFFER_WINDOW: Duration = Duration::from_secs(60);
-
-/// A DUID is a 2 byte type code and at most 128 bytes (RFC 8415 §11.1).
-const MAX_DUID_LEN: usize = 130;
 
 /// Upper bound on how many IA_NA / IA_PD options we will process from a single
 /// client message. A legitimate client asks for one, or a small handful; a
@@ -250,7 +247,7 @@ where
             }
         }
         // IA_PD: delegate a prefix per IA (with that pool's lifetimes)
-        let others = self.reservations.prefixes_reserved_for_others(duid);
+        let prefixes = self.reserved_prefixes(duid);
         let mut exhausted = false;
         for iapd in iapds {
             let id = binding_id(duid, iapd.id);
@@ -260,7 +257,7 @@ where
                     &id,
                     state,
                     reserved_prefix.take(),
-                    &others,
+                    &prefixes,
                     &mut exhausted,
                 )
                 .await?
@@ -312,10 +309,10 @@ where
                 ia_opts.push(iana_with(iana.id, opts));
             }
         }
-        let others = self.reservations.prefixes_reserved_for_others(duid);
+        let prefixes = self.reserved_prefixes(duid);
         for iapd in iapds {
             let (opts, network) = self
-                .renew_prefixes(duid, iapd, networks, &others, is_renew)
+                .renew_prefixes(duid, iapd, networks, &prefixes, is_renew)
                 .await?;
             leased = leased.or(network);
             if opts.iter().next().is_some() {
@@ -380,13 +377,13 @@ where
     }
 
     /// Extend the delegated prefix of an IA_PD, as [`Self::renew_addrs`] does for
-    /// addresses. `others` are the prefixes reserved for other clients.
+    /// addresses.
     async fn renew_prefixes<'a>(
         &self,
         duid: &[u8],
         iapd: &IAPD,
         networks: &[&'a Network],
-        others: &[Ipv6Net],
+        prefixes: &ReservedPrefixes,
         is_renew: bool,
     ) -> Result<(DhcpOptions, Option<&'a Network>)> {
         let pools: Vec<Ipv6Net> = networks
@@ -405,15 +402,16 @@ where
                 && plen <= 128
                 && !overlaps(&pools, prefix, plen)
                 && (is_renew
-                    || self.ip_mgr.lookup_id_pd(&id).await? == Some((IpAddr::V6(prefix), plen)))
+                    || held_prefixes(&self.ip_mgr.held_pd(&id).await?)
+                        .any(|held| held == (prefix, plen)))
             {
                 debug!(?prefix, plen, iaid = iapd.id, "v6 prefix is off-link");
                 opts.insert(ia_prefix(prefix, plen, Duration::ZERO, Duration::ZERO));
                 continue;
             }
             if leased.is_none()
-                && !overlaps(others, prefix, plen)
-                && let Some((network, pool)) = pool_of(networks, prefix, plen)
+                && !overlaps(&prefixes.others, prefix, plen)
+                && let Some((network, pool)) = prefixes.pool_of(networks, prefix, plen)
             {
                 let (preferred, valid) = pool_lifetimes(pool);
                 let expires_at = SystemTime::now() + valid;
@@ -550,10 +548,21 @@ where
         self.write_response(ctx, networks[0], ia_opts)
     }
 
+    /// The delegated prefixes reserved for this client and for others.
+    fn reserved_prefixes(&self, duid: &[u8]) -> ReservedPrefixes {
+        ReservedPrefixes {
+            own: self.reservations.lookup_v6(duid).and_then(|res| res.prefix),
+            others: self.reservations.prefixes_reserved_for_others(duid),
+        }
+    }
+
     /// allocate the first available address across the networks' IA_NA pools for
     /// this binding id, reusing the client's existing address if it already has
     /// one (reserve_first matches on the id). Returns the address with the
     /// allocating range's (preferred, valid) lifetimes and network.
+    ///
+    /// An Advertise only offers (RFC 8415 §18.3.9): unless `state` is a lease,
+    /// those the client has stay as they are.
     async fn allocate<'a>(
         &self,
         networks: &[&'a Network],
@@ -562,6 +571,9 @@ where
         state: IpState,
         reserved: Option<Ipv6Addr>,
     ) -> Result<Option<(Ipv6Addr, Duration, Duration, &'a Network)>> {
+        let commit = state == IpState::Lease;
+        // on any link; the client may have moved
+        let held = self.ip_mgr.held_v6(id).await?;
         // A runtime reservation pins a specific address, overriding both the
         // reuse arm and pool allocation. The address is validated in-range at
         // create time, so `range_of` finds it and supplies lifetimes; if a
@@ -569,10 +581,10 @@ where
         if let Some(addr) = reserved {
             if let Some((network, range)) = range_of(networks, addr) {
                 let (preferred, valid) = range_lifetimes(range);
+                if !commit && is_leased(&held, addr, None) {
+                    return Ok(Some((addr, preferred, valid, network)));
+                }
                 let expires_at = SystemTime::now() + db_ttl(state, valid);
-                // note the client's current binding (if any) *before* pinning the
-                // reserved address, so we can release a stale one afterward
-                let prev = unless_storage_failed(self.ip_mgr.lookup_id_v6(id).await)?;
                 let pinned = self
                     .ip_mgr
                     .try_ip(
@@ -585,11 +597,9 @@ where
                     )
                     .await;
                 if unless_storage_failed(pinned)?.is_some() {
-                    // release a prior different binding so it doesn't leak
-                    if let Some(IpAddr::V6(prev)) = prev
-                        && prev != addr
-                    {
-                        self.ip_mgr.release_ip(IpAddr::V6(prev), id).await?;
+                    if commit {
+                        let replaced = held_addrs(&held).filter(|prev| *prev != addr);
+                        self.release_on_link(networks, replaced, id).await?;
                     }
                     return Ok(Some((addr, preferred, valid, network)));
                 }
@@ -603,20 +613,22 @@ where
         }
 
         // Reuse an existing binding anywhere on this link first. The per-range
-        // reserve loop below matches the client id globally, so on a multi-range
-        // link it would find (and then delete) a lease held in a *different*
-        // range; reusing up front keeps the client's address stable.
-        let existing = unless_storage_failed(self.ip_mgr.lookup_id_v6(id).await)?;
-        if let Some(IpAddr::V6(existing)) = existing
-            && self.reservations.is_reserved_for_other_v6(existing, duid)
-        {
+        // reserve loop below takes the lowest address that is free or the client's
+        // own; reusing up front keeps the client's address stable.
+        let (for_others, usable): (Vec<_>, Vec<_>) = held_addrs(&held)
+            .partition(|held| self.reservations.is_reserved_for_other_v6(*held, duid));
+        if commit {
             // reserved for another client since: give it up and allocate anew
-            self.ip_mgr.release_ip(IpAddr::V6(existing), id).await?;
-        } else if let Some(IpAddr::V6(existing)) = existing
-            && let Some((network, range)) = range_of(networks, existing)
-        {
+            for addr in for_others {
+                self.ip_mgr.release_ip(IpAddr::V6(addr), id).await?;
+            }
+        }
+        let existing = usable
+            .into_iter()
+            .find_map(|held| Some((held, range_of(networks, held)?)));
+        if let Some((existing, (network, range))) = existing {
             let (preferred, valid) = range_lifetimes(range);
-            if state == IpState::Lease {
+            if commit {
                 // Request / Rapid-Commit: commit to a full-lifetime lease.
                 let expires_at = SystemTime::now() + valid;
                 let committed = self
@@ -639,6 +651,32 @@ where
                 return Ok(Some((existing, preferred, valid, network)));
             }
         }
+        self.allocate_from_ranges(networks, id, state).await
+    }
+
+    /// Release addresses the client no longer needs, so that they don't leak. Those
+    /// of other links stay.
+    async fn release_on_link(
+        &self,
+        networks: &[&Network],
+        addrs: impl Iterator<Item = Ipv6Addr>,
+        id: &[u8],
+    ) -> Result<()> {
+        for addr in addrs {
+            if network_of(networks, addr).is_some() {
+                self.ip_mgr.release_ip(IpAddr::V6(addr), id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first available address of the networks' ranges, for [`Self::allocate`].
+    async fn allocate_from_ranges<'a>(
+        &self,
+        networks: &[&'a Network],
+        id: &[u8],
+        state: IpState,
+    ) -> Result<Option<(Ipv6Addr, Duration, Duration, &'a Network)>> {
         for &network in networks {
             for range in network.ranges() {
                 let (preferred, valid) = range_lifetimes(range);
@@ -669,21 +707,31 @@ where
     /// network.
     /// `exhausted` is set once the pools turn out to be full, so that further
     /// IA_PDs of the same message don't scan them again.
+    ///
+    /// As in [`Self::allocate`], only a lease changes those the client has.
     async fn allocate_prefix<'a>(
         &self,
         networks: &[&'a Network],
         id: &[u8],
         state: IpState,
         reserved: Option<(Ipv6Addr, u8)>,
-        others: &[Ipv6Net],
+        prefixes: &ReservedPrefixes,
         exhausted: &mut bool,
     ) -> Result<Option<(Ipv6Addr, u8, Duration, Duration, &'a Network)>> {
+        let commit = state == IpState::Lease;
+        let others = &prefixes.others;
+        // on any link; the client may have moved
+        let held = self.ip_mgr.held_pd(id).await?;
         // A runtime reservation pins a specific delegated prefix, overriding pool
-        // delegation — but only if it lives in one of this link's pd_pools and
-        // isn't held by another client (reserve_pd never steals a live binding).
+        // delegation and `except` — but only if it lives in one of this link's
+        // pd_pools and isn't held by another client (reserve_pd never steals a live
+        // binding).
         if let Some((base, len)) = reserved {
-            if let Some((network, pool)) = pool_of(networks, base, len) {
+            if let Some((network, pool)) = prefixes.pool_of(networks, base, len) {
                 let (preferred, valid) = pool_lifetimes(pool);
+                if !commit && is_leased(&held, base, Some(len)) {
+                    return Ok(Some((base, len, preferred, valid, network)));
+                }
                 let expires_at = SystemTime::now() + db_ttl(state, valid);
                 let subnet = IpAddr::V6(network.subnet());
                 if let Some((prefix, plen)) = self
@@ -705,25 +753,26 @@ where
         // Reuse the client's existing delegation from whichever pool holds it, so
         // a multi-pool link keeps the prefix stable (the per-pool loop below
         // returns on the first pool and would otherwise hand out a fresh prefix).
-        let existing = self.ip_mgr.lookup_id_pd(id).await?;
-        if let Some((IpAddr::V6(existing), len)) = existing
-            && overlaps(others, existing, len)
-        {
+        let (for_others, usable): (Vec<_>, Vec<_>) =
+            held_prefixes(&held).partition(|(held, len)| overlaps(others, *held, *len));
+        if commit {
             // reserved for another client since: give it up and delegate anew
-            self.ip_mgr
-                .release_pd(IpAddr::V6(existing), len, id)
-                .await?;
-        } else if let Some((IpAddr::V6(existing), len)) = existing
-            && let Some((network, pool)) = pool_of(networks, existing, len)
-        {
+            for (prefix, len) in for_others {
+                self.ip_mgr.release_pd(IpAddr::V6(prefix), len, id).await?;
+            }
+        }
+        let existing = usable
+            .into_iter()
+            .find_map(|(held, len)| Some((held, len, prefixes.pool_of(networks, held, len)?)));
+        if let Some((existing, len, (network, pool))) = existing {
             let (preferred, valid) = pool_lifetimes(pool);
-            if state == IpState::Lease {
+            if commit {
                 // commit the existing prefix to a full-lifetime lease
                 let expires_at = SystemTime::now() + valid;
                 let subnet = IpAddr::V6(network.subnet());
                 if let Some((prefix, plen)) = self
                     .ip_mgr
-                    .allocate_pd(pool, subnet, id, expires_at, IpState::Lease, others)
+                    .reserve_pd(existing, len, subnet, id, expires_at, IpState::Lease)
                     .await?
                 {
                     return Ok(Some((prefix, plen, preferred, valid, network)));
@@ -769,8 +818,7 @@ where
         for opt in opts {
             resp.opts_mut().insert(opt);
         }
-        // merge matched v6 client-class options under the network options
-        // (explicit config wins; class options fill in unset codes)
+        // merge the options of matched v6 client classes over the network options
         let matched = ctx.get_local::<MatchedClasses>().map(|m| m.0.to_owned());
         let opts = self
             .cfg
@@ -970,16 +1018,60 @@ fn range_of<'a>(networks: &[&'a Network], addr: Ipv6Addr) -> Option<(&'a Network
         .find_map(|network| Some((*network, network.range(addr)?)))
 }
 
-/// the IA_PD pool that delegates `prefix` (of length `plen`), and its network
-fn pool_of<'a>(
-    networks: &[&'a Network],
-    prefix: Ipv6Addr,
-    plen: u8,
-) -> Option<(&'a Network, &'a PdPool)> {
-    networks.iter().find_map(|network| {
-        let mut pools = network.pd_pools().iter();
-        let pool = pools.find(|p| p.delegated_len() == plen && p.prefix().contains(&prefix))?;
-        Some((*network, pool))
+/// The delegated prefixes that are reserved, as one client sees them.
+struct ReservedPrefixes {
+    /// reserved for the client itself
+    own: Option<(Ipv6Addr, u8)>,
+    /// reserved for other clients
+    others: Vec<Ipv6Net>,
+}
+
+impl ReservedPrefixes {
+    /// The IA_PD pool that delegates `prefix` (of length `plen`) and doesn't exclude
+    /// it, and its network. The client's own reservation counts more than an
+    /// exclusion.
+    fn pool_of<'a>(
+        &self,
+        networks: &[&'a Network],
+        prefix: Ipv6Addr,
+        plen: u8,
+    ) -> Option<(&'a Network, &'a PdPool)> {
+        let own = self.own == Some((prefix, plen));
+        networks.iter().find_map(|network| {
+            let pool = network.pd_pools().iter().find(|p| {
+                p.delegated_len() == plen
+                    && p.prefix().contains(&prefix)
+                    && (own || !p.is_excluded(prefix))
+            })?;
+            Some((*network, pool))
+        })
+    }
+}
+
+/// the addresses in `held`
+fn held_addrs(held: &[State]) -> impl Iterator<Item = Ipv6Addr> {
+    held.iter().filter_map(|state| match state.as_ref().ip() {
+        IpAddr::V6(ip) => Some(ip),
+        IpAddr::V4(_) => None,
+    })
+}
+
+/// the prefixes in `held`, with their lengths
+fn held_prefixes(held: &[State]) -> impl Iterator<Item = (Ipv6Addr, u8)> {
+    held.iter().filter_map(|state| {
+        let info = state.as_ref();
+        match (info.ip(), info.delegated_len()) {
+            (IpAddr::V6(prefix), Some(len)) => Some((prefix, len)),
+            _ => None,
+        }
+    })
+}
+
+/// whether `held` has a lease, not just an offer, of this address or prefix
+fn is_leased(held: &[State], ip: Ipv6Addr, len: Option<u8>) -> bool {
+    held.iter().any(|state| {
+        matches!(state, State::Leased(info)
+            if info.ip() == IpAddr::V6(ip) && info.delegated_len() == len)
     })
 }
 
@@ -1224,8 +1316,8 @@ mod tests {
 
         // the binding is persisted so RENEW/REBIND find it
         assert_eq!(
-            ip_mgr.lookup_id_v6(&id).await.ok(),
-            Some(IpAddr::V6(reserved))
+            held_addrs(&ip_mgr.held_v6(&id).await?).collect::<Vec<_>>(),
+            [reserved]
         );
         Ok(())
     }
@@ -1250,7 +1342,8 @@ mod tests {
         // the other client holds the first address and prefix of the pools ...
         let addr = plugin.allocate(&networks, &other, &other_id, lease, None);
         let addr = addr.await?.unwrap().0;
-        let prefix = plugin.allocate_prefix(&networks, &other_id, lease, None, &[], &mut full);
+        let none = plugin.reserved_prefixes(&other);
+        let prefix = plugin.allocate_prefix(&networks, &other_id, lease, None, &none, &mut full);
         let (prefix, plen, ..) = prefix.await?.unwrap();
 
         // ... which are then reserved
@@ -1268,8 +1361,8 @@ mod tests {
                 false,
             )
             .unwrap();
-        let others = store.prefixes_reserved_for_others(&other);
-        assert_eq!(others, [Ipv6Net::new(prefix, plen)?]);
+        let others = plugin.reserved_prefixes(&other);
+        assert_eq!(others.others, [Ipv6Net::new(prefix, plen)?]);
         assert!(store.prefixes_reserved_for_others(&owner).is_empty());
 
         let got = plugin.allocate(&networks, &other, &other_id, lease, None);
@@ -1493,6 +1586,16 @@ v6:
                 let left = (left.as_secs_f64() / 100.0).round() as u64 * 100;
                 (info.id().map(<[u8]>::to_vec), left)
             }))
+        }
+
+        /// Whether it is a lease, not only an offer.
+        async fn leased(&self, lease: &str) -> Result<bool> {
+            let (ip, len) = parse_lease(lease);
+            let state = match len {
+                128 => self.store.get(ip.into()).await?,
+                _ => self.store.get_pd(ip.into(), len).await?,
+            };
+            Ok(matches!(state, Some(ip_manager::State::Leased(_))))
         }
 
         fn reserve(&self, duid: &[u8], ip: &str, prefix: Option<&str>) {
@@ -1842,6 +1945,188 @@ v6:
              PD3 250/400 fd00:100:0:1::/64=4000/7000, \
              PD4 250/400 NoPrefixAvail, dns 2001:db8:1::53"
         );
+        Ok(())
+    }
+
+    /// An Advertise commits nothing (RFC 8415 §18.3.9): the leases a client has when
+    /// it sends a Solicit stay as they are, also if something is reserved for it.
+    #[tokio::test]
+    async fn solicit_leaves_the_leases_alone() -> Result<()> {
+        let (addr, prefix) = ("fd00:1::100", "fd00:100::/64");
+        let ias = [na(1, &[]), pd(1, &[])];
+        let answer = "NA1 2000/3200 fd00:1::100=4000/7000, \
+                      PD1 2000/3200 fd00:100::/64=4000/7000, dns fd00:1::53";
+        let id = Some(binding_id(&DUID, 1));
+
+        // it has what is reserved
+        let dora = Dora::new().await?;
+        dora.reserve(&DUID, addr, Some(prefix));
+        for lease in [addr, prefix] {
+            dora.lease(&DUID, 1, lease).await?;
+        }
+        assert_eq!(dora.direct(T::Solicit, &ias).await?, answer);
+        for lease in [addr, prefix] {
+            assert!(dora.leased(lease).await?, "{lease}");
+            assert_eq!(dora.stored(lease).await?, Some((id.clone(), 100)));
+        }
+
+        // it has others: they are replaced when it requests what it was offered
+        let dora = Dora::new().await?;
+        dora.reserve(&DUID, addr, Some(prefix));
+        let old = ["2001:db8:1::100", "2001:db8:100::/64"];
+        for lease in old {
+            dora.lease(&DUID, 1, lease).await?;
+        }
+        for _ in 0..2 {
+            assert_eq!(dora.direct(T::Solicit, &ias).await?, answer);
+            for lease in old {
+                assert!(dora.leased(lease).await?, "{lease}");
+                assert_eq!(dora.stored(lease).await?, Some((id.clone(), 100)));
+            }
+            assert!(!dora.leased(addr).await? && !dora.leased(prefix).await?);
+        }
+        assert_eq!(dora.direct(T::Request, &ias).await?, answer);
+        assert!(dora.leased(addr).await? && dora.leased(prefix).await?);
+        assert_eq!(dora.stored(old[0]).await?, Some((None, 0)));
+        Ok(())
+    }
+
+    /// A Solicit with Rapid Commit is a commit (RFC 8415 §18.3.1): the client gets the
+    /// address reserved for it, and the older one on this link is released.
+    #[tokio::test]
+    async fn rapid_commit_replaces_the_older_lease() -> Result<()> {
+        let config = CONFIG.replacen("v6:\n", "v6:\n    rapid_commit: true\n", 1);
+        let dora = Dora::with_config(&config).await?;
+        let (old, reserved) = ("2001:db8:1::100", "fd00:1::100");
+        dora.lease(&DUID, 1, old).await?;
+        dora.reserve(&DUID, reserved, None);
+        let opts = [na(1, &[]), DhcpOption::RapidCommit];
+        let reply = dora.handle(&DUID, T::Solicit, Via::Direct, &opts).await?;
+        assert_eq!(reply.as_ref().map(v6::Message::msg_type), Some(T::Reply));
+        assert_eq!(
+            summary(reply),
+            "NA1 2000/3200 fd00:1::100=4000/7000, dns fd00:1::53"
+        );
+        assert!(dora.leased(reserved).await?);
+        assert_eq!(dora.stored(old).await?, Some((None, 0)));
+        Ok(())
+    }
+
+    /// A Solicit leaves leases alone also if they have been reserved for another
+    /// client since.
+    #[tokio::test]
+    async fn solicit_does_not_give_up_leases() -> Result<()> {
+        let dora = Dora::new().await?;
+        let old = ["2001:db8:1::100", "2001:db8:100::/64"];
+        for lease in old {
+            dora.lease(&DUID, 1, lease).await?;
+        }
+        dora.reserve(&OTHER_DUID, old[0], Some(old[1]));
+        let ias = [na(1, &[]), pd(1, &[])];
+        let answer = "NA1 250/400 2001:db8:1::102=2000/3000, \
+                      PD1 250/400 2001:db8:100:1::/64=500/900, dns 2001:db8:1::53";
+        assert_eq!(dora.direct(T::Solicit, &ias).await?, answer);
+        for lease in old {
+            assert!(dora.leased(lease).await?, "{lease}");
+        }
+        assert_eq!(dora.direct(T::Request, &ias).await?, answer);
+        assert_eq!(dora.stored(old[0]).await?, Some((None, 0)));
+        assert_eq!(dora.stored(old[1]).await?, None);
+        Ok(())
+    }
+
+    /// Of several leases a client has, the one on its link counts (RFC 8415
+    /// §18.3.2), and a lease before an offer.
+    #[tokio::test]
+    async fn lease_on_the_current_link_is_used() -> Result<()> {
+        for (ia, other_link, offered, current) in [
+            (
+                na(1, &[]),
+                "2001:db8:3::100",
+                "2001:db8:1::102",
+                "NA1 2000/3200 fd00:1::101=4000/7000, dns fd00:1::53",
+            ),
+            (
+                pd(1, &[]),
+                "2001:db8:300::/64",
+                "2001:db8:100:1::/64",
+                "PD1 2000/3200 fd00:100:0:1::/64=4000/7000, dns fd00:1::53",
+            ),
+        ] {
+            let dora = Dora::new().await?;
+            dora.lease(&DUID, 1, other_link).await?;
+            let id = binding_id(&DUID, 1);
+            let soon = SystemTime::now() + Duration::from_secs(50);
+            let (ip, len) = parse_lease(offered);
+            let ip = IpAddr::V6(ip);
+            if len == 128 {
+                dora.lease(&DUID, 1, "fd00:1::101").await?;
+                dora.store.insert(ip, ip, &id, soon, None).await?;
+            } else {
+                dora.lease(&DUID, 1, "fd00:100:0:1::/64").await?;
+                dora.store.upsert_pd(ip, len, ip, &id, soon, None).await?;
+            }
+            for msg_type in [T::Solicit, T::Request] {
+                let got = dora.direct(msg_type, std::slice::from_ref(&ia)).await?;
+                assert_eq!(got, current, "{msg_type:?}");
+            }
+            // on the other link it still has the other one
+            assert_eq!(dora.stored(other_link).await?, Some((Some(id), 100)));
+            let via = Via::Relay("2001:db8:3::1");
+            let got = summary(dora.handle(&DUID, T::Solicit, via, &[ia]).await?);
+            let other_link = other_link.trim_end_matches("/64");
+            assert!(got.contains(other_link), "{got}");
+        }
+        Ok(())
+    }
+
+    /// A Rebind withdraws every prefix we delegated to the client on another link,
+    /// not only the first.
+    #[tokio::test]
+    async fn rebind_of_several_off_link_prefixes() -> Result<()> {
+        let dora = Dora::new().await?;
+        for prefix in ["2001:db8:300::/64", "2001:db8:300:1::/64"] {
+            dora.lease(&DUID, 1, prefix).await?;
+            let ia = [pd(1, &[prefix])];
+            assert_eq!(
+                dora.direct(T::Rebind, &ia).await?,
+                format!("PD1 0/0 {prefix}=0/0, dns 2001:db8:1::53")
+            );
+        }
+        Ok(())
+    }
+
+    /// A prefix is not extended or offered again once a part of it is excluded, like
+    /// an excluded address, unless it is reserved for the client.
+    #[tokio::test]
+    async fn excluded_prefix_is_not_extended() -> Result<()> {
+        let config = CONFIG.replace(
+            "prefix: 2001:db8:100::/63\n",
+            "prefix: 2001:db8:100::/63\n                  except: [ '2001:db8:100:0:5::/80' ]\n",
+        );
+        assert_ne!(config, CONFIG);
+        let dora = Dora::with_config(&config).await?;
+        let (excluded, dns) = ("2001:db8:100::/64", "dns 2001:db8:1::53");
+        dora.lease(&DUID, 1, excluded).await?;
+        let ia = [pd(1, &[excluded])];
+        let next = format!("PD1 250/400 2001:db8:100:1::/64=500/900, {dns}");
+        for (msg_type, expected) in [
+            (T::Renew, &format!("PD1 0/0 NoBinding, {dns}")),
+            (T::Rebind, &"none".to_owned()),
+            (T::Solicit, &next),
+            (T::Request, &next),
+        ] {
+            assert_eq!(&dora.direct(msg_type, &ia).await?, expected, "{msg_type:?}");
+        }
+        let id = Some(binding_id(&DUID, 1));
+        assert_eq!(dora.stored(excluded).await?, Some((id, 100)));
+
+        let dora = Dora::with_config(&config).await?;
+        dora.reserve(&DUID, "2001:db8:1::100", Some(excluded));
+        let kept = format!("PD1 250/400 {excluded}=500/900, {dns}");
+        for msg_type in [T::Solicit, T::Request, T::Renew, T::Rebind] {
+            assert_eq!(dora.direct(msg_type, &ia).await?, kept, "{msg_type:?}");
+        }
         Ok(())
     }
 

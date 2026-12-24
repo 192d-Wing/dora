@@ -1,6 +1,8 @@
 v6:
     server_id:
         type: LLT
+        # without a `time` the identifier changes at every start, and Renew and Release
+        # messages get no answer after that: for tests only
         persist: false
     options:
         values:

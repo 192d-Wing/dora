@@ -550,7 +550,7 @@
                 "config": { "$ref": "#/definitions/v6_network_config" },
                 "options": { "$ref": "#/definitions/v6_options" },
                 "except": {
-                    "description": "delegated prefixes to never hand out",
+                    "description": "prefixes to keep out of delegation: a delegated prefix that contains one, or is part of one, is never handed out",
                     "type": "array",
                     "items": { "type": "string" }
                 }

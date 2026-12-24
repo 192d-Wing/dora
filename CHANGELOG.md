@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: a DHCPv4 reservation in the config must be in its network.** One whose
+  address is outside is left out, with a warning at the start. dora used to give the
+  address to the client, which can use it only if the link has that subnet too. Now
+  the client is served from the pool, or not at all without one.
+- A client that renews an address of another subnet through a relay agent gets a
+  refusal (DHCPNAK) if the network is `authoritative`, which is the default. It used
+  to get no answer and kept the address until the lease ended. See "Upgrading from
+  0.12.0" if several subnets share a link.
+- DNS names use the domain name (option 15) the client is told, also if it comes from a
+  client class. It used to be that of the range, network or reservation, so names can
+  change.
+- Prefixes in `except` of a DHCPv6 prefix pool also count if they are longer than
+  `delegated_len`, and for prefixes that are already delegated: those are not renewed,
+  unless they are reserved for the client.
+- These DHCPv6 messages are dropped: a Solicit with a Server Identifier, an
+  Information-request with an IA option, and any message with a client identifier of more
+  than 130 bytes.
+- DHCPv4 messages with neither a client identifier nor a hardware address are dropped,
+  except DHCPINFORM. An empty client identifier (option 61) counts as none, so clients
+  that send one may get a new address once.
+
+### Fixed
+
+- A DHCPv6 Solicit no longer shortens or ends a lease of a client with a reservation.
+- A DHCPv6 client that has leases on several links gets the one of its current link
+  again.
+- If the database fails while a DHCPv4 lease is added, the client gets no answer instead
+  of a refusal.
+- With `cache_threshold`, the lease time that confirms an offer is the offered one.
+- DHCPv6 User Class (option 15) is sent as configured. Its length was wrong.
+- A `server_id` of type `UUID` with the wrong length is a config error. dora used to
+  crash.
+- dora warns at the start if a `server_id` with `persist: false` changes at every
+  start, which leaves clients' Renew and Release messages without an answer.
+  `example.yaml` no longer suggests it.
+- The example configs use `htype` in `server_id`. They had `hardware_type`, which has no
+  effect.
+
+### Upgrading from 0.12.0
+
+- Check the config for reservations outside their network, and move them to the network
+  their address belongs to. On a link with several subnets they worked before. dora logs
+  a warning for each at the start; `dora-cfg` doesn't show it.
+- If a relay agent serves several DHCPv4 subnets on one link, and another DHCP
+  server is in charge of one of them, set `authoritative: false` on dora's networks
+  of that link. Otherwise dora refuses some renewals of the other server's clients.
+  If dora serves all of them, a client that rebinds through the relay agent can get
+  a refusal too, and then starts over.
+- Check for client classes that set option 15 and match on option 82. They don't match
+  when a client renews directly, so its DNS name would change or be removed at the first
+  renewal.
+- If the `server_id` of a running server has `hardware_type`, leave it. Changing it
+  to `htype` can make dora generate a new identifier, and clients' Renew and Release
+  messages then get no answer until they have rebound.
+
 ## [0.12.0] - 2026-12-23
 
 ### Changed

@@ -217,6 +217,16 @@ impl PostgresDb {
         self.inner.close().await;
     }
 
+    /// From now on no IPv4 lease can be added, for another reason than that there
+    /// is one already.
+    #[cfg(test)]
+    pub(crate) async fn fail_inserts_for_test(&self) {
+        sqlx::query("ALTER TABLE leases ADD CONSTRAINT no_more CHECK (FALSE) NOT VALID")
+            .execute(&self.inner)
+            .await
+            .expect("add a constraint");
+    }
+
     async fn from_pool(inner: PgPool) -> Self {
         let clock = Arc::new(DbClock::new());
         clock.check(&inner).await;
@@ -667,8 +677,9 @@ impl Storage for PostgresDb {
         util::find_by_id(&self.inner, id, self.now().await).await
     }
 
-    async fn get_id_v6(&self, id: &[u8]) -> Result<Option<IpAddr>, Self::Error> {
-        util_v6::find_by_id(&self.inner, id, self.now().await).await
+    async fn held_v6(&self, id: &[u8]) -> Result<Vec<State>, Self::Error> {
+        let held = util_v6::held(&self.inner, id, false, self.now().await).await?;
+        Ok(held.into_iter().map(|state| self.local(state)).collect())
     }
 
     async fn get_pd(&self, prefix: IpAddr, prefix_len: u8) -> Result<Option<State>, Self::Error> {
@@ -769,8 +780,9 @@ impl Storage for PostgresDb {
             .collect())
     }
 
-    async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error> {
-        util_v6::find_by_id_pd(&self.inner, id, self.now().await).await
+    async fn held_pd(&self, id: &[u8]) -> Result<Vec<State>, Self::Error> {
+        let held = util_v6::held(&self.inner, id, true, self.now().await).await?;
+        Ok(held.into_iter().map(|state| self.local(state)).collect())
     }
 
     async fn renew_pd(
@@ -1995,21 +2007,32 @@ mod util_v6 {
         }))
     }
 
-    pub async fn find_by_id(
+    /// The unexpired rows of `id`: delegated prefixes, or else addresses. Runtime
+    /// query (not `query!`) so it needs no offline sqlx cache.
+    pub async fn held(
         pool: &PgPool,
         id: &[u8],
+        prefixes: bool,
         now: i64,
-    ) -> Result<Option<IpAddr>, sqlx::Error> {
-        Ok(sqlx::query!(
-            "SELECT addr FROM leases_v6
-             WHERE client_id = $1 AND expires_at > $2 AND prefix_len = 128
-             LIMIT 1",
-            id,
-            now
+    ) -> Result<Vec<State>, sqlx::Error> {
+        type Row = (Vec<u8>, i64, Vec<u8>, i64, bool, bool);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT addr, prefix_len, network, expires_at, leased, probation FROM leases_v6 \
+             WHERE client_id = $1 AND expires_at > $2 AND (prefix_len <> 128) = $3 \
+             ORDER BY addr, prefix_len",
         )
-        .fetch_optional(pool)
-        .await?
-        .map(|cur| from_bytes(&cur.addr)))
+        .bind(id)
+        .bind(now)
+        .bind(prefixes)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(addr, len, network, expires_at, leased, probation)| {
+                let id = Some(id.to_vec());
+                to_state(&addr, len, id, &network, expires_at, leased, probation)
+            })
+            .collect())
     }
 
     pub async fn delete<'a, E>(conn: E, addr: &[u8]) -> Result<(), sqlx::Error>
@@ -2380,25 +2403,6 @@ mod util_v6 {
         .fetch_optional(pool)
         .await?;
         Ok(claimed.is_some())
-    }
-
-    /// look up a client's delegated prefix (base + length) by identity. Never
-    /// returns IA_NA rows (prefix_len 128).
-    pub async fn find_by_id_pd(
-        pool: &PgPool,
-        id: &[u8],
-        now: i64,
-    ) -> Result<Option<(IpAddr, u8)>, sqlx::Error> {
-        Ok(sqlx::query!(
-            "SELECT addr, prefix_len FROM leases_v6
-             WHERE client_id = $1 AND expires_at > $2 AND prefix_len != 128
-             LIMIT 1",
-            id,
-            now
-        )
-        .fetch_optional(pool)
-        .await?
-        .map(|cur| (from_bytes(&cur.addr), cur.prefix_len as u8)))
     }
 
     /// extend an existing, unexpired delegated prefix if the id matches.

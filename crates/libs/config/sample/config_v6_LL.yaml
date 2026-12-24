@@ -2,7 +2,7 @@ v6:
     server_id:
         type: LL
         identifier: fe80::c981:b769:461a:bfb4
-        hardware_type: 2
+        htype: 1
         persist: true
         path: ./server_id
     options:

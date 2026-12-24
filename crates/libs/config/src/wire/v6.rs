@@ -35,8 +35,8 @@ pub struct Config {
     /// `policy` key on a network to apply its options.
     #[serde(default)]
     pub policies: HashMap<String, Options>,
-    /// DHCPv6 client classes. Matched-class options are merged into responses
-    /// below the explicitly-configured options.
+    /// DHCPv6 client classes. The options of a matched class take priority over
+    /// all those configured elsewhere.
     #[serde(default)]
     pub client_classes: Vec<crate::wire::client_classes::ClientClassV6>,
     /// honor the Rapid Commit option (opt 14): answer a Solicit that carries it
@@ -85,13 +85,14 @@ pub struct PdPool {
     /// the parent prefix to delegate from, e.g. `2001:db8:1::/48`
     pub prefix: Ipv6Net,
     /// length of the prefixes delegated to clients, e.g. `64`.
-    /// must be greater than the parent `prefix` length and <= 128.
+    /// must be greater than the parent `prefix` length and less than 128.
     pub delegated_len: u8,
     #[serde(default)]
     pub options: Options,
     #[serde(default)]
     pub config: Option<NetworkConfig>,
-    /// delegated prefixes to skip (never hand out)
+    /// prefixes to keep out of delegation: a delegated prefix that contains one,
+    /// or is part of one, is never handed out
     #[serde(default)]
     pub except: Vec<Ipv6Net>,
 }
@@ -251,18 +252,25 @@ fn read_opt(code: OptionCode, buf: &[u8]) -> Option<DhcpOption> {
         warn!(code = code.0, "DHCPv6 option is too long, leaving it out");
         return None;
     }
-    // Only the vendor knows what is in these (RFC 8415 §21.16, §21.17), so keep
-    // the bytes. usg-dhcproto writes a wrong length for the first, and takes the
-    // vendor's sub-options in the second for DHCPv6 options.
-    if matches!(code, OptionCode::VendorClass | OptionCode::VendorOpts) {
-        let Some((_enterprise_number, rest)) = data.split_at_checked(4) else {
+    // Only the user or vendor knows what is in these (RFC 8415 §21.15 to §21.17),
+    // so keep the bytes. usg-dhcproto writes a wrong length for the two classes,
+    // and takes the vendor's sub-options in the third for DHCPv6 options.
+    if matches!(
+        code,
+        OptionCode::UserClass | OptionCode::VendorClass | OptionCode::VendorOpts
+    ) {
+        let rest = if code == OptionCode::UserClass {
+            data
+        } else if let Some((_enterprise_number, rest)) = data.split_at_checked(4) {
+            rest
+        } else {
             warn!(
                 code = code.0,
                 "DHCPv6 option has no enterprise number, leaving it out"
             );
             return None;
         };
-        if code == OptionCode::VendorClass && !is_vendor_class_data(rest) {
+        if code != OptionCode::VendorOpts && !is_class_data(rest) {
             warn!(
                 code = code.0,
                 "DHCPv6 option is not a list of items that each start with a 2-byte length, sending it as it is"
@@ -292,8 +300,8 @@ fn read_opt(code: OptionCode, buf: &[u8]) -> Option<DhcpOption> {
 }
 
 /// Whether `data` is a sequence of items, each a 2-byte length and that many bytes
-/// (RFC 8415 §21.16).
-fn is_vendor_class_data(mut data: &[u8]) -> bool {
+/// (RFC 8415 §21.15, §21.16).
+fn is_class_data(mut data: &[u8]) -> bool {
     while let [hi, lo, rest @ ..] = data {
         let len = usize::from(u16::from_be_bytes([*hi, *lo]));
         let Some((_, rest)) = rest.split_at_checked(len) else {
@@ -583,12 +591,15 @@ mod tests {
         }
     }
 
-    /// What is configured for options 16 and 17 is sent byte for byte, and so are
-    /// the options after it (RFC 8415 §21.16, §21.17).
+    /// What is configured for options 15 to 17 is sent byte for byte, and so are
+    /// the options after it (RFC 8415 §21.15 to §21.17).
     #[test]
-    fn vendor_options_are_sent_as_configured() {
+    fn class_and_vendor_options_are_sent_as_configured() {
         for (code, data) in [
-            (16, &b"\0\0\x01\x57\0\x0aHTTPClient"[..]),
+            // no enterprise number in this one
+            (15, &b"\0\x01a\0\x02bc"[..]),
+            (15, b"abc"),
+            (16, b"\0\0\x01\x57\0\x0aHTTPClient"),
             (16, b"\0\0\x01\x57\0\x01a\0\0\0\x02bc"),
             (16, b"\0\0\x01\x57"),
             // the length of the item is missing: sent, with a warning
@@ -644,12 +655,12 @@ mod tests {
     }
 
     #[test]
-    fn vendor_class_items_must_add_up() {
+    fn class_items_must_add_up() {
         for data in [&b""[..], b"\0\0", b"\0\x01a", b"\0\x01a\0\x02bc"] {
-            assert!(is_vendor_class_data(data), "{data:?}");
+            assert!(is_class_data(data), "{data:?}");
         }
         for data in [&b"\0"[..], b"\0\x01", b"\0\x01ab", b"HTTPClient"] {
-            assert!(!is_vendor_class_data(data), "{data:?}");
+            assert!(!is_class_data(data), "{data:?}");
         }
     }
 }

@@ -406,21 +406,31 @@ type ClientIndex<K> = MultimapTableDefinition<'static, &'static [u8], K>;
 trait LeaseKey: Key + 'static + Sized {
     const TABLE: LeaseTable<Self>;
     const CLIENTS: ClientIndex<Self>;
+    fn state_of(key: Self::SelfType<'_>, rec: LeaseRec) -> Result<State>;
 }
 
 impl LeaseKey for u32 {
     const TABLE: LeaseTable<Self> = LEASES_V4;
     const CLIENTS: ClientIndex<Self> = CLIENTS_V4;
+    fn state_of(key: u32, rec: LeaseRec) -> Result<State> {
+        rec.into_state(Self::ip_of(key))
+    }
 }
 
 impl LeaseKey for [u8; 16] {
     const TABLE: LeaseTable<Self> = LEASES_V6;
     const CLIENTS: ClientIndex<Self> = CLIENTS_V6;
+    fn state_of(key: [u8; 16], rec: LeaseRec) -> Result<State> {
+        rec.into_state(Self::ip_of(key))
+    }
 }
 
 impl LeaseKey for ([u8; 16], u8) {
     const TABLE: LeaseTable<Self> = LEASES_PD;
     const CLIENTS: ClientIndex<Self> = CLIENTS_PD;
+    fn state_of((base, prefix_len): ([u8; 16], u8), rec: LeaseRec) -> Result<State> {
+        rec.into_pd_state(IpAddr::V6(Ipv6Addr::from(base)), prefix_len)
+    }
 }
 
 /// The two single-address lease tables (v4, v6 IA_NA) share every allocator
@@ -554,6 +564,9 @@ struct Inner {
     _tmp: Option<tempfile::TempDir>,
     /// set by [`RedbDb::fail_for_test`]
     failing: AtomicBool,
+    /// set by [`RedbDb::fail_inserts_for_test`]
+    #[cfg(test)]
+    failing_inserts: AtomicBool,
 }
 
 impl std::fmt::Debug for Inner {
@@ -621,6 +634,13 @@ impl RedbDb {
         self.inner.failing.store(true, Ordering::Relaxed);
     }
 
+    /// From now on no lease can be added, for another reason than that there is
+    /// one already.
+    #[cfg(test)]
+    pub(crate) async fn fail_inserts_for_test(&self) {
+        self.inner.failing_inserts.store(true, Ordering::Relaxed);
+    }
+
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
@@ -652,6 +672,8 @@ impl RedbDb {
             path,
             _tmp: tmp,
             failing: AtomicBool::new(false),
+            #[cfg(test)]
+            failing_inserts: AtomicBool::new(false),
         });
         if opts.sync == SyncMode::Lazy {
             spawn_flusher(Arc::downgrade(&inner), opts.flush_interval);
@@ -843,20 +865,21 @@ fn get_in<K: AddrKey>(txn: &ReadTransaction, ip: IpAddr) -> Result<Option<State>
     }
 }
 
-/// First row owned by `id` that is still live, in key order.
-fn get_id_in<K: AddrKey>(txn: &ReadTransaction, id: &[u8]) -> Result<Option<IpAddr>> {
+/// The rows owned by `id` that are still live, in key order.
+fn held_by<K: LeaseKey>(txn: &ReadTransaction, id: &[u8]) -> Result<Vec<State>> {
     let table = txn.open_table(K::TABLE)?;
     let now = now_epoch();
+    let mut held = Vec::new();
     for key in txn.open_multimap_table(K::CLIENTS)?.get(id)? {
         let key = key?;
         if let Some(rec) = read_rec::<K, _>(&table, key.value())?
             && rec.owned_by(id)
             && rec.is_live(now)
         {
-            return Ok(Some(K::ip_of(key.value())));
+            held.push(K::state_of(key.value(), rec)?);
         }
     }
-    Ok(None)
+    Ok(held)
 }
 
 fn insert_in<K: AddrKey>(
@@ -1205,6 +1228,10 @@ impl Storage for RedbDb {
             network.is_ipv4(),
             "insert: address and network must be the same family"
         );
+        #[cfg(test)]
+        if self.inner.failing_inserts.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("inserts fail for a test").into());
+        }
         let id = id.to_vec();
         self.with_write(move |txn| {
             by_family!(ip, |K| insert_in::<K>(
@@ -1221,12 +1248,13 @@ impl Storage for RedbDb {
 
     async fn get_id(&self, id: &[u8]) -> Result<Option<IpAddr>> {
         let id = id.to_vec();
-        self.with_read(move |txn| get_id_in::<u32>(txn, &id)).await
+        let held = self.with_read(move |txn| held_by::<u32>(txn, &id)).await?;
+        Ok(held.first().map(|state| state.as_ref().ip()))
     }
 
-    async fn get_id_v6(&self, id: &[u8]) -> Result<Option<IpAddr>> {
+    async fn held_v6(&self, id: &[u8]) -> Result<Vec<State>> {
         let id = id.to_vec();
-        self.with_read(move |txn| get_id_in::<[u8; 16]>(txn, &id))
+        self.with_read(move |txn| held_by::<[u8; 16]>(txn, &id))
             .await
     }
 
@@ -1336,24 +1364,10 @@ impl Storage for RedbDb {
         .await
     }
 
-    async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>> {
+    async fn held_pd(&self, id: &[u8]) -> Result<Vec<State>> {
         let id = id.to_vec();
-        self.with_read(move |txn| {
-            let table = txn.open_table(LEASES_PD)?;
-            let now = now_epoch();
-            for key in txn.open_multimap_table(CLIENTS_PD)?.get(id.as_slice())? {
-                let key = key?;
-                if let Some(rec) = read_rec::<([u8; 16], u8), _>(&table, key.value())?
-                    && rec.owned_by(&id)
-                    && rec.is_live(now)
-                {
-                    let (octets, len) = key.value();
-                    return Ok(Some((IpAddr::V6(Ipv6Addr::from(octets)), len)));
-                }
-            }
-            Ok(None)
-        })
-        .await
+        self.with_read(move |txn| held_by::<([u8; 16], u8)>(txn, &id))
+            .await
     }
 
     async fn renew_pd(
@@ -2047,8 +2061,11 @@ mod redb_tests {
         }
         let db = RedbDb::open(&path, RedbOptions::default())?;
         assert_eq!(db.get_id(&[1]).await?, Some(Ipv4Addr::from(9).into()));
-        assert_eq!(db.get_id_v6(&[2]).await?, Some(addr.into()));
-        assert_eq!(db.get_id_pd(&[3]).await?, Some((addr.into(), 56)));
+        let held = db.held_v6(&[2]).await?;
+        assert_eq!(held[0].as_ref().ip(), IpAddr::from(addr));
+        let held = db.held_pd(&[3]).await?;
+        assert_eq!(held[0].as_ref().ip(), IpAddr::from(addr));
+        assert_eq!(held[0].as_ref().delegated_len(), Some(56));
         assert_eq!(db.swap_dns_record(Ipv4Addr::from(9), None).await?, None);
         Ok(())
     }

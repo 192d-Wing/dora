@@ -372,7 +372,9 @@ where
         }
         match grant {
             Grant::Offer => {}
-            Grant::Lease => self.update_dns(ctx, res.opts(), ip, lease.0).await,
+            Grant::Lease => {
+                self.update_dns(ctx, res.opts(), classes, ip, lease.0).await;
+            }
             // BOOTP clients are not registered, but the previous one may be
             Grant::Bootp => self.forget_dns(ip).await,
         }
@@ -1822,6 +1824,93 @@ v4:
         }
         server.release(client, OUTSIDE).await;
         assert_eq!(server.leased_to(OUTSIDE).await, Some(OTHER.to_vec()));
+        Ok(())
+    }
+
+    /// An empty client identifier is not one that all its senders share.
+    #[tokio::test]
+    #[traced_test]
+    async fn clients_with_an_empty_client_id_are_told_apart() -> Result<()> {
+        let server = Server::start().await?;
+        let (one, other) = (Client(8, Some(b"")), Client(9, Some(b"")));
+        let ip = server.offered(one).await;
+        assert!(acked(&server.selecting(one, ip).await, ip));
+        assert_ne!(server.offered(other).await, ip);
+        assert_eq!(server.leased_to(ip).await, Some(mac(8)));
+        Ok(())
+    }
+
+    /// The ACK that confirms an OFFER has the full lease time, as the OFFER had (RFC
+    /// 2131 §3.1 step 4). The renew cache is for renewals.
+    #[tokio::test]
+    #[traced_test]
+    async fn renew_cache_is_not_for_selecting() -> Result<()> {
+        let server = Server::start().await?;
+        let client = Client(9, None);
+        let lease_time = |answer: Option<Message>| match answer
+            .expect("an answer")
+            .opts()
+            .get(OptionCode::AddressLeaseTime)
+        {
+            Some(DhcpOption::AddressLeaseTime(time)) => *time,
+            opt => panic!("{opt:?}"),
+        };
+        let ip = server.offered(client).await;
+        assert_eq!(lease_time(server.selecting(client, ip).await), 3600);
+        server.end_lease(ip, SystemTime::now() + HOUR / 2).await;
+        assert!(lease_time(server.renewing(client, ip).await) <= 1801);
+        assert_eq!(lease_time(server.discover(client).await), 3600);
+        assert_eq!(lease_time(server.selecting(client, ip).await), 3600);
+        assert!(server.expires_at(ip).await > SystemTime::now() + HOUR / 2 + HOUR / 4);
+        Ok(())
+    }
+
+    /// The name in DNS has the domain name that the client is told, also if that
+    /// comes from its class (RFC 4702 §4).
+    #[tokio::test]
+    #[traced_test]
+    async fn dns_name_has_the_domain_of_the_client_class() -> Result<()> {
+        let domain =
+            |name| format!("options: {{ values: {{ 15: {{ type: str, value: {name} }} }} }}");
+        let yaml = YAML
+            .replace(
+                "== 'fleet'\", options: { values: {} }",
+                &format!("== 'fleet'\", {}", domain("fleet.example.com")),
+            )
+            .replace(
+                "options: { values: { 3: { type: ip, value: 192.168.0.254 } } }",
+                &domain("example.com"),
+            );
+        let server = Server::new(&yaml, new_test_store().await?, &RuntimeReservations::new())?;
+        let pool = Ipv4Addr::new(192, 168, 0, 110);
+        // from the pool and with a reservation
+        for (client, ip) in [(Client(9, None), pool), (Client(1, None), RESERVED)] {
+            for (class, expected) in [
+                (false, "lap1.example.com"),
+                (true, "lap1.fleet.example.com"),
+            ] {
+                let ack = server
+                    .send(client, Some(T::Request), |msg| {
+                        let opts = msg.opts_mut();
+                        opts.insert(DhcpOption::RequestedIpAddress(ip));
+                        opts.insert(DhcpOption::ServerIdentifier([192, 168, 0, 1].into()));
+                        opts.insert(DhcpOption::Hostname(b"lap1".to_vec()));
+                        if class {
+                            in_class(msg);
+                        }
+                    })
+                    .await;
+                assert!(acked(&ack, ip));
+                let ack = ack.unwrap();
+                let told = ack.opts().get(OptionCode::DomainName);
+                let Some(DhcpOption::DomainName(told)) = told else {
+                    panic!("{told:?}");
+                };
+                assert_eq!(told[..], expected.as_bytes()["lap1.".len()..]);
+                let name = server.dns_name(ip).await.expect("a name");
+                assert_eq!(name.trim_end_matches('.'), expected);
+            }
+        }
         Ok(())
     }
 

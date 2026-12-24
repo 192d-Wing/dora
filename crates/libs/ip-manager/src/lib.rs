@@ -134,10 +134,11 @@ pub trait Storage: Send + Sync + 'static {
     async fn get(&self, ip: IpAddr) -> Result<Option<State>, Self::Error>;
     /// look up an unexpired v4 lease by client identity (v4 `leases` table)
     async fn get_id(&self, id: &[u8]) -> Result<Option<IpAddr>, Self::Error>;
-    /// look up an unexpired v6 binding by DUID+IAID identity (`leases_v6` table).
-    /// Separate from `get_id` so identity lookups target one table deterministically
-    /// and a v4/v6 client-id byte collision can never return the wrong family.
-    async fn get_id_v6(&self, id: &[u8]) -> Result<Option<IpAddr>, Self::Error>;
+    /// All unexpired v6 addresses (IA_NA) held by a DUID+IAID identity, on whatever
+    /// link, in ascending order. Separate from `get_id` so identity lookups target
+    /// one table deterministically and a v4/v6 client-id byte collision can never
+    /// return the wrong family.
+    async fn held_v6(&self, id: &[u8]) -> Result<Vec<State>, Self::Error>;
 
     // ---- IA_PD (prefix delegation) ------------------------------------------
     /// get a delegated-prefix binding by its base address and delegated length
@@ -176,8 +177,9 @@ pub trait Storage: Send + Sync + 'static {
         id: &[u8],
         limit: usize,
     ) -> Result<Vec<Ipv6Addr>, Self::Error>;
-    /// look up a client's delegated prefix (base + length) by DUID+IAID identity
-    async fn get_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, Self::Error>;
+    /// all unexpired delegated prefixes held by a DUID+IAID identity, in ascending
+    /// order
+    async fn held_pd(&self, id: &[u8]) -> Result<Vec<State>, Self::Error>;
     /// extend an unexpired delegated prefix if the id matches
     async fn renew_pd(
         &self,
@@ -473,6 +475,12 @@ impl State {
             State::Probated(info) => info,
         }
     }
+}
+
+/// Move leases to the front, and otherwise keep the order.
+fn leases_first(mut held: Vec<State>) -> Vec<State> {
+    held.sort_by_key(|state| !matches!(state, State::Leased(_)));
+    held
 }
 
 pub struct IpManager<T> {
@@ -848,8 +856,8 @@ where
         Ok(())
     }
 
-    /// Claim a specific address for a client it is reserved for, if it is free,
-    /// expired or already theirs: an address is not reallocated while its lease
+    /// Claim a specific address for a client, if it is free, expired or already
+    /// theirs: an address is not reallocated while its lease
     /// runs (RFC 2131 §2.2). The entry is kept under `key`; `also` is another
     /// identifier the same client may hold the address under.
     /// Returns
@@ -1087,26 +1095,16 @@ where
         }
     }
 
-    /// like [`lookup_id`], but for DHCPv6 bindings (DUID+IAID identity,
-    /// `leases_v6` table).
-    ///
-    /// [`lookup_id`]: IpManager::lookup_id
-    pub async fn lookup_id_v6(&self, id: &[u8]) -> Result<IpAddr, IpError<T::Error>> {
-        match self.store.get_id_v6(id).await? {
-            Some(ip) => {
-                debug!(?ip, ?id, "we have a v6 address for this id");
-                Ok(ip)
-            }
-            None => {
-                debug!(?id, "no v6 address found for this id");
-                Err(IpError::Unreserved)
-            }
-        }
+    /// The unexpired DHCPv6 addresses `id` (DUID+IAID) holds, leases before offers.
+    /// A client that moved can have some on several links, so the caller has to
+    /// choose.
+    pub async fn held_v6(&self, id: &[u8]) -> Result<Vec<State>, IpError<T::Error>> {
+        Ok(leases_first(self.store.held_v6(id).await?))
     }
 
-    /// look up a client's existing delegated prefix (base + length) by DUID+IAID
-    pub async fn lookup_id_pd(&self, id: &[u8]) -> Result<Option<(IpAddr, u8)>, IpError<T::Error>> {
-        Ok(self.store.get_id_pd(id).await?)
+    /// The same for delegated prefixes.
+    pub async fn held_pd(&self, id: &[u8]) -> Result<Vec<State>, IpError<T::Error>> {
+        Ok(leases_first(self.store.held_pd(id).await?))
     }
 
     /// Extend an existing, unexpired binding's lease time. Unlike [`try_lease`],
@@ -1159,16 +1157,25 @@ where
         // reuse an existing delegation for this client, but only if it belongs to
         // this pool (the client may have roamed to a network with different
         // pd_pools; a stale delegation from another pool must not be handed back)
-        if let Some((IpAddr::V6(base), len)) = self.store.get_id_pd(id).await?
-            && len == dlen
-            && pool.prefix().contains(&base)
-            && !is_reserved(base)
+        let held = self.held_pd(id).await?;
+        let existing = held.iter().find_map(|held| match held.as_ref().ip() {
+            IpAddr::V6(base)
+                if held.as_ref().delegated_len() == Some(dlen)
+                    && pool.prefix().contains(&base)
+                    && !pool.is_excluded(base)
+                    && !is_reserved(base) =>
+            {
+                Some(base)
+            }
+            _ => None,
+        });
+        if let Some(base) = existing
             && self
                 .store
-                .claim_pd(IpAddr::V6(base), len, network, id, expires_at, Some(state))
+                .claim_pd(IpAddr::V6(base), dlen, network, id, expires_at, Some(state))
                 .await?
         {
-            return Ok(Some((base, len)));
+            return Ok(Some((base, dlen)));
         }
 
         let end = pool.prefix().broadcast();
@@ -1263,7 +1270,8 @@ where
     /// found, then if we're authoritative we will just try to insert the IP, and
     /// if not we return.
     /// Returns
-    ///     Err if ip/id don't match what's in storage or if it's expired
+    ///     Err(AddrInUse) if ip/id don't match what's in storage or if it's expired
+    ///     Err(DbError) if storage failed, which says nothing about the address
     ///     Ok(()) entry created successfully for lease
     pub async fn try_lease<N: NetworkParams>(
         &self,
@@ -1292,41 +1300,13 @@ where
                     "no live IP with this id found. authoritative, trying to reclaim/insert"
                 );
 
-                // First try to reclaim an EXPIRED row: `update_unexpired` above
-                // only matched our OWN live binding, so an expired row left
-                // behind by a *different* client would make the insert below hit
-                // a primary-key conflict and wrongly NAK an address we are
-                // entitled to hand out. `update_expired` claims an expired row
-                // regardless of its previous owner.
-                if self
-                    .store
-                    .update_expired(ip, Some(IpState::Lease), id, expires_at)
-                    .await?
-                {
-                    trace!(?ip, ?id, "reclaimed expired IP for authoritative lease");
-                    return Ok(());
-                }
-
-                // No row yet (or the row is unexpired and held by someone else):
-                // insert. This will ACK even with no prior DISCOVER; a PK
-                // conflict means it's genuinely in use by another client.
-                match self
-                    .store
-                    .insert(ip, network.subnet(), id, expires_at, Some(IpState::Lease))
+                // `update_unexpired` above only matched our OWN live binding. An
+                // expired row is claimed regardless of its previous owner, and
+                // without a row one is inserted: this will ACK even with no prior
+                // DISCOVER.
+                let lease = Some(IpState::Lease);
+                self.claim_ip(ip, network.subnet(), id, None, expires_at, lease)
                     .await
-                {
-                    Ok(()) => {
-                        trace!("inserted new IP");
-                        Ok(())
-                    }
-                    Err(err) => {
-                        warn!(
-                            ?err,
-                            "insert failed, likely ip already exists & taken by another client"
-                        );
-                        Err(IpError::AddrInUse(ip))
-                    }
-                }
             }
             None => {
                 debug!(?ip, ?id, "no IP with this id found or expired");

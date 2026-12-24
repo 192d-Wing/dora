@@ -38,13 +38,15 @@ v4:
 
 Use `hmac-sha512` or `hmac-sha384` for the TSIG key. `hmac-sha256` works too, for DNS servers that need it. The config also accepts `hmac-md5` and `hmac-sha1`, but dora can't sign with them: it logs a warning when it loads the config, every update fails with an error in the log, and the lease is granted without a DNS name. Without a `key`, updates are sent unsigned.
 
-If a hostname option is received, it is concatenated with a configured option 15 (domain name) to produce a fqdn, this fqdn is used for the DNS update. Without option 15, no name is registered for it. If the client also sends a client FQDN option, only that one counts, even if its name is empty; an empty name is not registered.
+If a hostname option is received, it is concatenated with the domain name the client is told (option 15) to produce a fqdn, this fqdn is used for the DNS update. As in the reply, option 15 of a matching client class counts before that of the reservation, range or network. Without option 15, no name is registered for it. If the client also sends a client FQDN option, only that one counts, even if its name is empty; an empty name is not registered.
 
 Clients choose these names, so dora only registers a name if:
 
 - the host part consists of letters, digits and hyphens. Wildcards, underscores and escapes are refused;
 - the host part is not one that other machines look up to find infrastructure: `wpad`, `isatap`, `autodiscover`, `autoconfig` or `localhost`;
-- it is directly below the network's domain name (option 15), when one is configured. A client FQDN that is a bare host name is completed with that domain. Without option 15, a name must be fully qualified, and any domain with a matching `forward` server is accepted.
+- it is directly below that domain name (option 15), when one is configured. A client FQDN that is a bare host name is completed with that domain. Without option 15, a name must be fully qualified, and any domain with a matching `forward` server is accepted.
+
+Client classes are evaluated for each message, so set option 15 only in classes that match on something the client itself sends every time. A class that matches on option 82 applies when a message comes through the relay agent, but not when the client renews directly: its name in DNS would change, or be removed, at the first renewal. A client that can claim a class gets a name in the domain of that class.
 
 A refused client FQDN is answered with the "no update" flag (N=1, and O=1 if the client asked the server to update), and a warning is logged. The lease is granted either way.
 
@@ -62,7 +64,7 @@ The forward record is sent first. If the DNS server refuses it, because the name
 
 Clients with a reservation are registered like any other. BOOTP clients are not.
 
-A name belongs to one client, which is recorded in a DHCID record next to it. The client counts as the same if its DUID is the same, or else its client identifier or hardware address:
+A name belongs to one client, which is recorded in a DHCID record next to it. The client counts as the same if its DUID is the same, or else its client identifier, or without one its hardware address. With `chaddr_only` only the hardware address counts:
 
 - Many clients send a client identifier that contains a DUID ([4361](https://www.rfc-editor.org/rfc/rfc4361#section-6.1)). All interfaces of such a host share one DHCID. If they use the same name, its address is that of the interface that got or renewed its lease last.
 - Machines cloned from one image can have the same DUID. If they also have the same host name, dora can't tell them apart, and each takes the name from the other when it renews. Give every machine its own DUID, or at least its own host name.
