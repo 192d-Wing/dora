@@ -31,6 +31,10 @@ use config::{DhcpConfig, client_classes};
 /// The longest DHCPv4 client identifier (option 61) we take, in bytes.
 const MAX_CLIENT_ID_LEN: usize = 255;
 
+/// The longest DHCPv6 client identifier we take: a DUID is a 2 byte type code and
+/// at most 128 bytes (RFC 8415 §11.1).
+pub const MAX_DUID_LEN: usize = 130;
+
 #[derive(Register)]
 #[register(msg(Message))]
 #[register(msg(v6::Message))]
@@ -142,6 +146,13 @@ impl Plugin<Message> for MsgType {
         }
 
         let client_id = self.cfg.v4().client_id(req).to_vec(); // to_vec required b/c of borrowck error
+        // RFC 2131 §4.2: without either of them there is nothing to tell the client
+        // apart by, and all such clients would share one lease. An INFORM is about no
+        // lease, and the ACK goes to its `ciaddr` (§4.3.5).
+        if client_id.is_empty() && msg_type != Some(MessageType::Inform) {
+            debug!("neither a client identifier nor a hardware address; dropping");
+            return Ok(Action::NoResponse);
+        }
         // an option can't be longer than this, except when a client splits it up
         // (RFC 3396); the id is stored with the lease and in several caches
         if client_id.len() > MAX_CLIENT_ID_LEN {
@@ -504,6 +515,14 @@ impl Plugin<v6::Message> for MsgType {
         // `msg_type` is Copy, so take it without holding a borrow of ctx.
         let msg_type = ctx.msg().msg_type();
 
+        // it is stored with every lease, and sent back in every reply
+        if let Some(v6::DhcpOption::ClientId(duid)) = ctx.msg().opts().get(v6::OptionCode::ClientId)
+            && duid.len() > MAX_DUID_LEN
+        {
+            debug!(len = duid.len(), "client DUID is too long; dropping");
+            return Ok(Action::NoResponse);
+        }
+
         // Honor the server mode first (mirrors the v4 path): drain / maintenance
         // / shutting-down suppress new lease acquisition; maintenance
         // additionally suppresses renewals. SOLICIT and the REQUEST that
@@ -571,21 +590,36 @@ impl Plugin<v6::Message> for MsgType {
         let mut resp = v6::Message::new_with_id(MessageType::Reply, req.xid());
 
         let server_id = self.cfg.v6().server_id();
-        // TODO RelayForw type
-        // TODO: make sure we handle client ids as specified - https://www.rfc-editor.org/rfc/rfc8415#section-16.1
         let req_sid = req.opts().get(v6::OptionCode::ServerId);
         // if the request includes a server id, it must match our server id
         if matches!(req_sid, Some(v6::DhcpOption::ServerId(id)) if *id != server_id) {
             debug!(?server_id, "server identifier in msg doesn't match");
             return Ok(Action::NoResponse);
         }
-        // Confirm and Rebind MUST NOT carry a Server Identifier; discard if they
-        // do (RFC 8415 §16.5 / §16.9)
-        if matches!(msg_type, MessageType::Confirm | MessageType::Rebind) && req_sid.is_some() {
+        // Solicit, Confirm and Rebind MUST NOT carry a Server Identifier; discard if
+        // they do (RFC 8415 §16.2 / §16.5 / §16.7)
+        if matches!(
+            msg_type,
+            MessageType::Solicit | MessageType::Confirm | MessageType::Rebind
+        ) && req_sid.is_some()
+        {
             debug!(
                 ?msg_type,
-                "discarding Confirm/Rebind that carries a Server Identifier"
+                "discarding message that must not carry a Server Identifier"
             );
+            return Ok(Action::NoResponse);
+        }
+        // and an Information-request MUST NOT carry an IA option (§16.12)
+        if msg_type == MessageType::InformationRequest
+            && [
+                v6::OptionCode::IANA,
+                v6::OptionCode::IATA,
+                v6::OptionCode::IAPD,
+            ]
+            .into_iter()
+            .any(|ia| req.opts().get(ia).is_some())
+        {
+            debug!("discarding Information-request that carries an IA option");
             return Ok(Action::NoResponse);
         }
         // add server id to response
@@ -1297,6 +1331,47 @@ v4:
         Ok(())
     }
 
+    /// Without a hardware address and a client identifier that isn't empty, nothing
+    /// tells one client from another (RFC 2131 §4.2).
+    #[tokio::test]
+    async fn messages_without_a_client_identity_are_dropped() -> Result<()> {
+        use v4::MessageType as T;
+        let yaml = SAMPLE_YAML.replacen("v4:\n", "v4:\n    bootp_enable: true\n", 1);
+        let cfg = Arc::new(DhcpConfig::parse_str(yaml)?);
+        for msg_type in [Some(T::Discover), Some(T::Request), Some(T::Release), None] {
+            for (chaddr, id, served) in [
+                (&[][..], None, false),
+                (&[], Some(&[][..]), false),
+                (&[], Some(&[0, 1]), true),
+                (&[2, 0, 0, 0, 0, 1], Some(&[]), true),
+                (&[2, 0, 0, 0, 0, 1], None, true),
+            ] {
+                let id = id.map(|id| DhcpOption::ClientIdentifier(id.to_vec()));
+                let mut ctx = relayed_ctx(T::Discover, id)?;
+                ctx.msg_mut().set_chaddr(chaddr);
+                let opts = ctx.msg_mut().opts_mut();
+                opts.remove(OptionCode::MessageType);
+                if let Some(msg_type) = msg_type {
+                    opts.insert(DhcpOption::MessageType(msg_type));
+                }
+                let action = MsgType::new(Arc::clone(&cfg))?.handle(&mut ctx).await?;
+                let expected = match served {
+                    true => Action::Continue,
+                    false => Action::NoResponse,
+                };
+                assert_eq!(action, expected, "{msg_type:?} {}", ctx.msg());
+            }
+        }
+
+        // an INFORM is answered all the same: it is about no lease (§4.3.5)
+        let mut ctx = inform_ctx("192.168.0.60")?;
+        ctx.msg_mut().set_chaddr(&[]);
+        let action = MsgType::new(cfg)?.handle(&mut ctx).await?;
+        assert_eq!(action, Action::Respond);
+        assert!(ctx.resp_msg().unwrap().opts().has_msg_type(T::Ack));
+        Ok(())
+    }
+
     /// The ACK to a DISCOVER has the Rapid Commit option (RFC 4039 §4), and
     /// nothing else has.
     #[tokio::test]
@@ -1510,6 +1585,73 @@ v6:
                     .as_ref()
             );
             assert_eq!(opts.iter().count(), 1 + usize::from(with_client_id));
+        }
+        Ok(())
+    }
+
+    /// Messages with an option they must not have are discarded (RFC 8415 §16.2,
+    /// §16.12), and so is every message with a client DUID that is too long (§11.1).
+    #[tokio::test]
+    async fn invalid_v6_messages_are_discarded() -> Result<()> {
+        use v6::{DhcpOption as O, MessageType as T};
+        let cfg = Arc::new(v6_config(ON_LINK, GLOBAL_DNS)?);
+        let handle = async |msg_type, opt: Option<v6::DhcpOption>| -> Result<Action> {
+            let mut ctx = v6_ctx(&cfg, msg_type, false, Via::Direct(Some("ff02::1:2")))?;
+            let opts = ctx.msg_mut().opts_mut();
+            opts.insert(O::ClientId(CLIENT_ID.to_vec()));
+            if let Some(opt) = opt {
+                if matches!(opt, O::ClientId(_)) {
+                    opts.remove(v6::OptionCode::ClientId);
+                }
+                opts.insert(opt);
+            }
+            MsgType::new(Arc::clone(&cfg))?.handle(&mut ctx).await
+        };
+        let server_id = O::ServerId(cfg.v6().server_id().to_vec());
+        assert_eq!(handle(T::Solicit, None).await?, Action::Continue);
+        let action = handle(T::Solicit, Some(server_id.clone())).await?;
+        assert_eq!(action, Action::NoResponse);
+
+        let info = T::InformationRequest;
+        assert_eq!(handle(info, None).await?, Action::Respond);
+        assert_eq!(handle(info, Some(server_id)).await?, Action::Respond);
+        let opts = v6::DhcpOptions::new();
+        let (id, t1, t2) = (1, 0, 0);
+        for ia in [
+            O::IANA(v6::IANA {
+                id,
+                t1,
+                t2,
+                opts: opts.clone(),
+            }),
+            O::IATA(v6::IATA {
+                id,
+                opts: opts.clone(),
+            }),
+            O::IAPD(v6::IAPD { id, t1, t2, opts }),
+        ] {
+            assert_eq!(handle(info, Some(ia)).await?, Action::NoResponse);
+        }
+
+        for msg_type in [
+            info,
+            T::Solicit,
+            T::Request,
+            T::Confirm,
+            T::Renew,
+            T::Rebind,
+            T::Release,
+            T::Decline,
+        ] {
+            let served = match msg_type {
+                T::InformationRequest => Action::Respond,
+                _ => Action::Continue,
+            };
+            for (len, expected) in [(130, served), (131, Action::NoResponse)] {
+                let duid = O::ClientId(vec![1; len]);
+                let action = handle(msg_type, Some(duid)).await?;
+                assert_eq!(action, expected, "{msg_type:?} {len}");
+            }
         }
         Ok(())
     }

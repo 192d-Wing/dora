@@ -75,7 +75,9 @@ items annotated `— partial:` are started but incomplete.
 - [x] Implement activate config. — `POST /v1/actions/activate-config` (writes the candidate atomically + graceful restart), mTLS-gated.
 - [x] Implement rollback config. — `POST /v1/actions/rollback-config` (re-activates a prior version), mTLS-gated.
 - [x] Implement release lease. — `POST /v1/actions/release-lease` releases the lease from the store (v4 + v6), by explicit `client_id` or the id of the lease at the address.
-- [x] Allow per-request DDNS cleanup on lease release. — `ddns_cleanup: true` removes the lease's reverse (PTR) DNS record (v4; forward cleanup needs the hostname, use trigger-ddns-update).
+- [x] Allow per-request DDNS cleanup on lease release. — `ddns_cleanup: true`
+  removes the DNS records dora registered for the lease, forward and reverse (v4).
+  If it has no record of them, only the PTR record is removed.
 - [x] Implement trigger DDNS update and cleanup. — `POST /v1/actions/trigger-ddns-update` (`operation: update|cleanup`) via a context-free DDNS path exposed from the `ddns` crate (v4).
 - [x] Implement create/update/delete reservation actions. — `POST /v1/actions/{create,update,delete}-reservation`, enforced in the v4 + v6 datapath.
 - [x] Implement maintenance mode. — `POST /v1/actions/maintenance-mode` (sync); suppresses new leases and renewals.

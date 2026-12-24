@@ -15,7 +15,7 @@ use dora_core::{
     pnet::{self, datalink::NetworkInterface},
 };
 use ipnet::{Ipv6AddrRange, Ipv6Net};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     LeaseTime, PersistIdentifier,
@@ -435,7 +435,7 @@ pub struct PdPool {
     valid: LeaseTime,
     preferred: LeaseTime,
     opts: DhcpOptions,
-    /// delegated prefixes that should never be handed out
+    /// prefixes of which no part should be handed out
     except: Vec<Ipv6Net>,
 }
 
@@ -461,6 +461,15 @@ impl PdPool {
     pub fn exclusions(&self) -> &[Ipv6Net] {
         &self.except
     }
+    /// Whether the delegated prefix that starts at `base` shares addresses with an
+    /// excluded one, whichever of the two is longer.
+    pub fn is_excluded(&self, base: Ipv6Addr) -> bool {
+        Ipv6Net::new(base, self.delegated_len).is_ok_and(|net| {
+            self.except
+                .iter()
+                .any(|ex| ex.contains(&net) || net.contains(ex))
+        })
+    }
     /// total number of prefixes this pool can delegate (before exclusions)
     pub fn total_prefixes(&self) -> u128 {
         let bits = self.delegated_len.saturating_sub(self.prefix.prefix_len());
@@ -470,8 +479,8 @@ impl PdPool {
             1u128 << bits
         }
     }
-    /// lazily iterate the delegated prefix base addresses (skipping any in the
-    /// `except` list). The iterator can be very long for wide pools, so callers
+    /// lazily iterate the delegated prefix base addresses (skipping any that
+    /// overlap the `except` list). The iterator can be very long for wide pools, so callers
     /// should bound how many candidates they scan.
     pub fn iter_prefixes(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
         let dlen = self.delegated_len;
@@ -486,7 +495,7 @@ impl PdPool {
         };
         (0..count)
             .map(move |i| Ipv6Addr::from(base.wrapping_add(i.wrapping_mul(step))))
-            .filter(move |ip| !self.except.iter().any(|ex| ex.contains(ip)))
+            .filter(move |ip| !self.is_excluded(*ip))
     }
 }
 
@@ -650,8 +659,25 @@ pub fn generate_duid_from_config(server_id: &ServerDuidInfo, link_layer: Ipv6Add
             }
             let identifier =
                 hex::decode(identifier).context("identifier should be a valid hex string")?;
+            // `Duid::uuid` panics on any other length
+            if identifier.len() != 16 {
+                bail!(
+                    "identifier must be 16 bytes for UUID type DUID (RFC 8415 §11.5), not {}",
+                    identifier.len()
+                );
+            }
             Ok(Duid::uuid(&identifier[..]))
         }
+    }
+}
+
+/// Whether [`generate_duid_from_config`] gives another DUID each time: the fields
+/// left out are filled in with the current time or random bytes.
+fn differs_each_time(server_id: &ServerDuidInfo) -> bool {
+    match server_id {
+        ServerDuidInfo::LLT { time, .. } => *time == 0,
+        ServerDuidInfo::EN { identifier, .. } => identifier.is_empty(),
+        ServerDuidInfo::LL { .. } | ServerDuidInfo::UUID { .. } => false,
     }
 }
 
@@ -746,6 +772,14 @@ impl TryFrom<wire::v6::Config> for Config {
                     Path::new(&server_id.path)
                 };
                 if !server_id.persist {
+                    // it must not change (RFC 8415 §11)
+                    if differs_each_time(&server_id.info) {
+                        warn!(
+                            "the server identifier changes at every start, and Renew and Release \
+                             messages get no answer after that: with `persist: false`, \
+                             `server_id` needs a `time` (LLT) or `identifier` (EN)"
+                        );
+                    }
                     generate_duid_from_config(&server_id.info, link_local.ip())
                         .context("can not generate duid from config")?
                 } else if !server_id_path.exists() {
@@ -1073,6 +1107,65 @@ v6:
         // /56 parent delegating /64s -> 2^(64-56) = 256 prefixes
         assert_eq!(pd.total_prefixes(), 256);
         assert_eq!(pd.valid().get_default(), Duration::from_secs(3600));
+    }
+
+    /// An excluded prefix is kept out whether it is longer than the delegated ones
+    /// or shorter.
+    #[test]
+    fn pd_pool_exclusions_overlap_in_either_direction() {
+        let cfg = Config::new(
+            "
+v6:
+    server_id: { type: LL, identifier: 'fe80::1', persist: false }
+    networks:
+        2001:db8:1::/64:
+            config: { lease_time: { default: 3600 }, preferred_time: { default: 3600 } }
+            pd_pools:
+                - prefix: 2001:db8:100::/53
+                  delegated_len: 56
+                  except: [ '2001:db8:100:5::/64', '2001:db8:100:400::/55', '2001:db8:100:700::/56' ]
+",
+        )
+        .unwrap();
+        let (_, net) = cfg.v6().unwrap().get_first().unwrap();
+        let pool = &net.pd_pools()[0];
+        let free: Vec<_> = pool.iter_prefixes().map(|ip| ip.segments()[3]).collect();
+        assert_eq!(free, [0x100, 0x200, 0x300, 0x600]);
+        assert!(pool.is_excluded("2001:db8:100::".parse().unwrap()));
+        assert!(pool.is_excluded("2001:db8:100:500::".parse().unwrap()));
+        assert!(!pool.is_excluded("2001:db8:100:100::".parse().unwrap()));
+    }
+
+    /// A UUID of another length is an error, not a panic (RFC 8415 §11.5).
+    #[test]
+    fn uuid_server_id_needs_16_bytes() {
+        for id in ["abcd", "451c810bf191a92abf3768dd1ed61f3aff"] {
+            let yaml = CONFIG_V6_UUID_YAML
+                .replace("451c810bf191a92abf3768dd1ed61f3a", id)
+                .replace("persist: true", "persist: false");
+            let err = format!("{:#}", Config::new(yaml).unwrap_err());
+            assert!(err.contains("16 bytes"), "{err}");
+        }
+    }
+
+    /// Only a DUID that is made from the time or random bytes is new every time.
+    #[test]
+    fn duid_that_differs_each_time_is_recognized() {
+        for (info, expected) in [
+            ("{ type: LLT }", true),
+            ("{ type: LLT, htype: 1, identifier: 'fe80::1' }", true),
+            ("{ type: LLT, time: 5 }", false),
+            ("{ type: LL }", false),
+            ("{ type: EN, enterprise_id: 9 }", true),
+            ("{ type: EN, identifier: abcd }", false),
+            (
+                "{ type: UUID, identifier: 451c810bf191a92abf3768dd1ed61f3a }",
+                false,
+            ),
+        ] {
+            let info = yaml_serde::from_str(info).unwrap();
+            assert_eq!(super::differs_each_time(&info), expected, "{info:?}");
+        }
     }
 
     /// get_network_by_addr selects the network whose subnet contains the link addr

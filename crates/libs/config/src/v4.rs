@@ -87,13 +87,26 @@ impl TryFrom<wire::Config> for Config {
         let mut networks = v4
             .networks
             .into_iter()
-            .map(|(subnet, net)| {
+            .map(|(subnet, mut net)| {
                 for range in &net.ranges {
                     let (start, end) = (range.range.start(), range.range.end());
                     if !subnet.contains(start) || !subnet.contains(end) {
                         bail!("range {start}-{end} is not within its network {subnet}");
                     }
                 }
+                // An address of another subnet is no use on this one (RFC 2131
+                // §4.3.1). Not an error, so that a server still starts with a
+                // config that was accepted before.
+                net.reservations.retain(|res| {
+                    let inside = subnet.contains(&res.ip);
+                    if !inside {
+                        warn!(
+                            %subnet, ip = %res.ip,
+                            "reserved address is not within its network, leaving the reservation out"
+                        );
+                    }
+                    inside
+                });
                 let mut network = build_network(net, policies, &global_opts)?;
                 network.set_subnet(subnet);
                 // set total addr space for metrics
@@ -243,8 +256,21 @@ impl Config {
         self.rapid_commit
     }
 
+    /// The client identifier (option 61) that `msg` is to be told apart by, if
+    /// there is one. An empty one identifies nobody and doesn't count: it has at
+    /// least 2 bytes (RFC 2132 §9.14).
+    pub fn client_identifier<'a>(&self, msg: &'a Message) -> Option<&'a [u8]> {
+        match msg.opts().get(OptionCode::ClientIdentifier) {
+            Some(DhcpOption::ClientIdentifier(id)) if !self.chaddr_only && !id.is_empty() => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
     /// The key a client's leases are stored under: option 61 (client id) if
-    /// there is one, otherwise the hardware address from the message header.
+    /// there is one, otherwise the hardware address from the message header. Empty
+    /// if the message has neither.
     ///
     /// Both share one key space, so a client could send another's hardware
     /// address as its option 61 and be taken for it. An option 61 that looks
@@ -254,8 +280,8 @@ impl Config {
     /// [`Reserved::lease_key`].
     pub fn client_id<'a>(&self, msg: &'a Message) -> Cow<'a, [u8]> {
         const ETHERNET_ADDR_LEN: usize = 6;
-        match msg.opts().get(OptionCode::ClientIdentifier) {
-            Some(DhcpOption::ClientIdentifier(id)) if !self.chaddr_only => {
+        match self.client_identifier(msg) {
+            Some(id) => {
                 let foreign_addr = id.len() == ETHERNET_ADDR_LEN && id != msg.chaddr();
                 if foreign_addr || id.starts_with(RESERVED_KEY) {
                     let mut tagged = vec![0];
@@ -265,7 +291,7 @@ impl Config {
                     Cow::Borrowed(id)
                 }
             }
-            _ => Cow::Borrowed(msg.chaddr()),
+            None => Cow::Borrowed(msg.chaddr()),
         }
     }
 
@@ -1077,6 +1103,55 @@ v4:
             let expected = format!("range {start}-{end} is not within its network 10.20.0.0/24");
             assert_eq!(err, expected);
         }
+    }
+
+    /// A reservation outside its network is left out, and the rest is used.
+    #[test]
+    fn reservations_outside_their_network_are_left_out() {
+        let cfg = Config::new(
+            r#"
+v4:
+    networks:
+        10.0.1.0/24:
+            ranges:
+                - { start: 10.0.1.100, end: 10.0.1.140, options: { values: {} } }
+            reservations:
+                - { ip: 10.0.1.50, options: { values: {} }, match: { chaddr: "02:00:00:00:00:01" } }
+                - { ip: 10.0.2.50, options: { values: {} }, match: { chaddr: "02:00:00:00:00:02" } }
+                - { ip: 10.0.2.51, options: { values: {} },
+                    match: { options: { values: { 12: { type: str, value: two } } } } }
+"#,
+        )
+        .unwrap();
+        let net = cfg.network([10, 0, 1, 1]).unwrap();
+        let reserved: Vec<_> = net.get_reservations().map(Reserved::ip).collect();
+        assert_eq!(reserved, [Ipv4Addr::new(10, 0, 1, 50)]);
+        assert!(!net.is_reserved([10, 0, 2, 50].into()));
+        let mac = |last| MacAddr::new(2, 0, 0, 0, 0, last);
+        assert!(net.get_reserved_mac(mac(1), None).is_some());
+        assert_eq!(net.get_reserved_mac(mac(2), None), None);
+        assert_eq!(net.ranges().len(), 1);
+    }
+
+    /// An empty option 61 is as good as none.
+    #[test]
+    fn empty_client_identifier_does_not_count() {
+        let mut cfg = Config::default();
+        let mut msg = Message::default();
+        msg.set_chaddr(&[2, 0, 0, 0, 0, 1]);
+        let mut set = |id: &[u8]| {
+            msg.opts_mut()
+                .insert(DhcpOption::ClientIdentifier(id.to_vec()));
+            msg.clone()
+        };
+        let (empty, full) = (set(&[]), set(&[0, 1]));
+        assert_eq!(cfg.client_id(&empty)[..], [2, 0, 0, 0, 0, 1]);
+        assert_eq!(cfg.client_identifier(&empty), None);
+        assert_eq!(cfg.client_id(&full)[..], [0, 1]);
+        assert_eq!(cfg.client_identifier(&full), Some(&[0, 1][..]));
+        cfg.chaddr_only = true;
+        assert_eq!(cfg.client_id(&full)[..], [2, 0, 0, 0, 0, 1]);
+        assert_eq!(cfg.client_identifier(&full), None);
     }
 
     #[test]

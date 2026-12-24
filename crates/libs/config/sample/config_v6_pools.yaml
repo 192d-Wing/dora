@@ -3,7 +3,7 @@ v6:
         type: LLT
         identifier: fe80::c981:b769:461a:bfb4
         time: 1111112
-        hardware_type: 1
+        htype: 1
         persist: false
         path: ./server_id_pools
     options:

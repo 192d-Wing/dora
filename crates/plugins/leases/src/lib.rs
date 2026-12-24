@@ -13,7 +13,8 @@
 // TODO: configurable?
 const OFFER_TIME: Duration = Duration::from_secs(60);
 /// BOOTP addresses are forever.
-// TODO: we should probably set the expiry time to NULL but for now, 40 years in the future
+// TODO: we should probably set the expiry time to NULL but for now, 3360 days (about 9
+// years) in the future
 const BOOTP_TIME: Duration = Duration::from_secs(60 * 60 * 24 * 7 * 12 * 40);
 /// How often DNS records of expired leases are looked for, and how many are
 /// removed at a time.
@@ -503,7 +504,8 @@ where
             .await;
         if grant == Grant::Lease {
             self.cache_insert(client_id, ip, lease.0);
-            self.update_dns(ctx, range.opts(), ip, lease.0).await;
+            self.update_dns(ctx, range.opts(), classes, ip, lease.0)
+                .await;
         }
         Ok(Action::Continue)
     }
@@ -528,17 +530,20 @@ where
     }
 
     /// Register the client's name in DNS, replacing the records of the previous
-    /// lease of `ip` if they were different.
+    /// lease of `ip` if they were different. The domain name is the one the client is
+    /// told, so `opts` and `classes` are those of [`Self::set_lease`].
     async fn update_dns(
         &self,
         ctx: &mut MsgContext<Message>,
         opts: &DhcpOptions,
+        classes: Option<&[String]>,
         ip: Ipv4Addr,
         lease: Duration,
     ) {
         let cfg = self.cfg.v4().ddns();
         let dhcid = dhcid(self.cfg.v4(), ctx.msg());
-        let update = match self.ddns.prepare(ctx, dhcid, cfg, opts, lease) {
+        let opts = self.cfg.v4().collect_opts(opts, classes);
+        let update = match self.ddns.prepare(ctx, dhcid, cfg, &opts, lease) {
             Ok(update) => update,
             // the reason for not updating has been logged already
             Err(ddns::DdnsError::NoUpdate) => None,
@@ -642,6 +647,12 @@ where
             // servers still (re)create the lease so clients survive a server
             // restart, matching prior behavior.
             RequestState::Renewing { ciaddr } | RequestState::Rebinding { ciaddr } => {
+                // The client moved here from another link, as the relay agent (or
+                // subnet selection) shows, where its address is of no use (RFC 2131
+                // §4.3.2: check `ciaddr` for correctness)
+                if !network.full_subnet().contains(&ciaddr) {
+                    return self.nak_or_silent(ctx, network, "address is on the wrong network");
+                }
                 self.request_lease(ctx, client_id, network, classes, ciaddr)
                     .await
             }
@@ -746,11 +757,15 @@ where
     ) -> Result<bool> {
         // renew-threshold fast path: reuse the outstanding lease as-is. This is
         // the hot renew path (a client re-requesting the address it holds) and
-        // applies to every request state, including INIT-REBOOT renews. Keyed by
-        // (client_id, ip) so it only fires when the client re-requests the exact
-        // address it was granted -- otherwise a client with any valid cache
-        // entry could be ACKed an in-pool address it doesn't own.
-        if let Some(remaining) = self.cached_lease(client_id, ip).await? {
+        // applies to every request state, including INIT-REBOOT renews, except
+        // SELECTING: that ACK SHOULD NOT conflict with the OFFER (RFC 2131 §3.1
+        // step 4), which had the full lease time. Keyed by (client_id, ip) so it
+        // only fires when the client re-requests the exact address it was granted
+        // -- otherwise a client with any valid cache entry could be ACKed an
+        // in-pool address it doesn't own.
+        if !matches!(ctx.request_state(), RequestState::Selecting { .. })
+            && let Some(remaining) = self.cached_lease(client_id, ip).await?
+        {
             metrics::RENEW_CACHE_HIT.inc();
             let lease = (
                 remaining,
@@ -815,7 +830,8 @@ where
         self.cache_insert(client_id, ip, lease.0);
 
         self.release_others(client_id, network, ip, true).await;
-        self.update_dns(ctx, range.opts(), ip, lease.0).await;
+        self.update_dns(ctx, range.opts(), classes, ip, lease.0)
+            .await;
         Ok(true)
     }
 
@@ -982,17 +998,12 @@ fn print_time(expires_at: SystemTime) -> String {
     DateTime::<Utc>::from(expires_at).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// If opt 61 (client id) exists return that, otherwise return `chaddr` from the message
+/// If a usable opt 61 (client id) exists return that, otherwise return `chaddr` from the message
 /// header.
 pub fn dhcid(cfg: &config::v4::Config, msg: &Message) -> DhcId {
-    if cfg.chaddr_only() {
-        DhcId::chaddr(msg.chaddr())
-    } else if let Some(DhcpOption::ClientIdentifier(id)) =
-        msg.opts().get(OptionCode::ClientIdentifier)
-    {
-        DhcId::client_id(&id[..])
-    } else {
-        DhcId::chaddr(msg.chaddr())
+    match cfg.client_identifier(msg) {
+        Some(id) => DhcId::client_id(id),
+        None => DhcId::chaddr(msg.chaddr()),
     }
 }
 
@@ -1467,6 +1478,57 @@ mod tests {
             "an out-of-pool request must not be NAKed"
         );
         Ok(())
+    }
+
+    /// A client that renews an address of another link has moved and learns that it
+    /// has to start over (RFC 2131 §4.3.2), if the server is authoritative.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_request_renewing_wrong_network_naks() -> Result<()> {
+        for authoritative in [true, false] {
+            let cfg = DhcpConfig::parse_str(format!(
+                "
+v4:
+    networks:
+        192.168.0.0/24:
+            authoritative: {authoritative}
+            ranges:
+                - {{ start: 192.168.0.100, end: 192.168.0.150, options: {{ values: {{}} }} }}
+"
+            ))?;
+            let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+            let leases = Leases::new(Arc::new(cfg), mgr);
+            for dst in ["192.168.0.1", "255.255.255.255"] {
+                let mut ctx = message_type::util::blank_ctx(
+                    format!("{dst}:67").parse()?,
+                    "192.168.0.1".parse()?,
+                    "192.168.0.1".parse()?,
+                    v4::MessageType::Request,
+                )?;
+                ctx.msg_mut().set_ciaddr(Ipv4Addr::new(172, 16, 0, 5));
+                let action = leases.handle(&mut ctx).await?;
+                let resp = ctx.resp_msg().unwrap();
+                let nak = resp.opts().has_msg_type(v4::MessageType::Nak);
+                assert_eq!(nak, authoritative, "{dst}");
+                assert_eq!(action == Action::Respond, authoritative, "{dst}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The DHCID of a client that sends an empty option 61 is that of its hardware
+    /// address, like its lease.
+    #[test]
+    fn dhcid_without_a_usable_client_id() {
+        let cfg = DhcpConfig::parse_str(SAMPLE_YAML).unwrap();
+        let mut msg = Message::default();
+        msg.set_chaddr(&[2, 0, 0, 0, 0, 1]);
+        let without = dhcid(cfg.v4(), &msg);
+        msg.opts_mut()
+            .insert(v4::DhcpOption::ClientIdentifier(vec![]));
+        let empty = dhcid(cfg.v4(), &msg);
+        assert_eq!(empty.as_parts(), without.as_parts());
+        assert_eq!(empty.as_parts().1, [2, 0, 0, 0, 0, 1]);
     }
 
     /// Send a message from the client `id` and return the response.

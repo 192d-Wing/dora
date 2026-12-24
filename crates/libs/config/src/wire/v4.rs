@@ -24,7 +24,7 @@
 //!
 //! ## Chaddr Only
 //!
-//! Normally, client id is determined by (opt 60) client identifier, if it is
+//! Normally, client id is determined by (opt 61) client identifier, if it is
 //! available, or the DHCP header field `chaddr`. Sometimes, we want to configure
 //! the server to only look at the `chaddr` field. Setting `chaddr_only` to true
 //! will do that.

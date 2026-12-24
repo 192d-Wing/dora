@@ -14,9 +14,8 @@ and the supporting `config` / `ip-manager` crates.
 | 6 | metrics, `/v1/leases` v6, examples, docs | ✅ done |
 
 **Remaining follow-ups** (tracked in [rfc_compliance.md](./rfc_compliance.md)):
-end-to-end packet-level v6 integration tests (need the netns/veth harness),
-Neighbor-Solicitation DAD (currently ICMPv6 echo), relay (RelayForw/RelayRepl),
-IA_TA, and Reconfigure.
+IA_TA and Reconfigure. Relay support, Neighbor Solicitation and packet-level tests
+were added later.
 
 This document originally planned the work; the design notes below are retained
 for reference. It is the roadmap referenced by

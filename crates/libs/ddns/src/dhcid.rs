@@ -61,7 +61,7 @@ impl DhcId {
     /// The second one, if any, is the whole identifier, IAID included, which
     /// dora up to 0.9.0 used: names registered by it still have that DHCID. A name
     /// is converted when its lease is next renewed or removed when that has ended,
-    /// so this can go in 0.11.0 if upgrades from 0.9.0 go through 0.10.
+    /// so this can go once upgrades from 0.9.0 have to go through a later version.
     pub fn current(self) -> (Self, Option<Self>) {
         // a type code and 1 to 128 octets (RFC 8415 §11.1)
         const DUID_LEN: std::ops::RangeInclusive<usize> = 3..=130;
