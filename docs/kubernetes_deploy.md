@@ -163,10 +163,10 @@ no ASNs or peer addresses are needed here.
   ```yaml
   # in deploy/chart/sites/<site>/values.yaml
   image:
-    tag: 0.12.0
+    tag: 0.13.0
   ```
 
-  Or pass it on the command line: `--set image.tag=0.12.0`
+  Or pass it on the command line: `--set image.tag=0.13.0`
 
 - **Storage class** for the Postgres volume defaults to the cluster default. For
   K3s set `db.storageClass: local-path` in your site values.
