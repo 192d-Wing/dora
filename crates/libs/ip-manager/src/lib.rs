@@ -114,7 +114,9 @@ impl From<IpState> for (bool, bool) {
 pub trait Storage: Send + Sync + 'static {
     // send/sync/static required for async trait bounds
     type Error: std::error::Error + Send + Sync + 'static;
-    /// updates if expired & ip matches or if ip & id match
+    /// updates if expired & ip matches or if ip & id match. In DHCPv6 an offer
+    /// (`Reserve`, or `None`) leaves a live lease of the same `id` as it is, and
+    /// that counts as success.
     async fn update_expired(
         &self,
         ip: IpAddr,
@@ -158,7 +160,9 @@ pub trait Storage: Send + Sync + 'static {
     /// expired, or already owned by `id`. Returns `true` if claimed, `false` if
     /// a live binding held by a different client blocked it. Unlike
     /// `get_pd` + `upsert_pd`, this is a single statement, so two concurrent
-    /// claimers cannot both be handed the same prefix.
+    /// claimers cannot both be handed the same prefix. An offer (`Reserve`, or
+    /// `None`) leaves a live lease of the same `id` as it is, and that counts as
+    /// success.
     async fn claim_pd(
         &self,
         prefix: IpAddr,
@@ -233,7 +237,9 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Atomically take over the lowest address in `range` that is expired or
     /// already owned by `id`, skipping `exclusions`: an address excluded (or
-    /// reserved) after it was leased must not be handed out again.
+    /// reserved) after it was leased must not be handed out again. In DHCPv6 an
+    /// offer (`Reserve`, or `None`) leaves a live lease of the same `id` as it is,
+    /// and that counts as success.
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
@@ -616,6 +622,34 @@ where
         }
     }
 
+    /// [`ping_check`] of an address that was just stored for `id` with `state`. A v6
+    /// offer that met a live lease of the client left it as it is: that address is
+    /// good, and is not probed, because the client itself may answer. The lease is
+    /// read before the probe on purpose. One that is stored while the probe is under
+    /// way says nothing about who answers it.
+    ///
+    /// [`ping_check`]: IpManager::ping_check
+    async fn ping_check_for<N: NetworkParams>(
+        &self,
+        ip: IpAddr,
+        id: &[u8],
+        state: Option<IpState>,
+        network: &N,
+    ) -> Result<(), IpError<T::Error>> {
+        let offer = matches!(state, None | Some(IpState::Reserve));
+        if network.ping_check()
+            && ip.is_ipv6()
+            && offer
+            && let Some(State::Leased(info)) = self.store.get(ip).await?
+            && info.id() == Some(id)
+            && info.expires_at() > SystemTime::now()
+        {
+            debug!(?ip, ?id, "offering the address the client has a lease of");
+            return Ok(());
+        }
+        self.ping_check(ip, network).await
+    }
+
     /// v6 duplicate-address detection. Prefer Neighbor Solicitation (RFC 4861 —
     /// hosts reliably answer NS, unlike echo which can be filtered) when a raw
     /// socket and the network's interface index are both available; otherwise
@@ -780,8 +814,9 @@ where
             if range.contains(ip) {
                 // ping_check probates the entry (holding it out for the full
                 // probation period) if it's found in use.
-                match self.ping_check(ip, network).await {
+                match self.ping_check_for(ip, id, state, network).await {
                     Ok(()) => return Ok(ip),
+                    Err(err @ IpError::DbError(_)) => return Err(err),
                     Err(err) => {
                         // already probated inside ping_check; move to the next
                         // candidate address.
@@ -839,7 +874,7 @@ where
                 );
                 if recycling_other {
                     // probates the address (via ping_check) if it's in use
-                    self.ping_check(ip, network).await?;
+                    self.ping_check_for(ip, id, state, network).await?;
                 }
                 Ok(())
             } else {
@@ -851,7 +886,7 @@ where
         // answers, ping_check probates the row (and this returns AddrInUse via
         // `?`); otherwise the insert stands as the client's reservation.
         self.store.insert(ip, subnet, id, expires_at, state).await?;
-        self.ping_check(ip, network).await?;
+        self.ping_check_for(ip, id, state, network).await?;
 
         Ok(())
     }
@@ -1133,8 +1168,9 @@ where
     /// clients and never delegated.
     ///
     /// The scan is bounded (`MAX_PD_SCAN`); a pool wider than that will only
-    /// allocate from its first `MAX_PD_SCAN` prefixes. Taken prefixes are read in
-    /// pages, so a full pool costs a statement per page, not per prefix.
+    /// allocate from its first `MAX_PD_SCAN` prefixes that are not excluded. Taken
+    /// prefixes are read in pages, so a full pool costs a statement per page, not
+    /// per prefix.
     pub async fn allocate_pd(
         &self,
         pool: &config::v6::PdPool,

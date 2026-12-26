@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A DHCPv6 offer no longer shortens a lease that the same client gets at the same
+  moment. If several replicas serve DHCPv6, this holds once all of them are upgraded.
+- A large prefix in `except` of a DHCPv6 prefix pool no longer slows down the search for
+  a free prefix.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

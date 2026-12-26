@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::Ipv6Addr,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime},
@@ -437,6 +437,8 @@ pub struct PdPool {
     opts: DhcpOptions,
     /// prefixes of which no part should be handed out
     except: Vec<Ipv6Net>,
+    /// what is left of the pool, see [`free_blocks`]
+    free: Vec<Range<u128>>,
 }
 
 impl PdPool {
@@ -479,24 +481,55 @@ impl PdPool {
             1u128 << bits
         }
     }
-    /// lazily iterate the delegated prefix base addresses (skipping any that
-    /// overlap the `except` list). The iterator can be very long for wide pools, so callers
-    /// should bound how many candidates they scan.
+    /// lazily iterate the delegated prefix base addresses in ascending order,
+    /// without those that overlap the `except` list. Excluded prefixes cost one step
+    /// per exception, however large it is, but the iterator can still be very long
+    /// for wide pools, so callers should bound how many candidates they scan.
     pub fn iter_prefixes(&self) -> impl Iterator<Item = Ipv6Addr> + '_ {
-        let dlen = self.delegated_len;
         let base = u128::from(self.prefix.network());
-        // number of delegated blocks = 2^(dlen - plen); step between block bases
-        // = 2^(128 - dlen)
-        let count = self.total_prefixes();
-        let step: u128 = if dlen >= 128 {
-            1
-        } else {
-            1u128 << (128 - dlen)
-        };
-        (0..count)
-            .map(move |i| Ipv6Addr::from(base.wrapping_add(i.wrapping_mul(step))))
-            .filter(move |ip| !self.is_excluded(*ip))
+        // 1..=127 bits, see `from_wire`
+        let shift = 128 - self.delegated_len;
+        self.free
+            .iter()
+            .cloned()
+            .flatten()
+            .map(move |block| Ipv6Addr::from(base + (block << shift)))
     }
+}
+
+/// The parts of a pool that no exception overlaps, as ascending ranges of the
+/// numbers of its delegated prefixes. Needs a `delegated_len` that is longer than
+/// `prefix` and shorter than 128: there are at most 2^127 blocks then.
+fn free_blocks(prefix: Ipv6Net, delegated_len: u8, except: &[Ipv6Net]) -> Vec<Range<u128>> {
+    let count = 1u128 << (delegated_len - prefix.prefix_len());
+    let base = u128::from(prefix.network());
+    let block_of = |ip: Ipv6Addr| (u128::from(ip) - base) >> (128 - delegated_len);
+    // first and last block of each exception
+    let mut excluded: Vec<(u128, u128)> = except
+        .iter()
+        .filter_map(|ex| {
+            if ex.contains(&prefix) {
+                Some((0, count - 1))
+            } else if prefix.contains(ex) {
+                Some((block_of(ex.network()), block_of(ex.broadcast())))
+            } else {
+                None
+            }
+        })
+        .collect();
+    excluded.sort_unstable();
+    let mut free = Vec::new();
+    let mut next = 0;
+    for (first, last) in excluded {
+        if first > next {
+            free.push(next..first);
+        }
+        next = next.max(last + 1);
+    }
+    if next < count {
+        free.push(next..count);
+    }
+    free
 }
 
 impl PdPool {
@@ -520,6 +553,7 @@ impl PdPool {
         let preferred: LeaseTime = cfg.preferred_time.into();
         check_lifetimes(&format!("pd_pool {}", p.prefix), preferred, valid)?;
         Ok(Self {
+            free: free_blocks(p.prefix, p.delegated_len, &p.except),
             prefix: p.prefix,
             delegated_len: p.delegated_len,
             valid,
@@ -932,7 +966,8 @@ impl TryFrom<wire::v6::Config> for Config {
 #[cfg(test)]
 mod tests {
     use crate::{PersistIdentifier, v4::Config};
-    use std::path::Path;
+    use ipnet::Ipv6Net;
+    use std::{net::Ipv6Addr, path::Path};
 
     pub static TEST_SERVER_ID_FILE_PATH: &str = "./server_id"; //can not use include_str because sometimes it doesn't exist.
     /// Serializes the tests that read/write the shared `./server_id` file so they
@@ -1138,6 +1173,127 @@ v6:
         assert!(pool.is_excluded("2001:db8:100::".parse().unwrap()));
         assert!(pool.is_excluded("2001:db8:100:500::".parse().unwrap()));
         assert!(!pool.is_excluded("2001:db8:100:100::".parse().unwrap()));
+    }
+
+    /// A pool of `delegated_len` prefixes in `prefix` without those in `except`.
+    fn pd_pool<T: std::fmt::Display>(
+        prefix: &str,
+        delegated_len: u8,
+        except: impl IntoIterator<Item = T>,
+    ) -> super::PdPool {
+        let except: Vec<_> = except.into_iter().map(|ex| format!("'{ex}'")).collect();
+        let cfg = Config::new(format!(
+            "
+v6:
+    server_id: {{ type: LL, identifier: 'fe80::1', persist: false }}
+    networks:
+        2001:db8:1::/64:
+            config: {{ lease_time: {{ default: 3600 }}, preferred_time: {{ default: 3600 }} }}
+            pd_pools:
+                - {{ prefix: '{prefix}', delegated_len: {delegated_len}, except: [ {} ] }}
+",
+            except.join(", ")
+        ))
+        .unwrap();
+        cfg.v6().unwrap().get_first().unwrap().1.pd_pools()[0].clone()
+    }
+
+    fn v6(ip: &str) -> Ipv6Addr {
+        ip.parse().unwrap()
+    }
+
+    /// The first free prefix is found at once, however many are excluded before it.
+    #[test]
+    fn pd_pool_starts_behind_a_large_exception() {
+        let pool = pd_pool("2001:db8::/32", 64, ["2001:db8::/33"]);
+        let first: Vec<_> = pool.iter_prefixes().take(2).collect();
+        assert_eq!(first, [v6("2001:db8:8000::"), v6("2001:db8:8000:1::")]);
+    }
+
+    /// The prefixes of a pool are those that `is_excluded` lets through, in
+    /// ascending order.
+    #[test]
+    fn pd_pool_prefixes_agree_with_is_excluded() {
+        for (except, free) in [
+            (&[][..], 16),
+            // overlapping, nested, adjoining, duplicate, in another order
+            (&["2001:db8:0:4::/62", "2001:db8:0:4::/63"], 12),
+            (&["2001:db8:0:6::/63", "2001:db8:0:4::/62"], 12),
+            (&["2001:db8:0:8::/63", "2001:db8:0:4::/62"], 10),
+            (&["2001:db8:0:4::/62", "2001:db8:0:4::/62"], 12),
+            (
+                &[
+                    "2001:db8:0:c::/64",
+                    "2001:db8:0:3::/64",
+                    "2001:db8:0:8::/62",
+                ],
+                10,
+            ),
+            // longer than the delegated prefixes, also two within one
+            (&["2001:db8:0:5:1::/80"], 15),
+            (&["2001:db8:0:5:1::/80", "2001:db8:0:5:8000::/65"], 15),
+            (&["2001:db8:0:5:ffff:ffff:ffff:ffff/128"], 15),
+            // the first, the last, both
+            (&["2001:db8::/64"], 15),
+            (&["2001:db8:0:f::/64"], 15),
+            (&["2001:db8:0:f::/64", "2001:db8::/64"], 14),
+            // the whole pool, by itself, in two halves, and as a part
+            (&["2001:db8::/60"], 0),
+            (&["2001:db8:0:8::/61", "2001:db8::/61"], 0),
+            (&["2001:db8:0:5::/64", "2001:db8::/32"], 0),
+            (&["::/0"], 0),
+            // outside, before and after
+            (&["2001:db7::/32", "2001:db8:0:10::/60"], 16),
+            // not written with its first address
+            (&["2001:db8:0:5::1/62"], 12),
+        ] {
+            let pool = pd_pool("2001:db8::/60", 64, except);
+            let expected: Vec<_> = (0..16)
+                .map(|n| Ipv6Addr::new(0x2001, 0xdb8, 0, n, 0, 0, 0, 0))
+                .filter(|base| !pool.is_excluded(*base))
+                .collect();
+            assert_eq!(expected.len(), free, "{except:?}");
+            let got: Vec<_> = pool.iter_prefixes().collect();
+            assert_eq!(got, expected, "{except:?}");
+        }
+    }
+
+    /// Pools at the end of the address space, and one that is all of it.
+    #[test]
+    fn pd_pool_prefixes_up_to_the_last_address() {
+        // all but the last /64: one /33, one /34, ... one /64
+        let base = u128::from(v6("ffff:ffff::"));
+        let except = (33..=64u8).map(|len| {
+            let before: u128 = (32..len - 1).map(|bit| 1 << (127 - bit)).sum();
+            Ipv6Net::new(Ipv6Addr::from(base + before), len).unwrap()
+        });
+        let pool = pd_pool("ffff:ffff::/32", 64, except);
+        let free: Vec<_> = pool.iter_prefixes().collect();
+        assert_eq!(free, [v6("ffff:ffff:ffff:ffff::")]);
+
+        let pool = pd_pool("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125", 127, ["::/1"]);
+        let last: Vec<_> = pool.iter_prefixes().map(|ip| ip.segments()[7]).collect();
+        assert_eq!(last, [0xfff8, 0xfffa, 0xfffc, 0xfffe]);
+
+        let pool = pd_pool("::/0", 127, ["::/1"]);
+        let first: Vec<_> = pool.iter_prefixes().take(2).collect();
+        assert_eq!(first, [v6("8000::"), v6("8000::2")]);
+        assert_eq!(pd_pool("::/0", 1, ["::/1"]).iter_prefixes().count(), 1);
+    }
+
+    /// Many small exceptions: every other prefix of the first 20,000 is free.
+    #[test]
+    fn pd_pool_with_many_exceptions() {
+        const EXCEPTIONS: u32 = 10_000;
+        let nth = |n: u32| Ipv6Addr::from(u128::from(v6("2001:db8::")) + (u128::from(n) << 64));
+        // from the last to the first
+        let except = (0..EXCEPTIONS).rev().map(|n| format!("{}/64", nth(2 * n)));
+        let pool = pd_pool("2001:db8::/32", 64, except);
+        let expected = (0..EXCEPTIONS)
+            .map(|n| 2 * n + 1)
+            .chain(2 * EXCEPTIONS..)
+            .map(nth);
+        assert!(pool.iter_prefixes().take(65_536).eq(expected.take(65_536)));
     }
 
     /// A UUID of another length is an error, not a panic (RFC 8415 §11.5).

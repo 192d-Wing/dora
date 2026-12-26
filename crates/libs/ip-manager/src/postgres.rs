@@ -2138,7 +2138,8 @@ mod util_v6 {
         }))
     }
 
-    /// returns the first expired address in a range, or where the id matches
+    /// returns the first expired address in a range, or where the id matches.
+    /// An offer leaves a live lease as it is, see [`update_expired`].
     pub async fn update_next_expired<'a, E>(
         conn: E,
         now: i64,
@@ -2160,7 +2161,12 @@ mod util_v6 {
         let addr: Option<Vec<u8>> = sqlx::query_scalar(
             r#"
             UPDATE leases_v6
-            SET client_id = $4, leased = $5, expires_at = $6, probation = FALSE
+            SET client_id = $4, probation = FALSE,
+                leased = $5 OR (leased AND expires_at > $1
+                                AND client_id IS NOT DISTINCT FROM $4),
+                expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
+                                       AND client_id IS NOT DISTINCT FROM $4
+                                  THEN expires_at ELSE $6 END
             WHERE prefix_len = 128 AND addr =
                (
                    SELECT addr FROM leases_v6
@@ -2222,7 +2228,9 @@ mod util_v6 {
         Ok(updated.map(|addr| from_bytes(&addr)))
     }
 
-    /// updates an entry if the addr & id match, or if expired and addr matches
+    /// updates an entry if the addr & id match, or if expired and addr matches.
+    /// An offer (neither `leased` nor `probation`) leaves a live lease of this
+    /// client as it is and returns its address.
     pub async fn update_expired<'a, E>(
         conn: E,
         addr: &[u8],
@@ -2237,10 +2245,17 @@ mod util_v6 {
     {
         // The conditions sit on the UPDATE itself, not in a subselect: a statement
         // that waited for a concurrent one re-checks only its own WHERE, so with a
-        // subselect both callers would take the same row.
+        // subselect both callers would take the same row. So does the choice in SET,
+        // which reads the row as the concurrent one left it. The owner can be NULL,
+        // `leased` can't, hence IS NOT DISTINCT FROM.
         let updated: Option<Vec<u8>> = sqlx::query_scalar(
             "UPDATE leases_v6 \
-             SET client_id = $2, leased = $4, expires_at = $5, probation = $6 \
+             SET client_id = $2, probation = $6, \
+                 leased = $4 OR (NOT $6 AND leased AND expires_at > $1 \
+                                 AND client_id IS NOT DISTINCT FROM $2), \
+                 expires_at = CASE WHEN NOT $4 AND NOT $6 AND leased AND expires_at > $1 \
+                                        AND client_id IS NOT DISTINCT FROM $2 \
+                                   THEN expires_at ELSE $5 END \
              WHERE addr = $3 AND prefix_len = 128 AND (expires_at < $1 OR client_id = $2) \
              RETURNING addr",
         )
@@ -2364,7 +2379,8 @@ mod util_v6 {
     /// single `INSERT … ON CONFLICT DO UPDATE … WHERE … RETURNING` statement:
     /// Postgres row-locks the conflicting row, so a second concurrent claimer
     /// re-evaluates the `WHERE` after the first commits and gets no row back
-    /// (blocked) instead of silently overwriting the first winner.
+    /// (blocked) instead of silently overwriting the first winner. An offer leaves a
+    /// live lease of this client as it is, see [`update_expired`].
     ///
     /// Uses the runtime (unchecked) query builder deliberately — the same
     /// pattern already used elsewhere in this file — so no offline sqlx cache
@@ -2386,9 +2402,21 @@ mod util_v6 {
                 (addr, prefix_len, client_id, expires_at, network, leased, probation)
                VALUES ($1, $2, $3, $4, $5, $6, $7)
                ON CONFLICT (addr, prefix_len) DO UPDATE SET
-                 client_id = EXCLUDED.client_id, expires_at = EXCLUDED.expires_at,
-                 network = EXCLUDED.network, leased = EXCLUDED.leased,
-                 probation = EXCLUDED.probation
+                 client_id = EXCLUDED.client_id, probation = EXCLUDED.probation,
+                 leased = EXCLUDED.leased
+                   OR (NOT EXCLUDED.probation AND leases_v6.leased
+                       AND leases_v6.expires_at > $8
+                       AND leases_v6.client_id IS NOT DISTINCT FROM EXCLUDED.client_id),
+                 expires_at = CASE
+                   WHEN NOT EXCLUDED.leased AND NOT EXCLUDED.probation AND leases_v6.leased
+                     AND leases_v6.expires_at > $8
+                     AND leases_v6.client_id IS NOT DISTINCT FROM EXCLUDED.client_id
+                   THEN leases_v6.expires_at ELSE EXCLUDED.expires_at END,
+                 network = CASE
+                   WHEN NOT EXCLUDED.leased AND NOT EXCLUDED.probation AND leases_v6.leased
+                     AND leases_v6.expires_at > $8
+                     AND leases_v6.client_id IS NOT DISTINCT FROM EXCLUDED.client_id
+                   THEN leases_v6.network ELSE EXCLUDED.network END
                WHERE leases_v6.expires_at < $8 OR leases_v6.client_id = EXCLUDED.client_id
                RETURNING addr"#,
         )

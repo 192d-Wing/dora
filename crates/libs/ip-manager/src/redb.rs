@@ -211,6 +211,10 @@ impl LeaseRec {
     fn owned_by(&self, id: &[u8]) -> bool {
         self.client_id.as_deref() == Some(id)
     }
+    /// Whether this is a live lease of `id`, which an offer leaves as it is.
+    fn is_lease_of(&self, id: &[u8], now: i64) -> bool {
+        self.leased && self.is_live(now) && self.owned_by(id)
+    }
     fn set_state(&mut self, state: Option<IpState>) {
         let (leased, probation) = flags(state);
         self.leased = leased;
@@ -907,7 +911,8 @@ fn insert_in<K: AddrKey>(
     Ok(Txn::Commit(()))
 }
 
-/// Take over the row at `ip` if it is expired or already ours; never inserts.
+/// Take over the row at `ip` if it is expired or already ours; never inserts. A v6
+/// offer leaves our live lease as it is.
 fn update_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     ip: IpAddr,
@@ -923,6 +928,9 @@ fn update_expired_in<K: AddrKey>(
     let now = now_epoch();
     if !(rec.owned_by(id) || rec.is_expired(now)) {
         return Ok(Txn::Abort(false));
+    }
+    if ip.is_ipv6() && flags(state) == (false, false) && rec.is_lease_of(id, now) {
+        return Ok(Txn::Abort(true));
     }
     rec.client_id = Some(id.to_vec());
     rec.expires_at = systime_epoch(expires_at);
@@ -1010,7 +1018,7 @@ fn delete_in<K: AddrKey>(txn: &WriteTransaction, ip: IpAddr) -> Result<Txn<()>> 
 /// Lowest non-excluded address in `range` that is expired or owned by `id`; the
 /// id match is range-bounded on purpose so a client's binding in another range
 /// is left alone. `probation` is always cleared (Postgres parity); `network`
-/// is left untouched.
+/// is left untouched. A v6 offer leaves a live lease of `id` as it is.
 fn next_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     range: RangeInclusive<IpAddr>,
@@ -1042,9 +1050,13 @@ fn next_expired_in<K: AddrKey>(
     let Some((ip, mut rec)) = found else {
         return Ok(Txn::Abort(None));
     };
+    let leased = flags(state).0;
+    if ip.is_ipv6() && !leased && rec.is_lease_of(id, now) {
+        return Ok(Txn::Abort(Some(ip)));
+    }
     rec.client_id = Some(id.to_vec());
     rec.expires_at = systime_epoch(expires_at);
-    rec.leased = flags(state).0;
+    rec.leased = leased;
     rec.probation = false;
     write_rec(txn, &mut table, K::key_of(ip), &rec)?;
     Ok(Txn::Commit(Some(ip)))
@@ -1312,12 +1324,15 @@ impl Storage for RedbDb {
         let id = id.to_vec();
         self.with_write(move |txn| {
             let now = now_epoch();
-            if let Some(existing) = pd_read(txn, &slot)?
-                && !(existing.is_expired(now) || existing.owned_by(&id))
-            {
-                return Ok(Txn::Abort(false));
-            }
             let (leased, probation) = flags(state);
+            if let Some(existing) = pd_read(txn, &slot)? {
+                if !(existing.is_expired(now) || existing.owned_by(&id)) {
+                    return Ok(Txn::Abort(false));
+                }
+                if !leased && !probation && existing.is_lease_of(&id, now) {
+                    return Ok(Txn::Abort(true));
+                }
+            }
             let rec = LeaseRec {
                 client_id: Some(id),
                 network: ip_to_bytes(network),
