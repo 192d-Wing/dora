@@ -36,14 +36,14 @@ Upgrading from 0.9.0 changes what some clients see:
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again and keeps the lease meanwhile (§4.3.1). A client holds one address per network: taking another releases the previous one. A reserved address is claimed in storage before it is offered, see [Reservations](#reservations) |
+| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again (§4.3.1), if a range it can use still has it, it is not reserved for another client, and no other address is reserved for this one. An offer never replaces or shortens a lease the client has, also when its REQUEST is handled at the same time; in that case the client can be offered another address, and the lease stays until it requests that one. If the lease of the offered address would end within 60 seconds, it is extended to 60 seconds from the offer. Exception with `ping_check`: if an address is leased while the probe for an offer of it runs, and the probe is answered, it goes on probation. A client holds one address per network: taking another releases the previous one. A reserved address is claimed in storage before it is offered, see [Reservations](#reservations) |
 | DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases`. If storage fails, there is no reply. Exceptions: [Known deviations](#known-deviations) |
 | DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period`, reserved addresses included; for those a warning is logged |
 | DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse`. Works for reserved addresses too |
 | DHCPINFORM | ✅ | Authoritative networks answer with the options of the range, the config-file reservation or the network, regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
 | Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with an ACK that carries option 80. It has the full lease time, or what is left of it if the client has a lease in the renew cache (`cache_threshold`) |
 | BOOTP (RFC 951 / 1542) | 🟡 | Supported when `bootp_enable` is set (off by default), for requests with the RFC 1497 magic cookie. Replies carry the configured ones of options 1 to 18, 28 and 42, and are padded to the 300-byte minimum (`encode_v4_response`). See [Known deviations](#known-deviations) |
-| Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` (off by default). A reserved address is probed only on DISCOVER, and only if another client had it last |
+| Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` (off by default). A reserved address is probed only on DISCOVER, and only if another client had it last. An address the client already has a lease of is offered without a probe, since the client itself may answer |
 | Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors a requested lease time (opt 51) within the configured `min` and `max`. If only `default` is set, both are equal to it, and every client gets that time |
 | Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK. A client may name any address of the configured interfaces or any network's `server_id`, and gets it back; a message that names another server is ignored |
 | Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr`. A NAK without a relay is broadcast; one to a relay has the broadcast flag set (§4.3.2) |
@@ -161,6 +161,9 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
   relay agent it gets a NAK, if the network is `authoritative`.
 - A returning client whose lease has expired is not given preference for its
   previous address unless it asks for it.
+- A client that has a lease and sends a DISCOVER without a lease time (option 51) is
+  offered the configured lease time, not what is left of its lease (§4.3.1). The lease
+  gets that time when the client requests the address.
 - The config can't say that several DHCPv4 subnets are on one link. If a relay agent
   there uses an address of one subnet as `giaddr` for a client with an address of
   another, the client gets a NAK when it rebinds or reboots, and starts over. If

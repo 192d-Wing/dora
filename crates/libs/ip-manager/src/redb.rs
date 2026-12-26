@@ -211,7 +211,7 @@ impl LeaseRec {
     fn owned_by(&self, id: &[u8]) -> bool {
         self.client_id.as_deref() == Some(id)
     }
-    /// Whether this is a live lease of `id`, which an offer leaves as it is.
+    /// Whether this is a live lease of `id`, which an offer does not replace.
     fn is_lease_of(&self, id: &[u8], now: i64) -> bool {
         self.leased && self.is_live(now) && self.owned_by(id)
     }
@@ -911,8 +911,27 @@ fn insert_in<K: AddrKey>(
     Ok(Txn::Commit(()))
 }
 
-/// Take over the row at `ip` if it is expired or already ours; never inserts. A v6
-/// offer leaves our live lease as it is.
+/// An offer met a live lease of the client: it stays one. In DHCPv4 it lasts at
+/// least until `offered_until`, so that the client can still request the address.
+fn keep_lease<K: AddrKey, R>(
+    txn: &WriteTransaction,
+    table: &mut Table<'_, K, &'static [u8]>,
+    ip: IpAddr,
+    mut rec: LeaseRec,
+    offered_until: SystemTime,
+    result: R,
+) -> Result<Txn<R>> {
+    let offered_until = systime_epoch(offered_until);
+    if ip.is_ipv6() || rec.expires_at >= offered_until {
+        return Ok(Txn::Abort(result));
+    }
+    rec.expires_at = offered_until;
+    write_rec(txn, table, K::key_of(ip), &rec)?;
+    Ok(Txn::Commit(result))
+}
+
+/// Take over the row at `ip` if it is expired or already ours; never inserts. An
+/// offer does not replace our live lease, see [`keep_lease`].
 fn update_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     ip: IpAddr,
@@ -929,8 +948,8 @@ fn update_expired_in<K: AddrKey>(
     if !(rec.owned_by(id) || rec.is_expired(now)) {
         return Ok(Txn::Abort(false));
     }
-    if ip.is_ipv6() && flags(state) == (false, false) && rec.is_lease_of(id, now) {
-        return Ok(Txn::Abort(true));
+    if flags(state) == (false, false) && rec.is_lease_of(id, now) {
+        return keep_lease(txn, &mut table, ip, rec, expires_at, true);
     }
     rec.client_id = Some(id.to_vec());
     rec.expires_at = systime_epoch(expires_at);
@@ -939,7 +958,8 @@ fn update_expired_in<K: AddrKey>(
     Ok(Txn::Commit(true))
 }
 
-/// Update our own live row; `new_id = None` clears the owner (probation).
+/// Update our own live row; `new_id = None` clears the owner (probation). A v4
+/// offer does not replace a lease, which stays that of `id`, see [`keep_lease`].
 fn update_unexpired_in<K: AddrKey>(
     txn: &WriteTransaction,
     ip: IpAddr,
@@ -956,6 +976,9 @@ fn update_unexpired_in<K: AddrKey>(
     let now = now_epoch();
     if !(rec.owned_by(id) && rec.is_live(now)) {
         return Ok(Txn::Abort(None));
+    }
+    if ip.is_ipv4() && flags(Some(state)) == (false, false) && rec.leased {
+        return keep_lease(txn, &mut table, ip, rec, expires_at, Some(ip));
     }
     rec.client_id = new_id.map(<[u8]>::to_vec);
     rec.expires_at = systime_epoch(expires_at);
@@ -1018,7 +1041,8 @@ fn delete_in<K: AddrKey>(txn: &WriteTransaction, ip: IpAddr) -> Result<Txn<()>> 
 /// Lowest non-excluded address in `range` that is expired or owned by `id`; the
 /// id match is range-bounded on purpose so a client's binding in another range
 /// is left alone. `probation` is always cleared (Postgres parity); `network`
-/// is left untouched. A v6 offer leaves a live lease of `id` as it is.
+/// is left untouched. An offer does not replace a live lease of `id`, see
+/// [`keep_lease`].
 fn next_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     range: RangeInclusive<IpAddr>,
@@ -1051,8 +1075,8 @@ fn next_expired_in<K: AddrKey>(
         return Ok(Txn::Abort(None));
     };
     let leased = flags(state).0;
-    if ip.is_ipv6() && !leased && rec.is_lease_of(id, now) {
-        return Ok(Txn::Abort(Some(ip)));
+    if !leased && rec.is_lease_of(id, now) {
+        return keep_lease(txn, &mut table, ip, rec, expires_at, Some(ip));
     }
     rec.client_id = Some(id.to_vec());
     rec.expires_at = systime_epoch(expires_at);

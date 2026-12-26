@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A DHCPv4 offer no longer shortens a lease that the same client gets or renews at the
+  same moment. If several replicas serve DHCPv4, this holds once all of them are
+  upgraded. With `ping_check`, an address that is leased while it is being probed can
+  still go on probation.
+- With `ping_check`, a DHCPv4 address is offered without a probe if the client already
+  has a lease of it when the probe would start. The client could answer the probe
+  itself, which put its address on probation.
+
 ## [0.13.1] - 2026-12-26
 
 ### Fixed

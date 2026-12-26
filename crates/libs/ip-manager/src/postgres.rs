@@ -1672,6 +1672,7 @@ mod util {
 
     /// returns the first expired IP in a range, or where the id matches
     /// expires_at can refer to IPs under probation
+    /// An offer does not replace a live lease, see [`update_expired`].
     pub async fn update_next_expired<'a, E>(
         conn: E,
         // select
@@ -1707,7 +1708,12 @@ mod util {
             r#"
             UPDATE leases
             SET
-                client_id = $4, leased = $5, expires_at = $6, probation = FALSE
+                client_id = $4, probation = FALSE,
+                leased = $5 OR (leased AND expires_at > $1
+                                AND client_id IS NOT DISTINCT FROM $4),
+                expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
+                                       AND client_id IS NOT DISTINCT FROM $4
+                                  THEN GREATEST(expires_at, $6) ELSE $6 END
             WHERE ip =
                (
                    SELECT ip
@@ -1735,6 +1741,8 @@ mod util {
     }
 
     /// updates an entry if the ip & id match and not expired
+    /// An offer (neither `leased` nor `probation`) does not replace a lease, which
+    /// stays that of `client_id`, but extends one that ends before it.
     pub async fn update_unexpired<'a, E>(
         conn: E,
         ip: i64,
@@ -1750,10 +1758,15 @@ mod util {
     {
         // The conditions sit on the UPDATE itself, not in a subselect: a statement
         // that waited for a concurrent one re-checks only its own WHERE, so with a
-        // subselect both callers would take the same row.
+        // subselect both callers would take the same row. The choice in SET reads the
+        // row as the concurrent one left it, too.
         let updated: Option<i64> = sqlx::query_scalar(
             "UPDATE leases \
-             SET leased = $4, expires_at = $5, probation = $6, client_id = $7 \
+             SET leased = $4 OR (NOT $6 AND leased), probation = $6, \
+                 expires_at = CASE WHEN NOT $4 AND NOT $6 AND leased \
+                                   THEN GREATEST(expires_at, $5) ELSE $5 END, \
+                 client_id = CASE WHEN NOT $4 AND NOT $6 AND leased \
+                                  THEN client_id ELSE $7 END \
              WHERE ip = $3 AND expires_at > $1 AND client_id = $2 \
              RETURNING ip",
         )
@@ -1771,6 +1784,8 @@ mod util {
 
     /// updates an entry if the ip & id match
     /// or if the entry is expired and the ip matches
+    /// An offer (neither `leased` nor `probation`) does not replace a live lease of
+    /// this client, but extends one that ends before it.
     pub async fn update_expired<'a, E>(
         conn: E,
         ip: i64,
@@ -1785,10 +1800,17 @@ mod util {
     {
         // The conditions sit on the UPDATE itself, not in a subselect: a statement
         // that waited for a concurrent one re-checks only its own WHERE, so with a
-        // subselect both callers would take the same row.
+        // subselect both callers would take the same row. So does the choice in SET,
+        // which reads the row as the concurrent one left it. The owner can be NULL,
+        // `leased` can't, hence IS NOT DISTINCT FROM.
         let updated: Option<i64> = sqlx::query_scalar(
             "UPDATE leases \
-             SET client_id = $2, leased = $4, expires_at = $5, probation = $6 \
+             SET client_id = $2, probation = $6, \
+                 leased = $4 OR (NOT $6 AND leased AND expires_at > $1 \
+                                 AND client_id IS NOT DISTINCT FROM $2), \
+                 expires_at = CASE WHEN NOT $4 AND NOT $6 AND leased AND expires_at > $1 \
+                                        AND client_id IS NOT DISTINCT FROM $2 \
+                                   THEN GREATEST(expires_at, $5) ELSE $5 END \
              WHERE ip = $3 AND (expires_at < $1 OR client_id = $2) \
              RETURNING ip",
         )

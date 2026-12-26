@@ -414,7 +414,7 @@ where
     ) -> Result<Action> {
         let classes = classes.as_deref();
         // A client that has a lease is offered that address (RFC 2131 §4.3.1).
-        // Its entry is left alone: anyone can send a DISCOVER in its name, and
+        // Its entry stays a lease: anyone can send a DISCOVER in its name, and
         // turning the lease into an offer would let it expire within a minute.
         let ids = held_ids(ctx.msg(), client_id);
         if let Some((ip, range, expires_at, id)) = self.current_lease(&ids, network, classes).await
@@ -430,11 +430,7 @@ where
                 // but it must last until the REQUEST
                 let offered_until = Grant::Offer.expires_at(Duration::ZERO);
                 let held = expires_at >= offered_until
-                    || self
-                        .ip_mgr
-                        .renew(ip.into(), &id, offered_until)
-                        .await?
-                        .is_some();
+                    || self.ip_mgr.hold(ip, &id, offered_until).await?.is_some();
                 if held {
                     debug!(?ip, ?client_id, "client has a lease-- offering it again");
                     return self
@@ -1599,6 +1595,65 @@ v4:
         // another client gets another address
         let offer = send(&leases, 2, DISCOVER, Some("192.168.0.120"), vec![]).await?;
         assert_ne!(IpAddr::V4(offer.yiaddr()), ip);
+        Ok(())
+    }
+
+    /// The client's lease was not found, but it is there by the time an address is
+    /// picked for the offer: the client is offered that one, for the configured time,
+    /// and nothing about the lease changes.
+    #[tokio::test]
+    #[traced_test]
+    async fn offer_from_the_ranges_keeps_the_lease() -> Result<()> {
+        const REQUEST: v4::MessageType = v4::MessageType::Request;
+        let yaml = SAMPLE_YAML.replacen(
+            "v4:\n",
+            "v4:\n    ddns: { forward: [], reverse: [], tsig_keys: {} }\n",
+            1,
+        );
+        let cfg = DhcpConfig::parse_str(yaml).unwrap();
+        let mgr = Arc::new(IpManager::new(new_test_store().await?)?);
+        let leases = Leases::new(Arc::new(cfg), mgr);
+        let (ip, id) = (Ipv4Addr::new(192, 168, 0, 120), [2, 0, 0, 0, 0, 1]);
+        let name = v4::fqdn::ClientFQDN::new(
+            v4::fqdn::FqdnFlags::default().set_s(true),
+            "pc1.example.com.".parse().unwrap(),
+        );
+        let name = vec![v4::DhcpOption::ClientFQDN(name)];
+        let ack = send(&leases, 1, REQUEST, Some("192.168.0.120"), name).await?;
+        assert!(ack.opts().has_msg_type(v4::MessageType::Ack));
+        let before = leases.ip_mgr.get(ip.into()).await?;
+        assert!(matches!(before, Some(State::Leased(_))));
+
+        let network = leases.cfg.v4().network(ip).context("network")?;
+        for requested in [None, Some(ip)] {
+            let mut ctx = message_type::util::blank_ctx(
+                "192.168.0.1:67".parse()?,
+                "192.168.0.1".parse()?,
+                "192.168.0.1".parse()?,
+                v4::MessageType::Discover,
+            )?;
+            if let Some(ip) = requested {
+                let opts = ctx.msg_mut().opts_mut();
+                opts.insert(v4::DhcpOption::RequestedIpAddress(ip));
+            }
+            leases
+                .first_available(&mut ctx, &id, network, None, Grant::Offer)
+                .await?;
+            let offer = ctx.resp_msg().unwrap();
+            assert_eq!(offer.yiaddr(), ip, "{requested:?}");
+            assert_eq!(
+                offer.opts().get(OptionCode::AddressLeaseTime),
+                Some(&v4::DhcpOption::AddressLeaseTime(3600)),
+                "{requested:?}"
+            );
+            assert_eq!(leases.ip_mgr.get(ip.into()).await?, before);
+        }
+        // it can still be renewed from the cache, and has its name in DNS
+        assert!(leases.cached_lease(&id, ip).await?.is_some());
+        let stale = leases.ip_mgr.take_stale_dns_records(10).await?;
+        assert!(stale.is_empty(), "{stale:?}");
+        let record = leases.ip_mgr.swap_dns_record(ip, None).await?;
+        assert!(record.is_some());
         Ok(())
     }
 

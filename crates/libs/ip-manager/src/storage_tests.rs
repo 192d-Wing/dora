@@ -919,32 +919,62 @@ v6:
                 - { prefix: '2001:db8:100::/56', delegated_len: 60 }
 ";
 
+    /// The same ranges in DHCPv4.
+    const V4_CONFIG: &str = "
+v4:
+    networks:
+        10.14.1.0/24:
+            ping_check: PING
+            ping_timeout_ms: 10
+            ranges:
+                - { start: 10.14.1.1, end: 10.14.1.1, options: { values: {} } }
+                - { start: 10.14.1.10, end: 10.14.1.11, options: { values: {} } }
+";
+
+    /// The config with or without `ping_check`
+    fn config(yaml: &str, ping_check: bool) -> config::DhcpConfig {
+        config::DhcpConfig::parse_str(yaml.replace("PING", &ping_check.to_string())).unwrap()
+    }
+
+    // `id` has a lease of `own`, the first address of `range`
+    async fn offers_the_live_lease<S: Storage>(
+        db: &S,
+        mgr: &IpManager<S>,
+        network: &impl NetworkParams,
+        range: &(impl Pool + fmt::Debug),
+        id: &[u8],
+    ) -> Result<()> {
+        let (own, subnet) = (range.start(), network.subnet());
+        let offer = Some(IpState::Reserve);
+        db.insert(own, subnet, id, in_secs(1000), Some(IpState::Lease)).await?;
+        let before = mgr.get(own).await?;
+        assert!(matches!(before, Some(State::Leased(_))));
+        mgr.try_ip(own, subnet, id, in_secs(60), network, offer).await?;
+        assert_eq!(mgr.get(own).await?, before);
+        let got = mgr
+            .reserve_first_except(range, network, id, in_secs(60), offer, HashSet::new())
+            .await?;
+        assert_eq!(got, own);
+        assert_eq!(mgr.get(own).await?, before);
+        Ok(())
+    }
+
     // a client that is offered an address or prefix it has a lease of by now gets
     // that one, and the lease stays as it is
     #[tokio::test]
     async fn offer_returns_the_live_lease() -> Result<()> {
         let db = $new.await?;
         let mgr = IpManager::new(db.clone())?;
-        let cfg = config::DhcpConfig::parse_str(V6_CONFIG.replace("PING", "false"))?;
+        let cfg = config(V6_CONFIG, false);
         let (_, network) = cfg.v6().get_first().unwrap();
         let (subnet, id) = (IpAddr::V6(network.subnet()), &[1]);
-        let (offer, lease) = (Some(IpState::Reserve), Some(IpState::Lease));
 
-        for (range, own) in network.ranges().iter().zip(["2001:db8:1::100", "2001:db8:1::200"]) {
-            let own: IpAddr = own.parse()?;
-            db.insert(own, subnet, id, in_secs(1000), lease).await?;
-            let before = mgr.get(own).await?;
-            assert!(matches!(before, Some(State::Leased(_))));
-            mgr.try_ip(own, subnet, id, in_secs(60), network, offer).await?;
-            assert_eq!(mgr.get(own).await?, before);
-            let got = mgr
-                .reserve_first_except(range, network, id, in_secs(60), offer, HashSet::new())
-                .await?;
-            assert_eq!(got, own);
-            assert_eq!(mgr.get(own).await?, before);
+        for range in network.ranges() {
+            offers_the_live_lease(&db, &mgr, network, range, id).await?;
         }
 
         let (own, reserve) = ("2001:db8:100:20::".parse()?, IpState::Reserve);
+        let lease = Some(IpState::Lease);
         db.claim_pd(IpAddr::V6(own), 60, subnet, id, in_secs(1000), lease).await?;
         let before = db.get_pd(IpAddr::V6(own), 60).await?;
         let got = mgr.reserve_pd(own, 60, subnet, id, in_secs(60), reserve).await?;
@@ -957,18 +987,100 @@ v6:
         Ok(())
     }
 
+    #[tokio::test]
+    async fn v4_offer_returns_the_live_lease() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let cfg = config(V4_CONFIG, false);
+        let (_, network) = cfg.v4().get_first().unwrap();
+        for range in network.ranges() {
+            offers_the_live_lease(&db, &mgr, network, range, &[1]).await?;
+        }
+        // a reserved address, which is claimed under `[1]`
+        let lease = Some(IpState::Lease);
+        for (owner, also) in [(1, None), (1, Some(&[11][..])), (11, Some(&[11][..]))] {
+            for state in [Some(IpState::Reserve), None] {
+                db.delete(RESERVED).await?;
+                db.insert(RESERVED, RESERVED_NET, &[owner], in_secs(1000), lease).await?;
+                let before = mgr.get(RESERVED).await?;
+                mgr.claim_ip(RESERVED, RESERVED_NET, &[1], also, in_secs(60), state).await?;
+                assert_eq!(mgr.get(RESERVED).await?, before, "{owner} {also:?} {state:?}");
+            }
+        }
+        // the REQUEST moves the lease to the key
+        mgr.claim_ip(RESERVED, RESERVED_NET, &[1], Some(&[11]), in_secs(60), lease).await?;
+        assert_eq!(mgr.lookup_id(&[1]).await?, RESERVED);
+        Ok(())
+    }
+
+    // holding an address for an offer never shortens a lease, and it has to be the
+    // client's
+    #[tokio::test]
+    async fn hold_keeps_the_later_end_of_a_lease() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let ip = Ipv4Addr::new(10, 14, 0, 50);
+        // who has the address, as what and for how long, and how long after that
+        for (owner, state, left, held) in [
+            (1, IpState::Lease, 1000, Some(1000)),
+            (1, IpState::Lease, 20, Some(60)),
+            (1, IpState::Reserve, 20, Some(60)),
+            (1, IpState::Lease, -10, None),
+            (2, IpState::Lease, 1000, None),
+            (2, IpState::Lease, -10, None),
+        ] {
+            let what = format!("{owner} {state:?} {left}");
+            let past = SystemTime::now() - Duration::from_secs(100);
+            let end = |secs: i64| past + Duration::from_secs((100 + secs) as u64);
+            db.delete(RESERVED).await?;
+            db.insert(RESERVED, RESERVED_NET, &[owner], end(left), Some(state)).await?;
+            let before = mgr.get(RESERVED).await?.unwrap();
+            let got = mgr.hold(ip, &[1], end(60)).await?;
+            assert_eq!(got, held.map(|_| RESERVED), "{what}");
+            let after = mgr.get(RESERVED).await?.unwrap();
+            let Some(held) = held else {
+                assert_eq!(after, before, "{what}");
+                continue;
+            };
+            assert_eq!(matches!(after, State::Leased(_)), state == IpState::Lease, "{what}");
+            let info = after.as_ref();
+            assert_eq!(info.id(), Some(&[1][..]), "{what}");
+            // stored in whole seconds
+            let off = match info.expires_at().duration_since(end(held)) {
+                Ok(later) => later,
+                Err(earlier) => earlier.duration(),
+            };
+            assert!(off < Duration::from_secs(5), "{what}: {off:?}");
+        }
+        // there is nothing to hold
+        db.delete(RESERVED).await?;
+        assert_eq!(mgr.hold(ip, &[1], in_secs(60)).await?, None);
+        assert_eq!(mgr.get(RESERVED).await?, None);
+        Ok(())
+    }
+
     // an address that the client has a lease of is not probed when it is offered: the
     // host that answers may be the client itself
     #[tokio::test]
     async fn probe_answered_by_the_client_keeps_its_lease() -> Result<()> {
-        let db = $new.await?;
-        let mgr = IpManager::new(db.clone())?;
-        let cfg = config::DhcpConfig::parse_str(V6_CONFIG.replace("PING", "true"))?;
+        let cfg = config(V6_CONFIG, true);
         let (_, network) = cfg.v6().get_first().unwrap();
-        let (subnet, id, range) = (IpAddr::V6(network.subnet()), &[1], &network.ranges()[1]);
+        probes_all_but_the_live_lease($new.await?, network, &network.ranges()[1]).await?;
+        let cfg = config(V4_CONFIG, true);
+        let (_, network) = cfg.v4().get_first().unwrap();
+        probes_all_but_the_live_lease($new.await?, network, &network.ranges()[1]).await
+    }
+
+    // `range` has two addresses
+    async fn probes_all_but_the_live_lease<S: Storage + Clone>(
+        db: S,
+        network: &impl NetworkParams,
+        range: &(impl Pool + fmt::Debug),
+    ) -> Result<()> {
+        let mgr = IpManager::new(db.clone())?;
+        let (subnet, id) = (network.subnet(), &[1]);
         let (offer, lease) = (Some(IpState::Reserve), Some(IpState::Lease));
-        let (first, second): (IpAddr, IpAddr) =
-            ("2001:db8:1::200".parse()?, "2001:db8:1::201".parse()?);
+        let (first, second) = (range.start(), range.end());
 
         for known_in_use in [false, true] {
             if known_in_use {
@@ -985,6 +1097,21 @@ v6:
                 assert_eq!(mgr.ping_cache.contains_key(&first), known_in_use, "{state:?}");
             }
         }
+        // whichever of its identifiers the lease is under, but not under another's
+        for (ids, good) in [([&[1][..], &[11]], true), ([&[11], &[1]], true), ([&[11], &[2]], false)] {
+            db.delete(first).await?;
+            db.insert(first, subnet, id, in_secs(1000), lease).await?;
+            let got = mgr.ping_check_for(first, &ids, offer, network).await;
+            assert_eq!(got.is_ok(), good, "{ids:?}: {got:?}");
+            let kept = matches!(mgr.get(first).await?, Some(State::Leased(_)));
+            assert_eq!(kept, good, "{ids:?}");
+        }
+        // nor when it has ended
+        db.delete(first).await?;
+        let past = SystemTime::now() - Duration::from_secs(10);
+        db.insert(first, subnet, id, past, lease).await?;
+        let got = mgr.ping_check_for(first, &[id], offer, network).await;
+        assert!(matches!(got, Err(IpError::AddrInUse(_))), "{got:?}");
         mgr.ping_insert(second, false).await;
 
         // but an address that is only offered is given up, and so is one the client
@@ -1009,14 +1136,14 @@ v6:
     }
 
     /// A network that tells when a probe is about to start.
-    struct Probed<'a> {
-        network: &'a config::v6::Network,
+    struct Probed<'a, N> {
+        network: &'a N,
         starts: tokio::sync::Notify,
     }
 
-    impl NetworkParams for Probed<'_> {
+    impl<N: NetworkParams> NetworkParams for Probed<'_, N> {
         fn subnet(&self) -> IpAddr {
-            NetworkParams::subnet(self.network)
+            self.network.subnet()
         }
         fn authoritative(&self) -> bool {
             self.network.authoritative()
@@ -1037,81 +1164,101 @@ v6:
     // answers it: the address goes on probation, as it does without the lease
     #[tokio::test]
     async fn address_leased_during_the_probe_goes_on_probation() -> Result<()> {
-        let cfg = config::DhcpConfig::parse_str(V6_CONFIG.replace("PING", "true"))?;
-        let (_, network) = cfg.v6().get_first().unwrap();
-        let subnet = IpAddr::V6(network.subnet());
-        let ip: IpAddr = "2001:db8:1::100".parse()?;
+        let (v4, v6) = (config(V4_CONFIG, true), config(V6_CONFIG, true));
+        let (_, v4) = v4.v4().get_first().unwrap();
+        let (_, v6) = v6.v6().get_first().unwrap();
         // an address without an entry, and one with an expired lease of another client
         for (recycled, leased) in [(false, false), (false, true), (true, false), (true, true)] {
-            let what = format!("recycled: {recycled}, leased: {leased}");
-            let db = $new.await?;
-            let mgr = IpManager::new(db.clone())?;
-            if recycled {
-                let past = SystemTime::now() - Duration::from_secs(10);
-                db.insert(ip, subnet, &[2], past, Some(IpState::Lease)).await?;
-            }
-            // the probe of the offer waits for this one, which finds the address in use
-            let (started, is_started) = tokio::sync::oneshot::channel::<()>();
-            let (answer, answered) = tokio::sync::oneshot::channel::<()>();
-            let cache = mgr.ping_cache.clone();
-            let probe = tokio::spawn(async move {
-                let answered = async {
-                    let _ = started.send(());
-                    answered.await.is_ok()
-                };
-                cache.get_with(ip, answered).await
-            });
-            is_started.await?;
-            let network = Probed { network, starts: tokio::sync::Notify::new() };
-            let offer = mgr.try_ip(ip, subnet, &[1], in_secs(60), &network, Some(IpState::Reserve));
-            let meanwhile = async {
-                tokio::time::timeout(Duration::from_secs(10), network.starts.notified()).await?;
-                let offered = db.get(ip).await?;
-                assert!(matches!(offered, Some(State::Reserved(_))), "{what}: {offered:?}");
-                if leased {
-                    let lease = Some(IpState::Lease);
-                    assert!(db.update_expired(ip, lease, &[1], in_secs(1000)).await?, "{what}");
-                }
-                answer.send(()).unwrap();
-                Result::Ok(())
-            };
-            let (got, meanwhile) = tokio::join!(offer, meanwhile);
-            meanwhile?;
-            assert!(probe.await?, "{what}");
-            assert!(matches!(got, Err(IpError::AddrInUse(_))), "{what}: {got:?}");
-            let after = db.get(ip).await?;
-            assert!(matches!(after, Some(State::Probated(_))), "{what}: {after:?}");
+            let ip = "10.14.1.1".parse()?;
+            leased_during_the_probe($new.await?, v4, ip, recycled, leased).await?;
+            let ip = "2001:db8:1::100".parse()?;
+            leased_during_the_probe($new.await?, v6, ip, recycled, leased).await?;
         }
         Ok(())
     }
 
-    // the entry is read before the probe of a v6 offer, and if that fails there is
+    async fn leased_during_the_probe<S: Storage + Clone>(
+        db: S,
+        network: &impl NetworkParams,
+        ip: IpAddr,
+        recycled: bool,
+        leased: bool,
+    ) -> Result<()> {
+        let what = format!("{ip}, recycled: {recycled}, leased: {leased}");
+        let subnet = network.subnet();
+        let mgr = IpManager::new(db.clone())?;
+        if recycled {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            db.insert(ip, subnet, &[2], past, Some(IpState::Lease)).await?;
+        }
+        // the probe of the offer waits for this one, which finds the address in use
+        let (started, is_started) = tokio::sync::oneshot::channel::<()>();
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let cache = mgr.ping_cache.clone();
+        let probe = tokio::spawn(async move {
+            let answered = async {
+                let _ = started.send(());
+                answered.await.is_ok()
+            };
+            cache.get_with(ip, answered).await
+        });
+        is_started.await?;
+        let network = Probed { network, starts: tokio::sync::Notify::new() };
+        let offer = mgr.try_ip(ip, subnet, &[1], in_secs(60), &network, Some(IpState::Reserve));
+        let meanwhile = async {
+            tokio::time::timeout(Duration::from_secs(10), network.starts.notified()).await?;
+            let offered = db.get(ip).await?;
+            assert!(matches!(offered, Some(State::Reserved(_))), "{what}: {offered:?}");
+            if leased {
+                let lease = Some(IpState::Lease);
+                assert!(db.update_expired(ip, lease, &[1], in_secs(1000)).await?, "{what}");
+            }
+            answer.send(()).unwrap();
+            Result::Ok(())
+        };
+        let (got, meanwhile) = tokio::join!(offer, meanwhile);
+        meanwhile?;
+        assert!(probe.await?, "{what}");
+        assert!(matches!(got, Err(IpError::AddrInUse(_))), "{what}: {got:?}");
+        let after = db.get(ip).await?;
+        assert!(matches!(after, Some(State::Probated(_))), "{what}: {after:?}");
+        Ok(())
+    }
+
+    // the entry is read before the probe of an offer, and if that fails there is
     // neither a probe nor a verdict on the address. Nothing is read otherwise.
     #[tokio::test]
-    async fn only_the_probe_of_a_v6_offer_reads_the_entry() -> Result<()> {
+    async fn only_the_probe_of_an_offer_reads_the_entry() -> Result<()> {
         let db = $new.await?;
         let mgr = IpManager::new(db.clone())?;
-        let ip: IpAddr = "2001:db8:1::100".parse()?;
-        let (offer, lease) = (Some(IpState::Reserve), Some(IpState::Lease));
         db.fail_for_test().await;
+        for ping_check in [true, false] {
+            let (v4, v6) = (config(V4_CONFIG, ping_check), config(V6_CONFIG, ping_check));
+            let (_, v4) = v4.v4().get_first().unwrap();
+            let (_, v6) = v6.v6().get_first().unwrap();
+            reads_the_entry_for_an_offer(&mgr, v4, "10.14.1.1".parse()?).await?;
+            reads_the_entry_for_an_offer(&mgr, v6, "2001:db8:1::100".parse()?).await?;
+        }
+        Ok(())
+    }
 
-        let cfg = config::DhcpConfig::parse_str(V6_CONFIG.replace("PING", "true"))?;
-        let (_, probing) = cfg.v6().get_first().unwrap();
-        for state in [offer, None] {
-            let got = mgr.ping_check_for(ip, &[1], state, probing).await;
-            assert!(matches!(got, Err(IpError::DbError(_))), "{state:?}: {got:?}");
-            assert!(!mgr.ping_cache.contains_key(&ip), "{state:?}");
+    async fn reads_the_entry_for_an_offer<S: Storage>(
+        mgr: &IpManager<S>,
+        network: &impl NetworkParams,
+        ip: IpAddr,
+    ) -> Result<()> {
+        mgr.ping_cache.invalidate(&ip).await;
+        for state in [Some(IpState::Reserve), None] {
+            let got = mgr.ping_check_for(ip, &[&[1]], state, network).await;
+            if network.ping_check() {
+                assert!(matches!(got, Err(IpError::DbError(_))), "{ip} {state:?}: {got:?}");
+            } else {
+                assert!(got.is_ok(), "{ip} {state:?}: {got:?}");
+            }
+            assert!(!mgr.ping_cache.contains_key(&ip), "{ip} {state:?}");
         }
-        for ip in [ip, RESERVED] {
-            mgr.ping_insert(ip, false).await;
-        }
-        mgr.ping_check_for(ip, &[1], lease, probing).await?;
-        let mut v4_network = Network::default();
-        v4_network.set_subnet("10.14.0.0/24".parse()?).set_ping_check(true);
-        mgr.ping_check_for(RESERVED, &[1], offer, &v4_network).await?;
-        let cfg = config::DhcpConfig::parse_str(V6_CONFIG.replace("PING", "false"))?;
-        let (_, silent) = cfg.v6().get_first().unwrap();
-        mgr.ping_check_for(ip, &[1], offer, silent).await?;
+        mgr.ping_insert(ip, false).await;
+        mgr.ping_check_for(ip, &[&[1]], Some(IpState::Lease), network).await?;
         Ok(())
     }
 
@@ -2117,9 +2264,23 @@ v6:
         NextExpired,
         /// of a /64 prefix, the others of an address
         ClaimPd,
+        /// of an entry that has not expired, in DHCPv4 only
+        UpdateUnexpired,
     }
 
-    const WRITES: [Write; 3] = [Write::UpdateExpired, Write::NextExpired, Write::ClaimPd];
+    /// Each of them with an address or prefix, which contains `n`.
+    fn writes(n: u8) -> [(Write, IpAddr); 6] {
+        let v4 = v4(&format!("10.16.{n}.1"));
+        let v6 = v6(&format!("2001:db8:{n:x}::"));
+        [
+            (Write::UpdateExpired, v4),
+            (Write::NextExpired, v4),
+            (Write::UpdateUnexpired, v4),
+            (Write::UpdateExpired, v6),
+            (Write::NextExpired, v6),
+            (Write::ClaimPd, v6),
+        ]
+    }
 
     impl Write {
         /// Whether `ip` was written.
@@ -2141,6 +2302,10 @@ v6:
                     Ok(got == Some(ip))
                 }
                 Write::ClaimPd => db.claim_pd(ip, 64, net, id, exp, state).await,
+                Write::UpdateUnexpired => {
+                    let state = state.unwrap_or(IpState::Reserve);
+                    Ok(db.update_unexpired(ip, state, id, exp, Some(id)).await? == Some(ip))
+                }
             }
         }
 
@@ -2185,8 +2350,7 @@ v6:
     #[tokio::test]
     async fn offer_keeps_live_lease() -> TestResult {
         let db = $new.await?;
-        let ip = v6("2001:db8:10::");
-        for write in WRITES {
+        for (write, ip) in writes(1) {
             for state in [Some(IpState::Reserve), None] {
                 let before = write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
                 assert!(write.to(&db, ip, &[1], 60, state).await?, "{write:?} {state:?}");
@@ -2201,23 +2365,29 @@ v6:
     #[tokio::test]
     async fn offer_replaces_expired_lease_and_own_offer() -> TestResult {
         let db = $new.await?;
-        let ip = v6("2001:db8:11::");
         let offer = Some(IpState::Reserve);
-        for write in WRITES {
+        for (write, ip) in writes(2) {
             for (owner, ttl, state) in [
                 (1, -10, IpState::Lease),
                 (1, 0, IpState::Lease),
                 (2, -10, IpState::Lease),
                 (1, 1000, IpState::Reserve),
             ] {
-                write.seed(&db, ip, &[owner], ttl, state).await?;
-                assert!(write.to(&db, ip, &[1], 60, offer).await?, "{write:?} {owner} {ttl}");
+                let before = write.seed(&db, ip, &[owner], ttl, state).await?;
+                let written = write.to(&db, ip, &[1], 60, offer).await?;
+                if let (Write::UpdateUnexpired, ..=0) = (write, ttl) {
+                    assert!(!written, "{owner} {ttl}");
+                    assert_eq!(write.stored(&db, ip).await?, before, "{owner} {ttl}");
+                    continue;
+                }
+                assert!(written, "{write:?} {owner} {ttl}");
                 let got = lease_of(write.stored(&db, ip).await?);
                 assert_eq!(got, (false, Some(vec![1]), 60), "{write:?} {owner} {ttl}");
             }
         }
         // an expired lease without an owner
-        for write in [Write::UpdateExpired, Write::NextExpired] {
+        let recycles = |write| matches!(write, Write::UpdateExpired | Write::NextExpired);
+        for (write, ip) in writes(2).into_iter().filter(|(write, _)| recycles(*write)) {
             write.seed(&db, ip, &[2], 60, IpState::Lease).await?;
             db.update_ip(ip, IpState::Lease, None, secs_from_now(-10)).await?;
             assert!(write.to(&db, ip, &[1], 60, offer).await?, "{write:?}");
@@ -2230,8 +2400,7 @@ v6:
     #[tokio::test]
     async fn commit_after_offer_and_lease() -> TestResult {
         let db = $new.await?;
-        let ip = v6("2001:db8:12::");
-        for write in WRITES {
+        for (write, ip) in writes(3) {
             for stored in [IpState::Reserve, IpState::Lease] {
                 // whether that is later or earlier
                 for ttl in [2000, 60] {
@@ -2260,13 +2429,23 @@ v6:
     #[tokio::test]
     async fn offer_does_not_take_a_lease_of_another_client() -> TestResult {
         let db = $new.await?;
-        let ip = v6("2001:db8:13::");
-        for write in WRITES {
+        for (write, ip) in writes(4) {
             for state in [Some(IpState::Reserve), None] {
                 let before = write.seed(&db, ip, &[2], 1000, IpState::Lease).await?;
                 assert!(!write.to(&db, ip, &[1], 60, state).await?, "{write:?} {state:?}");
                 assert_eq!(write.stored(&db, ip).await?, before, "{write:?} {state:?}");
             }
+        }
+        // nor one without an owner
+        for (write, ip) in writes(4) {
+            if let Write::ClaimPd = write {
+                continue;
+            }
+            write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
+            db.update_ip(ip, IpState::Lease, None, secs_from_now(1000)).await?;
+            let before = write.stored(&db, ip).await?;
+            assert!(!write.to(&db, ip, &[1], 60, Some(IpState::Reserve)).await?, "{write:?}");
+            assert_eq!(write.stored(&db, ip).await?, before, "{write:?}");
         }
         Ok(())
     }
@@ -2275,8 +2454,11 @@ v6:
     #[tokio::test]
     async fn probation_replaces_a_live_lease() -> TestResult {
         let db = $new.await?;
-        let ip = v6("2001:db8:15::");
-        for write in [Write::UpdateExpired, Write::ClaimPd] {
+        for (write, ip) in writes(5) {
+            // which always stores an offer or a lease
+            if let Write::NextExpired = write {
+                continue;
+            }
             write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
             assert!(write.to(&db, ip, &[1], 60, Some(IpState::Probate)).await?, "{write:?}");
             let stored = write.stored(&db, ip).await?;
@@ -2291,10 +2473,17 @@ v6:
     async fn concurrent_offer_and_commit_keep_the_lease() -> TestResult {
         let db = std::sync::Arc::new($new.await?);
         for round in 0..20u8 {
-            for write in [Write::UpdateExpired, Write::ClaimPd] {
-                let ip = v6(&format!("2001:db8:14:{round:x}::"));
-                if let Write::UpdateExpired = write {
-                    write.seed(&*db, ip, &[2], -10, IpState::Lease).await?;
+            for (write, ip) in writes(100 + round) {
+                match write {
+                    Write::UpdateExpired => {
+                        write.seed(&*db, ip, &[2], -10, IpState::Lease).await?;
+                    }
+                    Write::UpdateUnexpired => {
+                        write.seed(&*db, ip, &[1], 20, IpState::Lease).await?;
+                    }
+                    Write::ClaimPd => {}
+                    // skips the entry while the other one writes it
+                    Write::NextExpired => continue,
                 }
                 let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
                 let mut tasks = Vec::new();
@@ -2315,16 +2504,102 @@ v6:
         Ok(())
     }
 
-    /// In DHCPv4 the caller decides whether to write an offer.
+    /// In DHCPv4 the client can request the address as long as it is offered.
     #[tokio::test]
-    async fn v4_offer_replaces_own_lease() -> TestResult {
+    async fn v4_offer_extends_a_lease_that_ends_before_it() -> TestResult {
         let db = $new.await?;
-        let ip = v4("10.16.0.1");
-        for write in [Write::UpdateExpired, Write::NextExpired] {
-            write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
-            assert!(write.to(&db, ip, &[1], 60, Some(IpState::Reserve)).await?, "{write:?}");
-            let got = lease_of(write.stored(&db, ip).await?);
-            assert_eq!(got, (false, Some(vec![1]), 60), "{write:?}");
+        for (write, ip) in writes(6) {
+            for state in [Some(IpState::Reserve), None] {
+                write.seed(&db, ip, &[1], 20, IpState::Lease).await?;
+                assert!(write.to(&db, ip, &[1], 60, state).await?, "{write:?} {ip}");
+                let stored = write.stored(&db, ip).await?;
+                let network = stored.as_ref().map(|state| state.as_ref().network());
+                assert_eq!(network, Some(ip), "{write:?} {ip}");
+                let left = if ip.is_ipv4() { 60 } else { 20 };
+                assert_eq!(lease_of(stored), (true, Some(vec![1]), left), "{write:?} {ip}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A lease only moves to another identifier of the client when it is committed.
+    #[tokio::test]
+    async fn v4_offer_keeps_the_owner_of_a_lease() -> TestResult {
+        let db = $new.await?;
+        let (ip, write) = (v4("10.16.7.1"), Write::UpdateUnexpired);
+        let (lease, offer) = (IpState::Lease, IpState::Reserve);
+        for (stored, state, ttl, expected) in [
+            (lease, offer, 60, (true, Some(vec![1]), 1000)),
+            // both end at the same time
+            (lease, offer, 1000, (true, Some(vec![1]), 1000)),
+            (lease, offer, 2000, (true, Some(vec![1]), 2000)),
+            (offer, offer, 60, (false, Some(vec![2]), 60)),
+            (lease, lease, 60, (true, Some(vec![2]), 60)),
+            (offer, lease, 60, (true, Some(vec![2]), 60)),
+        ] {
+            write.seed(&db, ip, &[1], 1000, stored).await?;
+            let exp = secs_from_now(ttl);
+            let got = db.update_unexpired(ip, state, &[1], exp, Some(&[2])).await?;
+            assert_eq!(got, Some(ip), "{stored:?} {state:?}");
+            assert_eq!(lease_of(db.get(ip).await?), expected, "{stored:?} {state:?}");
+            // it is found under that one only
+            for id in [1, 2] {
+                let found = db.get_id(&[id]).await?;
+                assert_eq!(found.is_some(), expected.1 == Some(vec![id]), "{stored:?} {state:?}");
+            }
+        }
+        write.seed(&db, ip, &[1], 1000, lease).await?;
+        db.update_unexpired(ip, IpState::Probate, &[1], secs_from_now(60), None).await?;
+        let stored = db.get(ip).await?;
+        assert!(matches!(stored, Some(State::Probated(_))), "{stored:?}");
+        assert_eq!(lease_of(stored), (false, None, 60));
+        Ok(())
+    }
+
+    /// `update_unexpired` stores what it is told in DHCPv6, in both backends: no
+    /// DHCPv6 offer is written with it.
+    #[tokio::test]
+    async fn v6_update_unexpired_stores_any_state() -> TestResult {
+        let db = $new.await?;
+        let (ip, write) = (v6("2001:db8:8::"), Write::UpdateUnexpired);
+        write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
+        let exp = secs_from_now(60);
+        let got = db.update_unexpired(ip, IpState::Reserve, &[1], exp, Some(&[2])).await?;
+        assert_eq!(got, Some(ip));
+        assert_eq!(lease_of(db.get(ip).await?), (false, Some(vec![2]), 60));
+        Ok(())
+    }
+
+    /// An offer from a range can skip an entry that is being written, but it never
+    /// undoes the commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_offer_from_a_range_keeps_the_lease() -> TestResult {
+        let db = std::sync::Arc::new($new.await?);
+        for round in 0..20u8 {
+            // an expired lease of another client, and one that is about to end
+            for (owner, ttl) in [(2, -10), (1, 20)] {
+                for ip in [v4("10.16.9.1"), v6("2001:db8:9::")] {
+                    let what = format!("{ip} {owner} {round}");
+                    Write::NextExpired.seed(&*db, ip, &[owner], ttl, IpState::Lease).await?;
+                    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+                    let offer = {
+                        let (db, barrier) =
+                            (std::sync::Arc::clone(&db), std::sync::Arc::clone(&barrier));
+                        tokio::spawn(async move {
+                            barrier.wait().await;
+                            let offer = Some(IpState::Reserve);
+                            Write::NextExpired.to(&*db, ip, &[1], 60, offer).await.map(drop)
+                        })
+                    };
+                    barrier.wait().await;
+                    let lease = Some(IpState::Lease);
+                    let committed = Write::UpdateExpired.to(&*db, ip, &[1], 1000, lease).await?;
+                    offer.await??;
+                    assert!(committed, "{what}");
+                    let got = lease_of(db.get(ip).await?);
+                    assert_eq!(got, (true, Some(vec![1]), 1000), "{what}");
+                }
+            }
         }
         Ok(())
     }

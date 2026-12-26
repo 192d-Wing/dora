@@ -114,9 +114,9 @@ impl From<IpState> for (bool, bool) {
 pub trait Storage: Send + Sync + 'static {
     // send/sync/static required for async trait bounds
     type Error: std::error::Error + Send + Sync + 'static;
-    /// updates if expired & ip matches or if ip & id match. In DHCPv6 an offer
-    /// (`Reserve`, or `None`) leaves a live lease of the same `id` as it is, and
-    /// that counts as success.
+    /// updates if expired & ip matches or if ip & id match. An offer (`Reserve`, or
+    /// `None`) leaves a live lease of the same `id` as it is, and that counts as
+    /// success. In DHCPv4, one that ends before `expires_at` is extended to it.
     async fn update_expired(
         &self,
         ip: IpAddr,
@@ -237,9 +237,10 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Atomically take over the lowest address in `range` that is expired or
     /// already owned by `id`, skipping `exclusions`: an address excluded (or
-    /// reserved) after it was leased must not be handed out again. In DHCPv6 an
-    /// offer (`Reserve`, or `None`) leaves a live lease of the same `id` as it is,
-    /// and that counts as success.
+    /// reserved) after it was leased must not be handed out again. An offer
+    /// (`Reserve`, or `None`) leaves a live lease of the same `id` as it is, and
+    /// that counts as success. In DHCPv4, one that ends before `expires_at` is
+    /// extended to it.
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
@@ -264,7 +265,9 @@ pub trait Storage: Send + Sync + 'static {
         expires_at: SystemTime,
         state: Option<IpState>,
     ) -> Result<Option<IpAddr>, Self::Error>;
-    /// updates if not expired & id & ip match
+    /// updates if not expired & id & ip match. In DHCPv4 an offer (`Reserve`)
+    /// does not replace a lease, which stays under `id`, not `new_id`; one that ends
+    /// before `expires_at` is extended to it.
     async fn update_unexpired(
         &self,
         ip: IpAddr,
@@ -622,29 +625,29 @@ where
         }
     }
 
-    /// [`ping_check`] of an address that was just stored for `id` with `state`. A v6
-    /// offer that met a live lease of the client left it as it is: that address is
-    /// good, and is not probed, because the client itself may answer. The lease is
-    /// read before the probe on purpose. One that is stored while the probe is under
-    /// way says nothing about who answers it.
+    /// [`ping_check`] of an address that was just stored with `state` for the client
+    /// that may have a lease of it under one of `ids`. An offer that met a live lease
+    /// of the client left it a lease: that address is good, and is not probed, because
+    /// the client itself may answer. The lease is read before the probe on purpose.
+    /// One that is stored while the probe is under way says nothing about who answers
+    /// it.
     ///
     /// [`ping_check`]: IpManager::ping_check
-    async fn ping_check_for<N: NetworkParams>(
+    pub async fn ping_check_for<N: NetworkParams>(
         &self,
         ip: IpAddr,
-        id: &[u8],
+        ids: &[&[u8]],
         state: Option<IpState>,
         network: &N,
     ) -> Result<(), IpError<T::Error>> {
         let offer = matches!(state, None | Some(IpState::Reserve));
         if network.ping_check()
-            && ip.is_ipv6()
             && offer
             && let Some(State::Leased(info)) = self.store.get(ip).await?
-            && info.id() == Some(id)
+            && info.id().is_some_and(|id| ids.contains(&id))
             && info.expires_at() > SystemTime::now()
         {
-            debug!(?ip, ?id, "offering the address the client has a lease of");
+            debug!(?ip, ?ids, "offering the address the client has a lease of");
             return Ok(());
         }
         self.ping_check(ip, network).await
@@ -814,7 +817,7 @@ where
             if range.contains(ip) {
                 // ping_check probates the entry (holding it out for the full
                 // probation period) if it's found in use.
-                match self.ping_check_for(ip, id, state, network).await {
+                match self.ping_check_for(ip, &[id], state, network).await {
                     Ok(()) => return Ok(ip),
                     Err(err @ IpError::DbError(_)) => return Err(err),
                     Err(err) => {
@@ -874,7 +877,7 @@ where
                 );
                 if recycling_other {
                     // probates the address (via ping_check) if it's in use
-                    self.ping_check_for(ip, id, state, network).await?;
+                    self.ping_check_for(ip, &[id], state, network).await?;
                 }
                 Ok(())
             } else {
@@ -886,7 +889,7 @@ where
         // answers, ping_check probates the row (and this returns AddrInUse via
         // `?`); otherwise the insert stands as the client's reservation.
         self.store.insert(ip, subnet, id, expires_at, state).await?;
-        self.ping_check_for(ip, id, state, network).await?;
+        self.ping_check_for(ip, &[id], state, network).await?;
 
         Ok(())
     }
@@ -894,7 +897,8 @@ where
     /// Claim a specific address for a client, if it is free, expired or already
     /// theirs: an address is not reallocated while its lease
     /// runs (RFC 2131 §2.2). The entry is kept under `key`; `also` is another
-    /// identifier the same client may hold the address under.
+    /// identifier the same client may hold the address under. An offer leaves a
+    /// lease there until the client requests the address.
     /// Returns
     ///     `Err(AddrInUse)` if another client holds the address
     ///     `Err(DbError)` if storage failed
@@ -1158,6 +1162,21 @@ where
         Ok(self
             .store
             .update_unexpired(ip, IpState::Lease, id, expires_at, Some(id))
+            .await?)
+    }
+
+    /// Hold a DHCPv4 address `id` has for an offer until `expires_at`. A lease stays
+    /// one and never ends earlier than before. `None` if `id` has no unexpired entry
+    /// there.
+    pub async fn hold(
+        &self,
+        ip: Ipv4Addr,
+        id: &[u8],
+        expires_at: SystemTime,
+    ) -> Result<Option<IpAddr>, IpError<T::Error>> {
+        Ok(self
+            .store
+            .update_unexpired(ip.into(), IpState::Reserve, id, expires_at, Some(id))
             .await?)
     }
 
