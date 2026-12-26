@@ -281,8 +281,8 @@ where
             debug!(?ip, "reserved address is in use by another client");
             return Ok(false);
         }
-        // The client's lease is left alone, as in `discover`, but it must last
-        // until the REQUEST.
+        // The client's lease stays one, as in `discover`, but it must last until the
+        // REQUEST.
         if grant == Grant::Offer
             && let Some(State::Leased(info)) = &current
             && info.expires_at() > SystemTime::now()
@@ -290,11 +290,7 @@ where
         {
             let offered_until = grant.expires_at(Duration::ZERO);
             if info.expires_at() >= offered_until
-                || self
-                    .ip_mgr
-                    .renew(ip.into(), id, offered_until)
-                    .await?
-                    .is_some()
+                || self.ip_mgr.hold(ip, id, offered_until).await?.is_some()
             {
                 return Ok(true);
             }
@@ -308,11 +304,33 @@ where
         // Probe an address that was last someone else's (RFC 2131 §2.2). Without
         // an entry, the client itself may be using it and would answer.
         let recycled = current.is_some_and(|state| !client.holds(state.as_ref()));
-        if recycled && let Err(err) = self.ip_mgr.ping_check(ip.into(), network).await {
-            warn!(?err, "reserved address is in use by an unknown host");
-            return Ok(false);
+        Ok(!recycled || self.probe_reserved(client, network, grant).await?)
+    }
+
+    /// Probe the reserved address, which was just claimed, unless it is offered to a
+    /// client that has a lease of it by now. Returns `false` if it is in use.
+    async fn probe_reserved(
+        &self,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        grant: Grant,
+    ) -> Result<bool> {
+        // what `claim_reserved` can have found a lease of the client under
+        let ids = [&client.key[..], &client.ids.client_id[..]];
+        let probed =
+            self.ip_mgr
+                .ping_check_for(client.res.ip().into(), &ids, grant.state(), network);
+        match probed.await {
+            Ok(()) => Ok(true),
+            // no answer: storage says nothing about the address
+            Err(err @ IpError::DbError(_)) => {
+                Err(err).context("failed to look up a reserved address")
+            }
+            Err(err) => {
+                warn!(?err, "reserved address is in use by an unknown host");
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 
     /// Claim the reserved address, last seen in storage as `current`. Returns
@@ -446,6 +464,20 @@ v4:
                   options: { values: {} }
                   match: { options: { values: { 12: { type: str, value: "printer" } } } }
 "#;
+    /// Every address of this network answers a probe.
+    static PROBED_YAML: &str = r#"
+v4:
+    networks:
+        127.0.0.0/24:
+            ping_check: true
+            server_id: 127.0.0.1
+            reservations:
+                - ip: 127.0.0.5
+                  config: { lease_time: { default: 3600 } }
+                  options: { values: {} }
+                  match: { chaddr: "02:00:00:00:00:01" }
+"#;
+    const PROBED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
     const RESERVED: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 120);
     const OUTSIDE: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 200);
     const BY_CLIENT_ID: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 201);
@@ -1578,6 +1610,102 @@ v4:
         Ok(())
     }
 
+    /// The client's lease was not found, but it is there by the time the reserved
+    /// address is claimed for the offer. It stays as it is, whichever identifier it
+    /// is under, until the REQUEST.
+    #[tokio::test]
+    #[traced_test]
+    async fn offer_of_a_reserved_address_keeps_the_lease() -> Result<()> {
+        let client = Client(1, None);
+        for owner in [key(1), mac(1)] {
+            let server = Server::start().await?;
+            let network = server.leases.cfg.v4().network(RESERVED).unwrap();
+            let res = network.get_reservations().find(|res| res.ip() == RESERVED);
+            let ids = ClientIds {
+                client_id: mac(1),
+                chaddr: mac(1),
+            };
+            let reserved = ReservedClient::new(res.unwrap(), &ids);
+            let addr = Ipv4Addr::new(192, 168, 0, 1);
+            let ctx = blank_ctx((addr, 67).into(), addr, addr, T::Discover)?;
+
+            server
+                .lease_to(&owner, RESERVED, SystemTime::now() + HOUR)
+                .await;
+            let before = server.state(RESERVED).await;
+            let claimed = server
+                .leases
+                .claim_reserved(&ctx, &reserved, network, Grant::Offer, None)
+                .await?;
+            assert!(claimed);
+            assert_eq!(server.state(RESERVED).await, before);
+            assert_eq!(server.leased_to(RESERVED).await, Some(owner));
+
+            assert!(acked(&server.selecting(client, RESERVED).await, RESERVED));
+            assert_eq!(server.leased_to(RESERVED).await, Some(key(1)));
+        }
+        Ok(())
+    }
+
+    /// A client's DISCOVER that is handled at the same time as its REQUEST doesn't
+    /// change the lease it gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn discover_and_request_at_once() -> Result<()> {
+        let pool = Ipv4Addr::new(192, 168, 0, 100);
+        let soon = Duration::from_secs(20);
+        // with a reservation and without
+        for (client, ip, lease) in [
+            (Client(1, None), RESERVED, 2 * HOUR),
+            (Client(9, None), pool, HOUR),
+        ] {
+            let store = new_test_store().await?;
+            let server = Server::new(YAML, store.clone(), &RuntimeReservations::new())?;
+            let server = Arc::new(server);
+            // a new lease, and one that is about to end
+            for (round, renewed) in (0..20).flat_map(|n| [(n, false), (n, true)]) {
+                let what = format!("{ip}, round {round}, renewed: {renewed}");
+                for entry in store.select_all().await? {
+                    store.delete(entry.as_ref().ip()).await?;
+                }
+                if renewed {
+                    let id = if ip == RESERVED { key(1) } else { mac(9) };
+                    server.lease_to(&id, ip, SystemTime::now() + soon).await;
+                }
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let discover = {
+                    let (server, barrier) = (Arc::clone(&server), Arc::clone(&barrier));
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        server.discover(client).await
+                    })
+                };
+                let request = {
+                    let server = Arc::clone(&server);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        server.selecting(client, ip).await
+                    })
+                };
+                discover.await?;
+                let mut ack = request.await?;
+                // one that isn't answered, because both added the same entry, is
+                // sent again
+                if ack.is_none() {
+                    ack = server.selecting(client, ip).await;
+                }
+                assert!(acked(&ack, ip), "{what}: {ack:?}");
+                assert!(server.leased_to(ip).await.is_some(), "{what}");
+                let left = server
+                    .expires_at(ip)
+                    .await
+                    .duration_since(SystemTime::now())?;
+                assert!(left > lease - Duration::from_secs(10), "{what}: {left:?}");
+                assert!(acked(&server.renewing(client, ip).await, ip), "{what}");
+            }
+        }
+        Ok(())
+    }
+
     /// While another client has a lease of it, a reserved address is neither
     /// offered nor acknowledged; the client gets it when that lease has ended.
     #[tokio::test]
@@ -2109,23 +2237,10 @@ v4:
     }
 
     /// Only an address that another client had before is probed, and only for a
-    /// DISCOVER. Every address of this network answers.
+    /// DISCOVER.
     #[tokio::test]
     #[traced_test]
     async fn recycled_reserved_address_is_probed() -> Result<()> {
-        let yaml = r#"
-v4:
-    networks:
-        127.0.0.0/24:
-            ping_check: true
-            server_id: 127.0.0.1
-            reservations:
-                - ip: 127.0.0.5
-                  config: { lease_time: { default: 3600 } }
-                  options: { values: {} }
-                  match: { chaddr: "02:00:00:00:00:01" }
-"#;
-        let ip = Ipv4Addr::new(127, 0, 0, 5);
         let ended = SystemTime::now() - HOUR;
         let client = Client(1, None);
         for (last, discover, answered) in [
@@ -2134,19 +2249,83 @@ v4:
             (Some(OTHER.to_vec()), true, false),
             (Some(OTHER.to_vec()), false, true),
         ] {
-            let server = Server::new(yaml, new_test_store().await?, &RuntimeReservations::new())?;
+            let server = Server::new(
+                PROBED_YAML,
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )?;
             if let Some(id) = &last {
-                server.lease_to(id, ip, ended).await;
+                server.lease_to(id, PROBED, ended).await;
             }
             let answer = if discover {
                 server.discover(client).await
             } else {
-                server.renewing(client, ip).await
+                server.renewing(client, PROBED).await
             };
             assert_eq!(answer.is_some(), answered, "{last:?} {discover}");
-            let state = server.state(ip).await;
+            let state = server.state(PROBED).await;
             assert_eq!(matches!(state, Some(State::Probated(_))), !answered);
         }
+        Ok(())
+    }
+
+    /// The reserved address is good for an offer if the client has a lease of it, under
+    /// either identifier, and is probed otherwise. If the entry can't be read, that is
+    /// an error and says nothing about the address.
+    #[tokio::test]
+    #[traced_test]
+    async fn offered_reserved_address_is_probed_without_a_lease() -> Result<()> {
+        const CLIENT_ID: &[u8] = b"\0os";
+        let ids = ClientIds {
+            client_id: CLIENT_ID.to_vec(),
+            chaddr: mac(1),
+        };
+        let store = new_test_store().await?;
+        let server = Server::new(PROBED_YAML, store.clone(), &RuntimeReservations::new())?;
+        let network = server.leases.cfg.v4().network(PROBED).unwrap();
+        let res = network.get_reservations().next().unwrap();
+        let client = ReservedClient::new(res, &ids);
+        let (now, key) = (SystemTime::now(), key(1));
+        let (later, ended) = (now + HOUR, now - HOUR);
+        let (offer, lease) = (IpState::Reserve, IpState::Lease);
+        for (id, state, expires_at, grant, good) in [
+            (&key[..], lease, later, Grant::Offer, true),
+            (CLIENT_ID, lease, later, Grant::Offer, true),
+            (OTHER, lease, later, Grant::Offer, false),
+            (&key[..], offer, later, Grant::Offer, false),
+            (&key[..], lease, ended, Grant::Offer, false),
+            (&key[..], lease, later, Grant::Lease, false),
+            (CLIENT_ID, lease, later, Grant::Lease, false),
+        ] {
+            let what = format!("{id:?} {state:?} {expires_at:?} {grant:?}");
+            store.delete(PROBED.into()).await?;
+            let subnet = network.subnet().into();
+            store
+                .insert(PROBED.into(), subnet, id, expires_at, Some(state))
+                .await?;
+            let before = server.state(PROBED).await;
+            let got = server
+                .leases
+                .probe_reserved(&client, network, grant)
+                .await?;
+            assert_eq!(got, good, "{what}");
+            let after = server.state(PROBED).await;
+            if good {
+                assert_eq!(after, before, "{what}");
+            } else {
+                assert!(
+                    matches!(after, Some(State::Probated(_))),
+                    "{what}: {after:?}"
+                );
+            }
+        }
+        // no entry, so nothing that could go on probation
+        store.delete(PROBED.into()).await?;
+        let probe = || server.leases.probe_reserved(&client, network, Grant::Offer);
+        assert!(!probe().await?);
+
+        store.fail_for_test().await;
+        assert!(probe().await.is_err());
         Ok(())
     }
 
