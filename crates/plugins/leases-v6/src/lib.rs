@@ -1991,6 +1991,111 @@ v6:
         Ok(())
     }
 
+    /// The search for a free address can come upon a lease the client was given since
+    /// its leases were looked up: that is what it is offered then.
+    #[tokio::test]
+    async fn offer_from_the_ranges_keeps_the_lease() -> Result<()> {
+        let dora = Dora::new().await?;
+        let plugin = LeasesV6::new(Arc::clone(&dora.cfg), Arc::clone(&dora.ip_mgr));
+        let (addr, id) = ("2001:db8:1::100", binding_id(&DUID, 1));
+        let network = dora.cfg.v6().get_network_by_addr(addr.parse()?);
+        let network = network.context("network")?;
+        let expires_at = SystemTime::now() + Duration::from_secs(3000);
+        let ip: IpAddr = addr.parse()?;
+        dora.ip_mgr
+            .try_ip(ip, ip, &id, expires_at, network, Some(IpState::Lease))
+            .await?;
+        let got = plugin
+            .allocate_from_ranges(&[network], &id, IpState::Reserve)
+            .await?;
+        assert_eq!(got.map(|(ip, ..)| IpAddr::V6(ip)), Some(ip));
+        assert!(dora.leased(addr).await?);
+        assert_eq!(dora.stored(addr).await?, Some((Some(id), 3000)));
+        Ok(())
+    }
+
+    /// A client's Solicit that is handled at the same time as its Request doesn't
+    /// change the leases it gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn solicit_and_request_at_once() -> Result<()> {
+        for reserved in [false, true] {
+            let dora = Arc::new(Dora::new().await?);
+            if reserved {
+                dora.reserve(&DUID, "fd00:1::100", Some("fd00:100::/64"));
+            }
+            for round in 0..20 {
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let send = |msg_type| {
+                    let (dora, barrier) = (Arc::clone(&dora), Arc::clone(&barrier));
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        let ias = [na(1, &[]), pd(1, &[])];
+                        dora.handle(&DUID, msg_type, Via::Direct, &ias).await
+                    })
+                };
+                let (solicit, request) = (send(T::Solicit), send(T::Request));
+                // one that isn't answered, because both added the same entry, is
+                // sent again
+                let _ = solicit.await?;
+                let reply = match request.await? {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        let ias = [na(1, &[]), pd(1, &[])];
+                        dora.handle(&DUID, T::Request, Via::Direct, &ias).await?
+                    }
+                };
+                let what = format!("reserved: {reserved}, round {round}");
+                let leases = leases(&reply.context("no reply")?);
+                assert_eq!(leases.len(), 2, "{what}");
+                let id = binding_id(&DUID, 1);
+                for (lease, valid) in &leases {
+                    assert!(dora.leased(lease).await?, "{what}: {lease}");
+                    let stored = dora.stored(lease).await?;
+                    assert_eq!(stored, Some((Some(id.clone()), *valid)), "{what}: {lease}");
+                }
+                let renew = [na(1, &[&leases[0].0]), pd(1, &[&leases[1].0])];
+                let renewed = dora.handle(&DUID, T::Renew, Via::Direct, &renew).await?;
+                assert_eq!(
+                    self::leases(&renewed.context("no reply")?),
+                    leases,
+                    "{what}"
+                );
+
+                // the next round starts without any
+                for held in dora.ip_mgr.held_v6(&id).await? {
+                    dora.ip_mgr.release_ip(held.as_ref().ip(), &id).await?;
+                }
+                for held in dora.ip_mgr.held_pd(&id).await? {
+                    let info = held.as_ref();
+                    let len = info.delegated_len().context("a prefix")?;
+                    dora.ip_mgr.release_pd(info.ip(), len, &id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The address and then the prefix in a message, with their valid lifetimes.
+    fn leases(msg: &v6::Message) -> Vec<(String, u64)> {
+        let ias = [OptionCode::IANA, OptionCode::IAPD];
+        ias.into_iter()
+            .filter_map(|code| msg.opts().get(code))
+            .flat_map(|ia| match ia {
+                DhcpOption::IANA(ia) => ia.opts.iter(),
+                DhcpOption::IAPD(ia) => ia.opts.iter(),
+                opt => panic!("unexpected {opt:?}"),
+            })
+            .filter_map(|opt| match opt {
+                DhcpOption::IAAddr(a) => Some((a.addr.to_string(), a.valid_life.into())),
+                DhcpOption::IAPrefix(p) => Some((
+                    format!("{}/{}", p.prefix_ip, p.prefix_len),
+                    p.valid_lifetime.into(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A Solicit with Rapid Commit is a commit (RFC 8415 §18.3.1): the client gets the
     /// address reserved for it, and the older one on this link is released.
     #[tokio::test]
