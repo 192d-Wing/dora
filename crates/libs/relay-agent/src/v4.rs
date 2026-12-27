@@ -7,7 +7,7 @@
 use std::net::Ipv4Addr;
 
 use crate::{
-    config::{ClientInterface, ClientReply, Config, V4},
+    config::{ClientReply, ClientV4, V4},
     counters::DropReason,
     iface::{HostAddresses, is_unicast},
 };
@@ -65,7 +65,7 @@ pub struct RxMeta {
 /// Where a reply goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply {
-    /// position in [`Config::client_interfaces`]
+    /// position in [`V4::client_interfaces`]
     pub client: usize,
     pub delivery: Delivery,
 }
@@ -113,7 +113,7 @@ fn check_destination(meta: &RxMeta, host: &HostAddresses) -> Result<(), DropReas
 pub fn forward_request(
     buf: &mut [u8],
     meta: &RxMeta,
-    client: &ClientInterface,
+    client: &ClientV4,
     v4: &V4,
     host: &HostAddresses,
 ) -> Result<(), DropReason> {
@@ -180,10 +180,9 @@ fn write(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), DropReason> {
 pub fn forward_reply(
     buf: &[u8],
     meta: &RxMeta,
-    config: &Config,
+    v4: &V4,
     host: &HostAddresses,
 ) -> Result<Reply, DropReason> {
-    let v4 = &config.v4;
     if !v4.reply_from.iter().any(|net| net.contains(&meta.source)) {
         return Err(DropReason::UnknownServer);
     }
@@ -200,7 +199,7 @@ pub fn forward_reply(
     // be silently discarded" (RFC 1542 §4.1.2). Validation made sure that no two
     // interfaces have the same.
     let giaddr = addr::<GIADDR>(header);
-    let client = config
+    let client = v4
         .client_interfaces
         .iter()
         .position(|client| client.giaddr == giaddr)

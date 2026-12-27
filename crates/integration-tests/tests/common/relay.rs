@@ -47,6 +47,30 @@ pub const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 
 const TEST_ENDS: [&str; 3] = ["relaycli1", "relaycli2", "relaysrv"];
 
+/// Whether this test is running as root. If not, it is run again with sudo, and
+/// the caller has nothing to do.
+pub fn as_root(test: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self").unwrap().uid() == 0 {
+        return true;
+    }
+    let mut command = std::process::Command::new("sudo");
+    command.arg("env");
+    // sudo resets the environment
+    for name in ["DATABASE_URL", "DORA_TEST_DB_HOST"] {
+        if let Ok(value) = std::env::var(name) {
+            command.arg(format!("{name}={value}"));
+        }
+    }
+    let status = command
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .status()
+        .expect("failed to run sudo");
+    assert!(status.success(), "{test} failed as root: {status:?}");
+    false
+}
+
 /// The namespace and its links. Removed on drop.
 pub struct Links(());
 
@@ -127,12 +151,12 @@ pub struct RelayProcess {
     log: String,
 }
 
-fn command(config: &str, args: &[&str]) -> Command {
+fn command(netns: &str, config: &str, args: &[&str]) -> Command {
     let config = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
     // `ip` replaces itself with the program, so signals reach it
     let mut command = Command::new("ip");
     command
-        .args(["netns", "exec", NETNS, &bin_path("dora-relay"), "-c"])
+        .args(["netns", "exec", netns, &bin_path("dora-relay"), "-c"])
         .args([&config, "--dora-log", "debug"])
         .args(args)
         .env("NO_COLOR", "1")
@@ -186,7 +210,7 @@ fn wait(child: &mut Child) -> Option<ExitStatus> {
 
 /// Run `dora-relay` until it exits: status, stdout and stderr.
 pub fn run_relay(config: &str, args: &[&str]) -> (ExitStatus, String) {
-    output(command(config, args))
+    output(command(NETNS, config, args))
 }
 
 pub fn output(mut command: Command) -> (ExitStatus, String) {
@@ -257,12 +281,17 @@ impl Drop for Unprivileged {
     }
 }
 
-/// Run `f` in the relay's namespace. The namespace belongs to the thread, so that
-/// of the test doesn't change; a socket opened in `f` stays where it was opened.
+/// Run `f` in the relay's namespace.
 pub fn within_netns<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    within(NETNS, f)
+}
+
+/// Run `f` in a namespace. The namespace belongs to the thread, so that of the test
+/// doesn't change; a socket opened in `f` stays where it was opened.
+pub fn within<T: Send>(netns: &str, f: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| {
         let thread = scope.spawn(|| {
-            let netns = File::open(format!("/var/run/netns/{NETNS}")).unwrap();
+            let netns = File::open(format!("/var/run/netns/{netns}")).unwrap();
             // SAFETY: a plain system call with a descriptor that is open
             let result = unsafe { nix::libc::setns(netns.as_raw_fd(), nix::libc::CLONE_NEWNET) };
             assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
@@ -275,7 +304,11 @@ pub fn within_netns<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 impl RelayProcess {
     /// Start it and wait until its sockets are open.
     pub fn start(config: &str, name: &str) -> Self {
-        Self::spawn(command(config, &[]), name)
+        Self::start_in(NETNS, config, name)
+    }
+
+    pub fn start_in(netns: &str, config: &str, name: &str) -> Self {
+        Self::spawn(command(netns, config, &[]), name)
     }
 
     pub fn spawn(mut command: Command, name: &str) -> Self {
@@ -320,6 +353,13 @@ impl RelayProcess {
             thread::sleep(Duration::from_millis(100));
         }
         panic!("{text:?} not logged {count} times:\n{}", self.log());
+    }
+
+    /// Wait until it ends by itself, which has to be with an error. Returns its log.
+    pub fn wait_for_failure(mut self) -> String {
+        let status = wait(&mut self.child).and_then(|status| status.code());
+        assert_eq!(status, Some(1), "{}", self.log());
+        self.log()
     }
 
     /// A line of `/proc/<pid>/status`, without its name.

@@ -4,7 +4,8 @@
     "title": "dora-relay schema",
     "description": "configuration of the DHCP relay agent, dora-relay",
     "type": "object",
-    "required": ["upstream_interfaces", "v4", "client_interfaces"],
+    "required": ["upstream_interfaces", "client_interfaces"],
+    "anyOf": [{ "required": ["v4"] }, { "required": ["v6"] }],
     "additionalProperties": false,
     "properties": {
         "upstream_interfaces": {
@@ -16,6 +17,7 @@
             "items": { "$ref": "#/definitions/interface_name" }
         },
         "v4": {
+            "description": "relay DHCPv4 for the client interfaces that have `v4`",
             "type": "object",
             "required": ["servers"],
             "additionalProperties": false,
@@ -67,6 +69,61 @@
                 }
             }
         },
+        "v6": {
+            "description": "relay DHCPv6 for the client interfaces that have `v6`",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "servers": {
+                    "description": "every message goes to each of them (default: the multicast address ff05::1:3, on every upstream interface; this needs `reply_from`)",
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "required": ["address"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "address": {
+                                "description": "global or unique local unicast address of a DHCPv6 server",
+                                "type": "string",
+                                "format": "ipv6"
+                            },
+                            "reply_from": {
+                                "description": "source addresses of this server's replies, /48 or longer (default: `address`)",
+                                "type": ["array", "null"],
+                                "minItems": 1,
+                                "maxItems": 16,
+                                "items": { "$ref": "#/definitions/ipv6_network" }
+                            }
+                        }
+                    }
+                },
+                "reply_from": {
+                    "description": "source addresses of all replies, /48 or longer; needed without `servers`, and refused with it",
+                    "type": "array",
+                    "default": [],
+                    "maxItems": 16,
+                    "items": { "$ref": "#/definitions/ipv6_network" }
+                },
+                "source_address": {
+                    "description": "address of this host from which messages are sent to the servers (default: chosen by the kernel)",
+                    "type": ["string", "null"],
+                    "format": "ipv6"
+                }
+            },
+            "if": {
+                "required": ["servers"],
+                "properties": { "servers": { "type": "array" } }
+            },
+            "then": {
+                "properties": { "reply_from": { "maxItems": 0 } }
+            },
+            "else": {
+                "required": ["reply_from"],
+                "properties": { "reply_from": { "minItems": 1 } }
+            }
+        },
         "client_interfaces": {
             "description": "interfaces from which requests are relayed",
             "type": "array",
@@ -74,17 +131,18 @@
             "maxItems": 1024,
             "items": {
                 "type": "object",
-                "required": ["name", "v4"],
+                "required": ["name"],
+                "anyOf": [{ "required": ["v4"] }, { "required": ["v6"] }],
                 "additionalProperties": false,
                 "properties": {
                     "name": { "$ref": "#/definitions/interface_name" },
                     "downstream_relays": {
-                        "description": "accept messages that were relayed before, and option 82 added on this link",
+                        "description": "accept messages that were relayed before, for DHCPv6 also by an LDRA, and option 82 added on this link; for DHCPv6 also Leasequery",
                         "type": "boolean",
                         "default": false
                     },
                     "rate_limit": {
-                        "description": "client messages per second; a message counts once for each started 1500 bytes, but never more than `rate_limit`",
+                        "description": "client messages per second, for DHCPv4 and DHCPv6 each; a message counts once for each started 1500 bytes, but never more than `rate_limit`",
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100000,
@@ -101,6 +159,36 @@
                                 "format": "ipv4"
                             }
                         }
+                    },
+                    "v6": {
+                        "description": "relay DHCPv6 from this interface; `{}` for the defaults",
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "link_address": {
+                                "description": "global or unique local address of this interface that tells the server the network of the client (default: the only one, apart from temporary and deprecated ones)",
+                                "type": ["string", "null"],
+                                "format": "ipv6"
+                            },
+                            "interface_id": {
+                                "description": "Interface-Id option, 1 to 128 bytes, different for each interface (default: `name`)",
+                                "oneOf": [
+                                    { "type": "null" },
+                                    { "type": "string", "minLength": 1, "maxLength": 128 },
+                                    {
+                                        "type": "object",
+                                        "required": ["hex"],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "hex": {
+                                                "type": "string",
+                                                "pattern": "^([0-9A-Fa-f]{2}){1,128}$"
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
                     }
                 }
             }
@@ -111,6 +199,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 15
+        },
+        "ipv6_network": {
+            "description": "IPv6 network, /48 or longer",
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8])$"
         }
     }
 }

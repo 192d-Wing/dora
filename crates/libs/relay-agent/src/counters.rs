@@ -32,11 +32,11 @@ drop_reasons! {
     Truncated => "truncated",
     /// above the `rate_limit` of the interface
     RateLimited => "rate_limited",
-    /// shorter than a BOOTP message
+    /// shorter than the header of a message, or than the minimum for BOOTP
     TooShort => "too_short",
     /// not a request from a client link, not a reply from a server
     BadOpcode => "bad_opcode",
-    /// a reply from a client link: a rogue server
+    /// a message of a server from a client link: a rogue server
     ReplyFromClientLink => "reply_from_client_link",
     /// `hlen` above the 16 bytes of `chaddr`
     BadHlen => "bad_hlen",
@@ -62,6 +62,25 @@ drop_reasons! {
     UnknownGiaddr => "unknown_giaddr",
     /// `yiaddr` or `chaddr` in a reply can't be that of a client
     BadClientAddress => "bad_client_address",
+    /// DHCPv6: a request whose source address can't be answered
+    BadSource => "bad_source",
+    /// DHCPv6: a client's message that wasn't sent by multicast
+    UnicastFromClient => "unicast_from_client",
+    /// DHCPv6: a Leasequery, and the interface has no `downstream_relays`
+    UntrustedLeasequery => "untrusted_leasequery",
+    /// DHCPv6: with what a relay agent adds, larger than a UDP datagram can be
+    TooLarge => "too_large",
+    /// DHCPv6: from an upstream interface, but not a Relay-reply
+    BadMessageType => "bad_message_type",
+    /// DHCPv6: a Relay-reply without a message in it
+    NoRelayMessage => "no_relay_message",
+    /// DHCPv6: a Relay-reply with two messages or two Interface-Ids
+    RepeatedOption => "repeated_option",
+    /// DHCPv6: a reply whose Interface-Id, or link-address without one, is that of no
+    /// client interface
+    UnknownLink => "unknown_link",
+    /// DHCPv6: `peer-address` in a reply can't be that of a client or relay agent
+    BadPeerAddress => "bad_peer_address",
 }
 
 /// Counters of one interface.

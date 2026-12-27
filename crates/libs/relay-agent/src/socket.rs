@@ -1,5 +1,5 @@
-//! The sockets: UDP port 67 with packet info, and frames to clients that have no
-//! address yet.
+//! The sockets for DHCPv4: UDP port 67 with packet info, and frames to clients that
+//! have no address yet.
 
 use std::{
     io::{self, IoSlice, IoSliceMut},
@@ -30,11 +30,11 @@ pub const BUFFER_SIZE: usize = 65_536;
 const STALLED_QUEUE: usize = 212_992;
 /// What the kernel is asked for; it grants up to `net.core.rmem_max`. A burst on
 /// one link takes less from the others if there is more room.
-const RECEIVE_BUFFER: usize = 1 << 20;
+pub(crate) const RECEIVE_BUFFER: usize = 1 << 20;
 
 /// The send buffer with which one of `servers` still gets every message while the
 /// others are down: a full queue for each of those, and as much for the rest.
-const fn needed_send_buffer(servers: usize) -> usize {
+pub(crate) const fn needed_send_buffer(servers: usize) -> usize {
     servers.saturating_mul(STALLED_QUEUE)
 }
 
@@ -46,7 +46,7 @@ pub fn needed_wmem_max(size: usize, servers: usize) -> Option<usize> {
     (size < needed).then_some(needed.div_ceil(2))
 }
 
-const NONBLOCKING: SockFlag = SockFlag::SOCK_NONBLOCK.union(SockFlag::SOCK_CLOEXEC);
+pub(crate) const NONBLOCKING: SockFlag = SockFlag::SOCK_NONBLOCK.union(SockFlag::SOCK_CLOEXEC);
 
 /// Every address of this host, UDP port 67.
 ///

@@ -9,38 +9,67 @@
 # 1 to 8.
 upstream_interfaces: [eth0]
 
+# DHCPv4 and DHCPv6 don't depend on each other. Leave out the section of the one that
+# isn't relayed, here and at the client interfaces.
 v4:
   # 1 to 8. Every request goes to each of them.
   servers:
     - address: 192.0.2.10
-      # Source addresses of this server's replies, /24 or longer. By default only
-      # `address`. List others if the server answers from them, as one behind an
+      # Source addresses of this server's replies, up to 16, /24 or longer. By default
+      # only `address`. List others if the server answers from them, as one behind an
       # anycast address may.
       reply_from: [192.0.2.10/32]
     - address: 192.0.2.11
   # Drop requests that passed through more relay agents than this. 1 to 16.
   max_hops: 4
   # How to send replies to clients that don't ask for a broadcast: `unicast`, which
-  # needs CAP_NET_RAW, or `broadcast`.
+  # needs CAP_NET_RAW, or `broadcast`, which doesn't.
   client_reply: unicast
   # Accept client messages of less than 300 bytes, the minimum in RFC 1542. Some
   # small clients send them. Replies of the servers may always be shorter.
   accept_short_messages: false
 
+v6:
+  # 1 to 8. Every message goes to each of them. Without `servers`, messages go to the
+  # multicast address ff05::1:3 on every upstream interface. That needs `reply_from`
+  # one level up, next to `source_address`: the source addresses of all replies.
+  # Servers beyond the upstream link then can answer only if each upstream interface has a
+  # global or unique local address, or `source_address` is set.
+  servers:
+    - address: 2001:db8:f::10
+      # Source addresses of this server's replies, up to 16, /48 or longer. By default
+      # only `address`.
+      reply_from: [2001:db8:f::10/128]
+    - address: 2001:db8:f::11
+  # Address of this host to send from. By default the kernel chooses. The servers send
+  # their replies to it.
+  source_address: 2001:db8::2
+
 # Where the clients are, 1 to 1024. Nothing is relayed from an interface that isn't
 # listed.
 client_interfaces:
   - name: eth1
-    # true: accept messages that another relay agent forwarded, and option 82 that a
-    # switch added. Only for links where no client can send them itself.
+    # true: accept messages that another relay agent forwarded (for DHCPv6 also a
+    # switch, as a lightweight one), and option 82 that a switch added. For DHCPv6 also
+    # Leasequery, which asks a server about other clients. Only for links where no client
+    # can send any of these itself.
     downstream_relays: false
-    # Messages per second from all clients on this link together, 1 to 100000. What
-    # exceeds it is dropped. A message counts once for each started 1500 bytes, but
-    # never more than the whole limit.
+    # Messages per second from all clients on this link together, 1 to 100000. DHCPv4
+    # and DHCPv6 have this limit each. What exceeds it is dropped. A message counts once
+    # for each started 1500 bytes, but never more than the whole limit.
     rate_limit: 1000
     v4:
       # Address of this interface that tells the server which network the client is
       # in. May be left out if the interface has only one.
       giaddr: 198.51.100.1
+    v6:
+      # The same for DHCPv6: a global or unique local address. Temporary addresses are
+      # refused.
+      link_address: 2001:db8:1::1
+      # Identifies this interface in the replies of the servers, and may be used in
+      # their config. A string, or bytes as `{hex: "0102ff"}`. By default the name of the
+      # interface.
+      interface_id: eth1
   - name: eth2
     v4: {}
+    v6: {}

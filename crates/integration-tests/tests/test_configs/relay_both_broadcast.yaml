@@ -1,0 +1,14 @@
+# For tests/relay_v6.rs: which rights both protocols need, with DHCPv4 replies by
+# broadcast
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.10
+    client_reply: broadcast
+v6:
+    servers:
+        - address: 2001:db8::1
+client_interfaces:
+    - name: relayc1
+      v4: {}
+      v6: {}

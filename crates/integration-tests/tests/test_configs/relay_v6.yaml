@@ -1,0 +1,10 @@
+# For tests/relay_v6.rs: only DHCPv6, with the defaults
+upstream_interfaces: [relayup]
+v6:
+    servers:
+        - address: 2001:db8::1
+client_interfaces:
+    - name: relayc1
+      v6: {}
+    - name: relayc2
+      v6: {}

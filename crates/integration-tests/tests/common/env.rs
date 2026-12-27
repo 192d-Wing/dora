@@ -37,6 +37,8 @@ pub(crate) struct DhcpServerEnv {
     config: String,
     /// where each DHCPv4 server listens; `dora-embedded` takes only the first
     v4_addrs: Vec<String>,
+    /// also start `dora-v6`, on port 547; `dora-embedded` does if the config has `v6`
+    v6: bool,
     netns: String,
     veth_cli: String,
     // veth_srv: String,
@@ -98,6 +100,23 @@ impl DhcpServerEnv {
         server.serve("dhcpsrv", "192.168.2.1", prepare)
     }
 
+    /// The same with a DHCPv6 server on port 547. The config needs `v6`.
+    pub(crate) fn start_v6_with_links(
+        embedded: bool,
+        config: &str,
+        name: &str,
+        prepare: impl FnOnce(),
+    ) -> Self {
+        let (netns, veth_cli) = ("dora_test", "dhcpcli");
+        let mut server = if embedded {
+            Self::with_redb("0.0.0.0:67", config, name, netns, veth_cli)
+        } else {
+            Self::with_postgres(&[], config, name, netns, veth_cli)
+        };
+        server.v6 = true;
+        server.serve("dhcpsrv", "192.168.2.1", prepare)
+    }
+
     fn with_postgres(
         v4_addrs: &[&str],
         config: &str,
@@ -126,6 +145,7 @@ impl DhcpServerEnv {
             backend: Backend::Postgres { db_name },
             config: config.to_owned(),
             v4_addrs: v4_addrs.iter().map(ToString::to_string).collect(),
+            v6: false,
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
             // veth_srv: veth_srv.to_owned(),
@@ -149,7 +169,7 @@ impl DhcpServerEnv {
             run_migrate(&self.netns, &pg_url_for(db_name));
         }
         self.daemons = self.spawn_daemons();
-        wait_ready(&self.netns, &self.v4_addrs, &mut self.daemons);
+        self.wait_ready();
         self
     }
 
@@ -202,6 +222,7 @@ impl DhcpServerEnv {
             backend: Backend::Redb { path },
             config: config.to_owned(),
             v4_addrs: vec![v4_addr.to_owned()],
+            v6: false,
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
         }
@@ -231,7 +252,14 @@ impl DhcpServerEnv {
             thread::sleep(std::time::Duration::from_millis(250));
         }
         self.daemons = self.spawn_daemons();
+        self.wait_ready();
+    }
+
+    fn wait_ready(&mut self) {
         wait_ready(&self.netns, &self.v4_addrs, &mut self.daemons);
+        if self.v6 {
+            wait_for_udp_port(&self.netns, 547, &mut self.daemons);
+        }
     }
 
     /// `GET` a management-API path inside the namespace and return the body.
@@ -268,7 +296,7 @@ impl DhcpServerEnv {
         match &self.backend {
             Backend::Postgres { db_name } => {
                 let url = pg_url_for(db_name);
-                spawn_services(&self.config, &self.netns, &url, &self.v4_addrs)
+                spawn_services(&self.config, &self.netns, &url, &self.v4_addrs, self.v6)
             }
             Backend::Redb { path } => {
                 spawn_embedded(&self.config, &self.netns, path, &self.v4_addrs[0])
@@ -440,7 +468,14 @@ fn run_migrate(netns: &str, db_url: &str) {
 /// separate from readiness so `DhcpServerEnv::start` can register the children
 /// with Drop before waiting on them (see the note in `start`).
 /// The API is unauthenticated so tests can read `/v1/leases`.
-fn spawn_services(config: &str, netns: &str, db_url: &str, v4_addrs: &[String]) -> Vec<Child> {
+/// With `v6`, `dora-v6` too.
+fn spawn_services(
+    config: &str,
+    netns: &str,
+    db_url: &str,
+    v4_addrs: &[String],
+    v6: bool,
+) -> Vec<Child> {
     let config_path = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
 
     let spawn = |bin: &str, extra: &[&str]| -> Child {
@@ -469,6 +504,9 @@ fn spawn_services(config: &str, netns: &str, db_url: &str, v4_addrs: &[String]) 
     let mut services = vec![spawn(&bin_path("dora-api"), &[])];
     for addr in v4_addrs {
         services.push(spawn(&bin_path("dora-v4"), &["--v4-addr", addr]));
+    }
+    if v6 {
+        services.push(spawn(&bin_path("dora-v6"), &[]));
     }
     services
 }

@@ -6,12 +6,12 @@ use dhcproto::{
 };
 
 use super::{
-    BOOTREPLY, BOOTREQUEST, CHADDR, CLIENT_PORT, ClientReply, Config, Delivery, DropReason, END,
-    FILE, FLAG_BROADCAST, FLAGS, GIADDR, HEADER, HLEN, HOPS, HTYPE, HostAddresses, MAGIC_COOKIE,
-    MIN_MESSAGE, OP, OVERLOAD, PAD, RELAY_INFO, Reply, RxMeta, SERVER_PORT, SNAME, YIADDR,
+    BOOTREPLY, BOOTREQUEST, CHADDR, CLIENT_PORT, ClientReply, Delivery, DropReason, END, FILE,
+    FLAG_BROADCAST, FLAGS, GIADDR, HEADER, HLEN, HOPS, HTYPE, HostAddresses, MAGIC_COOKIE,
+    MIN_MESSAGE, OP, OVERLOAD, PAD, RELAY_INFO, Reply, RxMeta, SERVER_PORT, SNAME, V4, YIADDR,
     forward_reply, forward_request,
 };
-use crate::iface::Interface;
+use crate::{Config, iface::Interface};
 
 const GIADDR_1: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const GIADDR_2: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
@@ -33,11 +33,12 @@ pub(crate) fn interfaces() -> Vec<Interface> {
         loopback: false,
         ethernet: true,
         v4: vec![net.parse().unwrap()],
+        v6: vec![],
     })
     .collect()
 }
 
-pub(crate) fn config() -> Config {
+pub(crate) fn config() -> V4 {
     let yaml = "
 upstream_interfaces: [eth0]
 v4:
@@ -51,7 +52,7 @@ client_interfaces:
   - name: eth2
     v4: {}
 ";
-    Config::new(yaml, &interfaces()).unwrap()
+    Config::new(yaml, &interfaces()).unwrap().v4.unwrap()
 }
 
 /// A message with the given options field. All fixed fields are different from
@@ -105,7 +106,7 @@ pub(crate) fn from_server() -> RxMeta {
 
 fn request_with(
     msg: &[u8],
-    edit: impl FnOnce(&mut Config),
+    edit: impl FnOnce(&mut V4),
     meta: RxMeta,
 ) -> Result<Vec<u8>, DropReason> {
     let mut config = config();
@@ -116,7 +117,7 @@ fn request_with(
         &mut buf,
         &meta,
         &config.client_interfaces[0],
-        &config.v4,
+        &config,
         &host,
     );
     match result {
@@ -141,15 +142,11 @@ fn trusted(msg: &[u8]) -> Result<Vec<u8>, DropReason> {
     )
 }
 
-fn short(config: &mut Config) {
-    config.v4.accept_short_messages = true;
+fn short(config: &mut V4) {
+    config.accept_short_messages = true;
 }
 
-fn reply_with(
-    msg: &[u8],
-    edit: impl FnOnce(&mut Config),
-    meta: RxMeta,
-) -> Result<Reply, DropReason> {
+fn reply_with(msg: &[u8], edit: impl FnOnce(&mut V4), meta: RxMeta) -> Result<Reply, DropReason> {
     let mut config = config();
     edit(&mut config);
     forward_reply(msg, &meta, &config, &HostAddresses::new(&interfaces()))
@@ -438,7 +435,7 @@ fn hops() {
     let with = |max: u8, hops: u8| {
         let mut msg = discover();
         msg[HOPS] = hops;
-        request_with(&msg, |config| config.v4.max_hops = max, from_client()).map(|msg| msg[HOPS])
+        request_with(&msg, |config| config.max_hops = max, from_client()).map(|msg| msg[HOPS])
     };
     assert_eq!(with(4, 4), Ok(5));
     assert_eq!(with(4, 5), Err(DropReason::TooManyHops));
@@ -504,7 +501,7 @@ fn reply_delivery() {
     assert_eq!(deliver(&no_address), Ok(BROADCAST));
     let result = reply_with(
         &plain,
-        |config| config.v4.client_reply = ClientReply::Broadcast,
+        |config| config.client_reply = ClientReply::Broadcast,
         from_server(),
     );
     assert_eq!(result, Ok(BROADCAST));
@@ -722,7 +719,7 @@ fn visible_codes(msg: &[u8]) -> Vec<u8> {
 fn random_mutations() {
     let host = HostAddresses::new(&interfaces());
     let mut config = config();
-    config.v4.accept_short_messages = true;
+    config.accept_short_messages = true;
     let mut overloaded = message(BOOTREQUEST, &options(&[52, 1, 3, 53, 1, 1, END]));
     overloaded[SNAME..HEADER].fill(0);
     let seeds = [
@@ -748,10 +745,10 @@ fn random_mutations() {
             msg.truncate(random.below(msg.len() + 1));
         }
 
-        let client = &mut config.client_interfaces[0];
+        let client = &mut config.client_interfaces[0].clone();
         client.downstream_relays = round % 2 == 0;
         let mut buf = msg.clone();
-        let result = forward_request(&mut buf, &from_client(), client, &config.v4, &host);
+        let result = forward_request(&mut buf, &from_client(), client, &config, &host);
         assert_eq!(buf.len(), msg.len());
         let changed = |i: &usize| buf[*i] != msg[*i];
         match result {
