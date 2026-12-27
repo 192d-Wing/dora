@@ -235,12 +235,14 @@ pub trait Storage: Send + Sync + 'static {
         limit: usize,
     ) -> Result<Vec<(Ipv4Addr, DnsRecord)>, Self::Error>;
 
-    /// Atomically take over the lowest address in `range` that is expired or
-    /// already owned by `id`, skipping `exclusions`: an address excluded (or
-    /// reserved) after it was leased must not be handed out again. An offer
-    /// (`Reserve`, or `None`) leaves a live lease of the same `id` as it is, and
-    /// that counts as success. In DHCPv4, one that ends before `expires_at` is
-    /// extended to it.
+    /// Atomically take over an address in `range`, skipping `exclusions`: one that
+    /// `id` already owns, otherwise the one that expired first. Releasing an address
+    /// sets its expiry to 0, so released ones come before all others. Of several own
+    /// addresses it is the one that expires last, and the lowest one in a tie. An
+    /// address excluded (or reserved) after it was leased must not be handed out
+    /// again. An offer (`Reserve`, or `None`) leaves a live lease of the same `id`
+    /// as it is, and that counts as success. In DHCPv4, one that ends before
+    /// `expires_at` is extended to it.
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
@@ -776,7 +778,7 @@ where
                     attempts: attempts + in_use,
                 });
             }
-            // find the min expired IP or where id matches
+            // the address this id already has, or else the one that expired first
             let ip = match self
                 .store
                 .next_expired(ip_range.clone(), &exclusions, subnet, id, expires_at, state)

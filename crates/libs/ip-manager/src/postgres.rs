@@ -356,8 +356,8 @@ impl Storage for PostgresDb {
     // TODO: consider alternate error type
     type Error = sqlx::Error;
 
-    /// find the next expired IP in the range, or where client_id matches,
-    /// and update it with the new client_id & expiry & state
+    /// find the IP in the range where client_id matches, or else the one that
+    /// expired first, and update it with the new client_id & expiry & state
     /// NOTE: always sets probation = false
     async fn next_expired(
         &self,
@@ -1670,7 +1670,52 @@ mod util {
         .map(|cur| IpAddr::V4(Ipv4Addr::from(cur.ip as u32))))
     }
 
-    /// returns the first expired IP in a range, or where the id matches
+    /// Takes the row of `client_id` in the range, or else the one that expired
+    /// first. Two lookups, because no index serves "expired or owned by" in one:
+    /// the first uses `idx_client_id`, and the second, which runs only if that
+    /// finds nothing, reads `idx_expires_ip` up to the first live entry.
+    /// Of several rows of the client, the one that expires last wins, so that a
+    /// running offer comes before an old lease.
+    ///
+    /// The id-match branch is range-bounded (`ip >= $2 AND ip <= $3`) just
+    /// like the expired branch: without it, a client that holds a lease in a
+    /// DIFFERENT range/network could have that out-of-range row matched,
+    /// mutated, and returned here -- the caller would then see it out of range
+    /// and release it, destroying the client's other binding.
+    ///
+    /// Each subselect locks the row it picks and skips rows another allocation
+    /// holds: without the lock, two concurrent callers pick the same row, and
+    /// the second overwrites the first's fresh binding.
+    pub const NEXT_EXPIRED: &str = r#"
+        UPDATE leases
+        SET
+            client_id = $4, probation = FALSE,
+            leased = $5 OR (leased AND expires_at > $1
+                            AND client_id IS NOT DISTINCT FROM $4),
+            expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
+                                   AND client_id IS NOT DISTINCT FROM $4
+                              THEN GREATEST(expires_at, $6) ELSE $6 END
+        WHERE ip = COALESCE(
+            (
+                SELECT ip FROM leases
+                WHERE client_id = $4 AND ip >= $2 AND ip <= $3
+                    AND ip NOT IN (SELECT unnest($7::bigint[]))
+                ORDER BY expires_at DESC, ip LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            ),
+            (
+                SELECT ip FROM leases
+                WHERE expires_at < $1 AND ip >= $2 AND ip <= $3
+                    AND ip NOT IN (SELECT unnest($7::bigint[]))
+                ORDER BY expires_at, ip LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+        )
+        RETURNING ip
+    "#;
+
+    /// returns the IP in a range where the id matches, or else the one that
+    /// expired first
     /// expires_at can refer to IPs under probation
     /// An offer does not replace a live lease, see [`update_expired`].
     pub async fn update_next_expired<'a, E>(
@@ -1691,52 +1736,23 @@ mod util {
         // leased = false -> we got a discover but not yet ACK'd
         // leased = true -> we have ACK'd
         //
-        // The id-match branch is range-bounded (`ip >= $2 AND ip <= $3`) just
-        // like the expired branch: without it, a client that holds a lease in a
-        // DIFFERENT range/network could have that out-of-range row matched,
-        // mutated, and returned here -- the caller would then see it out of range
-        // and release it, destroying the client's other binding.
-        //
-        // The subselect locks the row it picks and skips rows another allocation
-        // holds: without the lock, two concurrent callers pick the same row, and
-        // the second overwrites the first's fresh binding.
-        //
         // Runtime query (not the `query!` macro) so no offline sqlx cache entry
-        // is needed for this modified SQL; matches the pattern used elsewhere in
-        // this file.
-        let ip: Option<i64> = sqlx::query_scalar(
-            r#"
-            UPDATE leases
-            SET
-                client_id = $4, probation = FALSE,
-                leased = $5 OR (leased AND expires_at > $1
-                                AND client_id IS NOT DISTINCT FROM $4),
-                expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
-                                       AND client_id IS NOT DISTINCT FROM $4
-                                  THEN GREATEST(expires_at, $6) ELSE $6 END
-            WHERE ip =
-               (
-                   SELECT ip
-                    FROM leases
-                    WHERE
-                        ip >= $2 AND ip <= $3
-                        AND (expires_at < $1 OR client_id = $4)
-                        AND ip <> ALL($7)
-                    ORDER BY ip LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-            RETURNING ip
-            "#,
-        )
-        .bind(now)
-        .bind(start_ip)
-        .bind(end_ip)
-        .bind(id)
-        .bind(leased)
-        .bind(expires_at)
-        .bind(excluded)
-        .fetch_optional(conn)
-        .await?;
+        // is needed for this SQL; matches the pattern used elsewhere in this file.
+        //
+        // Not kept as a prepared statement: after a few calls PostgreSQL would plan
+        // it once for any range, guess that a range is small, and read all of its
+        // leases by address instead of using `idx_expires_ip`.
+        let ip: Option<i64> = sqlx::query_scalar(NEXT_EXPIRED)
+            .persistent(false)
+            .bind(now)
+            .bind(start_ip)
+            .bind(end_ip)
+            .bind(id)
+            .bind(leased)
+            .bind(expires_at)
+            .bind(excluded)
+            .fetch_optional(conn)
+            .await?;
         Ok(ip.map(|ip| IpAddr::V4(Ipv4Addr::from(ip as u32))))
     }
 
@@ -2160,7 +2176,39 @@ mod util_v6 {
         }))
     }
 
-    /// returns the first expired address in a range, or where the id matches.
+    /// Takes the row of `client_id` in the range, or else the one that expired
+    /// first, like the v4 `NEXT_EXPIRED`: the same two lookups, range bounds and
+    /// row locks. `prefix_len = 128` has to be a literal, or the planner can't use
+    /// the partial index `idx_v6_expires_addr`.
+    pub const NEXT_EXPIRED: &str = r#"
+        UPDATE leases_v6
+        SET client_id = $4, probation = FALSE,
+            leased = $5 OR (leased AND expires_at > $1
+                            AND client_id IS NOT DISTINCT FROM $4),
+            expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
+                                   AND client_id IS NOT DISTINCT FROM $4
+                              THEN expires_at ELSE $6 END
+        WHERE prefix_len = 128 AND addr = COALESCE(
+            (
+                SELECT addr FROM leases_v6
+                WHERE prefix_len = 128 AND client_id = $4 AND addr >= $2 AND addr <= $3
+                    AND addr NOT IN (SELECT unnest($7::bytea[]))
+                ORDER BY expires_at DESC, addr LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            ),
+            (
+                SELECT addr FROM leases_v6
+                WHERE prefix_len = 128 AND expires_at < $1 AND addr >= $2 AND addr <= $3
+                    AND addr NOT IN (SELECT unnest($7::bytea[]))
+                ORDER BY expires_at, addr LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+        )
+        RETURNING addr
+    "#;
+
+    /// returns the address in a range where the id matches, or else the one that
+    /// expired first.
     /// An offer leaves a live lease as it is, see [`update_expired`].
     pub async fn update_next_expired<'a, E>(
         conn: E,
@@ -2175,42 +2223,19 @@ mod util_v6 {
     where
         E: sqlx::Executor<'a, Database = Postgres>,
     {
-        // The id-match branch is range-bounded (`addr >= $2 AND addr <= $3`)
-        // like the expired branch, so a client's binding in another range can't
-        // be matched/mutated/returned and then released by the caller. The row
-        // lock makes the pick exclusive (see the v4 `update_next_expired`). Runtime
-        // query (not `query!`) so the modified SQL needs no offline sqlx cache.
-        let addr: Option<Vec<u8>> = sqlx::query_scalar(
-            r#"
-            UPDATE leases_v6
-            SET client_id = $4, probation = FALSE,
-                leased = $5 OR (leased AND expires_at > $1
-                                AND client_id IS NOT DISTINCT FROM $4),
-                expires_at = CASE WHEN NOT $5 AND leased AND expires_at > $1
-                                       AND client_id IS NOT DISTINCT FROM $4
-                                  THEN expires_at ELSE $6 END
-            WHERE prefix_len = 128 AND addr =
-               (
-                   SELECT addr FROM leases_v6
-                   WHERE prefix_len = 128
-                     AND addr >= $2 AND addr <= $3
-                     AND (expires_at < $1 OR client_id = $4)
-                     AND addr <> ALL($7)
-                   ORDER BY addr LIMIT 1
-                   FOR UPDATE SKIP LOCKED
-               )
-            RETURNING addr
-            "#,
-        )
-        .bind(now)
-        .bind(start)
-        .bind(end)
-        .bind(id)
-        .bind(leased)
-        .bind(expires_at)
-        .bind(excluded)
-        .fetch_optional(conn)
-        .await?;
+        // Runtime query (not `query!`) so the SQL needs no offline sqlx cache, and
+        // planned for each range, see the v4 `update_next_expired`.
+        let addr: Option<Vec<u8>> = sqlx::query_scalar(NEXT_EXPIRED)
+            .persistent(false)
+            .bind(now)
+            .bind(start)
+            .bind(end)
+            .bind(id)
+            .bind(leased)
+            .bind(expires_at)
+            .bind(excluded)
+            .fetch_optional(conn)
+            .await?;
         Ok(addr.map(|addr| from_bytes(&addr)))
     }
 
@@ -2611,6 +2636,207 @@ mod link_tests {
                 assert!(seen.insert(ip.unwrap()?.unwrap()));
             }
             assert_eq!(seen.len(), 40);
+        }
+        Ok(())
+    }
+
+    /// Neither family reads the live leases of a range to find an address. The rows
+    /// are stored in order of address, like those of a range that filled up, which
+    /// makes reading them by address look cheap.
+    #[tokio::test]
+    async fn next_expired_uses_the_indexes() -> Result<(), sqlx::Error> {
+        use sqlx::Row;
+        let db = PostgresDb::new_test().await?;
+        sqlx::raw_sql(
+            "INSERT INTO leases (ip, client_id, leased, expires_at, network)
+                SELECT n, int4send(n), TRUE, 4000000000 + n, 0
+                FROM generate_series(1, 20000) n;
+            INSERT INTO leases_v6 (addr, client_id, leased, expires_at, network)
+                SELECT int8send(0) || int8send(n), int4send(n::int), TRUE, 4000000000 + n,
+                    int8send(0) || int8send(0)
+                FROM generate_series(1::bigint, 20000) n;
+            ANALYZE leases; ANALYZE leases_v6;",
+        )
+        .execute(&db.inner)
+        .await?;
+        let (now, later) = (2_000_000_000_i64, 2_000_000_060_i64);
+        let (none, none_v6): ([i64; 0], [Vec<u8>; 0]) = ([], []);
+        let v6 = |n: u16| util_v6::to_bytes(Ipv6Addr::from(u128::from(n)));
+
+        let explain = |sql| sqlx::AssertSqlSafe(format!("EXPLAIN {sql}"));
+        let v4_plan = sqlx::query(explain(util::NEXT_EXPIRED))
+            .persistent(false)
+            .bind(now)
+            .bind(1_i64)
+            .bind(20_000_i64)
+            .bind(&b"new"[..])
+            .bind(false)
+            .bind(later)
+            .bind(&none[..])
+            .fetch_all(&db.inner)
+            .await?;
+        let v6_plan = sqlx::query(explain(util_v6::NEXT_EXPIRED))
+            .persistent(false)
+            .bind(now)
+            .bind(&v6(1)[..])
+            .bind(&v6(20_000)[..])
+            .bind(&b"new"[..])
+            .bind(false)
+            .bind(later)
+            .bind(&none_v6[..])
+            .fetch_all(&db.inner)
+            .await?;
+        for (plan, indexes) in [
+            (v4_plan, ["idx_client_id", "idx_expires_ip"]),
+            (v6_plan, ["idx_v6_client_id", "idx_v6_expires_addr"]),
+        ] {
+            let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+            let plan = plan.join("\n");
+            for index in indexes {
+                assert!(plan.contains(index), "{index} is not used:\n{plan}");
+            }
+            assert!(!plan.contains("Seq Scan"), "reads the table:\n{plan}");
+        }
+
+        // that is the plan for one range: a statement kept for all of them gets
+        // another after a few calls
+        let mut conn = db.inner.acquire().await?;
+        for _ in 0..10 {
+            let got =
+                util::update_next_expired(&mut *conn, now, b"new", 1, 20_000, &none, later, false);
+            assert_eq!(got.await?, None);
+            let (start, end) = (v6(1), v6(20_000));
+            let got = util_v6::update_next_expired(
+                &mut *conn, now, b"new", &start, &end, &none_v6, later, false,
+            );
+            assert_eq!(got.await?, None);
+        }
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%COALESCE(%'",
+        )
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await?;
+        assert_eq!(kept, 0);
+        Ok(())
+    }
+
+    /// The expiry indexes are added to a database that is in use: no row changes, and
+    /// `next_expired` finds the right one afterwards.
+    #[tokio::test]
+    async fn expiry_indexes_are_added_to_a_populated_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const BEFORE: i64 = 20261223120000;
+        const ROWS: &str = "SELECT string_agg(r, ';' ORDER BY r) FROM (
+            SELECT l::text AS r FROM leases l UNION ALL SELECT l::text FROM leases_v6 l) t";
+        const INDEXES: &str = "SELECT indexname::text FROM pg_indexes
+            WHERE tablename IN ('leases', 'leases_v6') AND indexname LIKE 'idx%' ORDER BY 1";
+        let name = format!("dora_test_upgrade_{}", std::process::id());
+        create_database(&name, true).await?;
+        let pool = PgPool::connect(&swap_db_name(&admin_base_url(), &name)).await?;
+        let migrator = sqlx::migrate!("../../../migrations");
+        migrator.run_to(BEFORE, &pool).await?;
+        let indexes: Vec<String> = sqlx::query_scalar(INDEXES).fetch_all(&pool).await?;
+        let old = [
+            "idx_client_id",
+            "idx_ip_expires",
+            "idx_v6_addr_expires",
+            "idx_v6_client_id",
+        ];
+        assert_eq!(indexes, old);
+
+        // 1 is live, 2 expired, 3 expired before that, 4 released, 5 on probation;
+        // then a delegated /56 that expired before all of them, and a live one
+        sqlx::raw_sql(
+            "INSERT INTO leases (ip, client_id, leased, expires_at, network, probation) VALUES
+                (1, 'a', TRUE, 4000000000, 0, FALSE), (2, 'b', TRUE, 2000, 0, FALSE),
+                (3, 'c', TRUE, 1000, 0, FALSE), (4, NULL, FALSE, 0, 0, FALSE),
+                (5, NULL, FALSE, 4000000000, 0, TRUE);
+            INSERT INTO leases_v6 (addr, client_id, leased, expires_at, network, probation)
+                SELECT int8send(0) || int8send(ip), client_id, leased, expires_at,
+                    int8send(0) || int8send(0), probation
+                FROM leases;
+            INSERT INTO leases_v6 (addr, prefix_len, client_id, leased, expires_at, network) VALUES
+                (int8send(0) || int8send(1), 56, 'p', TRUE, 0, int8send(0) || int8send(0)),
+                (int8send(0) || int8send(6), 56, 'p', TRUE, 4000000000, int8send(0) || int8send(0));",
+        )
+        .execute(&pool)
+        .await?;
+        let before: String = sqlx::query_scalar(ROWS).fetch_one(&pool).await?;
+
+        // the second time there is nothing left to do
+        for _ in 0..2 {
+            migrator.run(&pool).await?;
+            let indexes: Vec<String> = sqlx::query_scalar(INDEXES).fetch_all(&pool).await?;
+            let new = [
+                "idx_client_id",
+                "idx_expires_ip",
+                "idx_v6_client_id",
+                "idx_v6_expires_addr",
+            ];
+            assert_eq!(indexes, new);
+            let after: String = sqlx::query_scalar(ROWS).fetch_one(&pool).await?;
+            assert_eq!(after, before);
+        }
+
+        let db = PostgresDb::from_pool(pool).await;
+        let (exp, none) = (
+            SystemTime::now() + std::time::Duration::from_secs(60),
+            HashSet::new(),
+        );
+        let v4 = |n: u8| IpAddr::from(Ipv4Addr::from(u32::from(n)));
+        let v6 = |n: u8| IpAddr::from(Ipv6Addr::from(u128::from(n)));
+        for ip in [v4, v6] {
+            for (id, expected) in [
+                ("a", Some(1)),
+                ("x", Some(4)),
+                ("y", Some(3)),
+                ("z", Some(2)),
+                ("0", None),
+            ] {
+                let got = db.next_expired(ip(1)..=ip(9), &none, ip(0), id.as_bytes(), exp, None);
+                assert_eq!(got.await?, expected.map(ip), "client {id}");
+            }
+        }
+        for (n, left) in [(1, 0), (6, 4_000_000_000)] {
+            let State::Leased(info) = db.get_pd(v6(n), 56).await?.expect("the prefix") else {
+                panic!("the prefix is no longer leased");
+            };
+            assert_eq!(info.id(), Some(&b"p"[..]));
+            assert_eq!(util::systime_epoch(info.expires_at()), left);
+        }
+        db.inner.close().await;
+        drop_test_database(&name).await?;
+        Ok(())
+    }
+
+    /// A client whose own row is being written elsewhere is not made to wait.
+    #[tokio::test]
+    async fn next_expired_skips_the_locked_row_of_the_client() -> Result<(), sqlx::Error> {
+        let db = PostgresDb::new_test().await?;
+        for (net, own, other) in [
+            ("10.0.0.0", "10.0.0.1", "10.0.0.2"),
+            ("2001:db8::", "2001:db8::1", "2001:db8::2"),
+        ] {
+            let [net, own, other]: [IpAddr; 3] = [net, own, other].map(|ip| ip.parse().unwrap());
+            let past = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            db.insert(own, net, b"a", past, None).await?;
+            db.insert(other, net, b"b", past, None).await?;
+            let mut writer = db.inner.begin().await?;
+            let lock = if own.is_ipv4() {
+                "SELECT 1 FROM leases WHERE client_id = 'a' FOR UPDATE"
+            } else {
+                "SELECT 1 FROM leases_v6 WHERE client_id = 'a' FOR UPDATE"
+            };
+            sqlx::query(lock).fetch_one(&mut *writer).await?;
+            let expires_at = SystemTime::now() + std::time::Duration::from_secs(60);
+            let exclusions = HashSet::new();
+            let pick = db.next_expired(own..=other, &exclusions, net, b"a", expires_at, None);
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), pick)
+                .await
+                .expect("does not wait for the lock")?;
+            assert_eq!(got, Some(other));
+            writer.rollback().await?;
         }
         Ok(())
     }

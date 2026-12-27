@@ -285,7 +285,28 @@ Some only in part, see [docs/rfc_compliance.md](./docs/rfc_compliance.md).
 
 ## Performance
 
-In synthetic tests with `perfdhcp` I was able to get to around 5000 leases/sec, but `dora` was nowhere near close to consuming available CPU. `dora` keeps no leases in memory at the moment. It relies totally on the database in order to determine which is the next IP to allocate within a range. The db workload is fairly write-heavy, so throughput is bounded by the database and its round-trip latency.
+`dora` doesn't keep leases in memory to choose addresses: it asks the store for each one, and every new lease is written there. Throughput therefore depends on the database, or on the disk with `dora-embedded`.
+
+These are results of `perfdhcp` 2.2.0 with new clients, each doing a full four-message exchange. Servers, PostgreSQL 16 with default settings and `perfdhcp` shared the 6 virtual CPUs of one virtual machine on an Apple M2 Max, with one large range per protocol. **They compare two versions and are not capacity figures**: measure on your own hardware.
+
+| Server | Live leases at the start | Offered per second | Completed per second, 0.14.0 | Completed per second, after 0.14.0 |
+| --- | --- | --- | --- | --- |
+| `dora-v4` | 200,000 | 500 | 52 | 500 |
+| `dora-v4` | 200,000 | 2000 | not measured | 2000 |
+| `dora-v4` | 200,000 | 3000 | not measured | 1164 (*) |
+| `dora-v6` | 200,000 | 500 | 20 | 500 (*) |
+| `dora-v6` | 200,000 | 2000 | not measured | 2000 |
+| `dora-embedded`, DHCPv4 | none | 750 | 626 | 750 |
+| `dora-embedded`, DHCPv4 | none | 2000 | 797 | 1158 (*) |
+
+Each figure is from a single run of 5 seconds, or of 30 seconds at 750 per second. (*) Measured with a build from shortly before the last changes to this code. The rows with 3000, and with 2000 for `dora-embedded`, are past saturation: many messages got no answer within a second.
+
+Up to 0.14.0, finding an address for a new client read every live lease of the range if none had expired. Now it doesn't. What still limits the rate:
+
+- New addresses of one range are given out one at a time, also with several replicas. With `dora-embedded` all writes are.
+- The search passes over expired addresses of other ranges, so it takes longer if there are very many of them. For `dora-embedded` see [docs/embedded.md](./docs/embedded.md#resources).
+
+Not measured: renewals, `ping_check`, several ranges or replicas, x86, and real networks and disks.
 
 We _could_ go much faster by keeping leases in memory and appending to the db like more traditional DHCP implementations, but this is a trade-off for complexity. I've experimented with the bitmap from `roaring-rs` and it seems pretty fast, although we'd need logic to reload the database into memory again on startup and be able to evict entries after lease expiration. Additional complexity we don't care for at the moment. There may be other ways to squeeze more performance out without having to go down this road.
 

@@ -612,9 +612,10 @@ where
             }
         }
 
-        // Reuse an existing binding anywhere on this link first. The per-range
-        // reserve loop below takes the lowest address that is free or the client's
-        // own; reusing up front keeps the client's address stable.
+        // Reuse an existing binding anywhere on this link first. The reserve loop
+        // below prefers the client's own address only within each range, and stops
+        // at the first range that has a free one; reusing up front keeps the
+        // client's address stable.
         let (for_others, usable): (Vec<_>, Vec<_>) = held_addrs(&held)
             .partition(|held| self.reservations.is_reserved_for_other_v6(*held, duid));
         if commit {
@@ -2011,6 +2012,33 @@ v6:
         assert_eq!(got.map(|(ip, ..)| IpAddr::V6(ip)), Some(ip));
         assert!(dora.leased(addr).await?);
         assert_eq!(dora.stored(addr).await?, Some((Some(id), 3000)));
+        Ok(())
+    }
+
+    /// A client that comes back after its lease expired gets its address again, not
+    /// one that expired before it.
+    #[tokio::test]
+    async fn expired_address_goes_back_to_its_client() -> Result<()> {
+        let dora = Dora::new().await?;
+        for (duid, addr, ago) in [
+            (OTHER_DUID, "2001:db8:3::100", 200),
+            (DUID, "2001:db8:3::101", 10),
+        ] {
+            let (ip, expired) = (addr.parse()?, SystemTime::now() - Duration::from_secs(ago));
+            let id = binding_id(&duid, 1);
+            dora.store
+                .insert(ip, ip, &id, expired, Some(IpState::Lease))
+                .await?;
+        }
+        let via = Via::Relay("2001:db8:3::1");
+        let new_client = [0, 2, 0xee, 0xff];
+        for (duid, expected) in [(DUID, "2001:db8:3::101="), (new_client, "2001:db8:3::100=")] {
+            for msg_type in [T::Solicit, T::Request] {
+                let resp = dora.handle(&duid, msg_type, via, &[na(1, &[])]).await?;
+                let answer = summary(resp);
+                assert!(answer.contains(expected), "{msg_type:?}: {answer}");
+            }
+        }
         Ok(())
     }
 

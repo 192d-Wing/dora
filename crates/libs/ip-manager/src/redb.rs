@@ -16,14 +16,17 @@
 //! | `leases_v4`            | `u32` host-order address          | [`LeaseRec`]   |
 //! | `leases_v6_na`         | `[u8; 16]` IA_NA address          | [`LeaseRec`]   |
 //! | `leases_v6_pd`         | `([u8; 16], u8)` prefix + length  | [`LeaseRec`]   |
+//! | `clients_v4`, `clients_v6_na`, `clients_v6_pd` | client identity | keys of its leases |
+//! | `expiry_v4`            | `(i64 expires_at, u32 address)`   | `()`           |
+//! | `expiry_v6_na`         | `(i64 expires_at, [u8; 16] address)` | `()`        |
 //! | `operations`           | operation id                      | [`OperationRec`] |
 //! | `runtime_reservations` | `(family, ip)`                    | [`ReservationRec`] |
 //! | `config_candidates`    | candidate id                      | [`CandidateRec`] |
 //! | `server_state`         | `"mode"`, `"server_duid"`         | mode, DUID hex |
 //!
 //! redb orders integer keys numerically and byte arrays lexicographically, so
-//! the range scans the allocator needs (lowest expired address, highest
-//! allocated address) are plain key ranges. IA_NA and IA_PD bindings live in
+//! the scans the allocator needs (highest allocated address, address that
+//! expired first) are plain key ranges. IA_NA and IA_PD bindings live in
 //! separate tables, which replaces the Postgres `prefix_len = 128` filters.
 //!
 //! redb calls are blocking, so every operation runs on the tokio blocking pool
@@ -47,7 +50,7 @@ use std::{
 use async_trait::async_trait;
 use redb::{
     Database, Durability, Key, MultimapTableDefinition, ReadTransaction, ReadableDatabase,
-    ReadableMultimapTable, ReadableTable, Table, TableDefinition, WriteTransaction,
+    ReadableMultimapTable, ReadableTable, Table, TableDefinition, Value, WriteTransaction,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -61,20 +64,24 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; add an entry to [`UPGRADES`].
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const LEASES_V4: TableDefinition<u32, &[u8]> = TableDefinition::new("leases_v4");
 const LEASES_V6: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("leases_v6_na");
 const LEASES_PD: TableDefinition<([u8; 16], u8), &[u8]> = TableDefinition::new("leases_v6_pd");
 /// Which addresses each client identity holds, so finding a client's lease does
-/// not read a whole lease table. [`write_rec`] and [`remove_rec`] keep them in
-/// step with the lease tables.
+/// not read a whole lease table. [`write_rec`] and [`remove_rec`] keep them, and
+/// the expiry tables below, in step with the lease tables.
 const CLIENTS_V4: MultimapTableDefinition<&[u8], u32> = MultimapTableDefinition::new("clients_v4");
 const CLIENTS_V6: MultimapTableDefinition<&[u8], [u8; 16]> =
     MultimapTableDefinition::new("clients_v6_na");
 const CLIENTS_PD: MultimapTableDefinition<&[u8], ([u8; 16], u8)> =
     MultimapTableDefinition::new("clients_v6_pd");
+/// The addresses in order of expiry, so finding an expired one does not read the
+/// live leases. Prefixes have none: `next_expired` does not look for them.
+const EXPIRY_V4: TableDefinition<(i64, u32), ()> = TableDefinition::new("expiry_v4");
+const EXPIRY_V6: TableDefinition<(i64, [u8; 16]), ()> = TableDefinition::new("expiry_v6_na");
 const DNS_RECORDS: TableDefinition<u32, &[u8]> = TableDefinition::new("dns_records");
 const OPERATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("operations");
 const RESERVATIONS: TableDefinition<(&str, &str), &[u8]> =
@@ -405,17 +412,21 @@ fn v6_octets(ip: IpAddr) -> Option<[u8; 16]> {
 
 type LeaseTable<K> = TableDefinition<'static, K, &'static [u8]>;
 type ClientIndex<K> = MultimapTableDefinition<'static, &'static [u8], K>;
+type ExpiryIndex<K> = TableDefinition<'static, (i64, K), ()>;
 
-/// Key of a lease table, with the index of its rows by client identity.
-trait LeaseKey: Key + 'static + Sized {
+/// Key of a lease table, with the indexes of its rows by client identity and, for
+/// addresses, by expiry.
+trait LeaseKey: Key + for<'a> Value<SelfType<'a> = Self> + Copy + 'static {
     const TABLE: LeaseTable<Self>;
     const CLIENTS: ClientIndex<Self>;
+    const EXPIRY: Option<ExpiryIndex<Self>>;
     fn state_of(key: Self::SelfType<'_>, rec: LeaseRec) -> Result<State>;
 }
 
 impl LeaseKey for u32 {
     const TABLE: LeaseTable<Self> = LEASES_V4;
     const CLIENTS: ClientIndex<Self> = CLIENTS_V4;
+    const EXPIRY: Option<ExpiryIndex<Self>> = Some(Self::BY_EXPIRY);
     fn state_of(key: u32, rec: LeaseRec) -> Result<State> {
         rec.into_state(Self::ip_of(key))
     }
@@ -424,6 +435,7 @@ impl LeaseKey for u32 {
 impl LeaseKey for [u8; 16] {
     const TABLE: LeaseTable<Self> = LEASES_V6;
     const CLIENTS: ClientIndex<Self> = CLIENTS_V6;
+    const EXPIRY: Option<ExpiryIndex<Self>> = Some(Self::BY_EXPIRY);
     fn state_of(key: [u8; 16], rec: LeaseRec) -> Result<State> {
         rec.into_state(Self::ip_of(key))
     }
@@ -432,6 +444,7 @@ impl LeaseKey for [u8; 16] {
 impl LeaseKey for ([u8; 16], u8) {
     const TABLE: LeaseTable<Self> = LEASES_PD;
     const CLIENTS: ClientIndex<Self> = CLIENTS_PD;
+    const EXPIRY: Option<ExpiryIndex<Self>> = None;
     fn state_of((base, prefix_len): ([u8; 16], u8), rec: LeaseRec) -> Result<State> {
         rec.into_pd_state(IpAddr::V6(Ipv6Addr::from(base)), prefix_len)
     }
@@ -440,6 +453,8 @@ impl LeaseKey for ([u8; 16], u8) {
 /// The two single-address lease tables (v4, v6 IA_NA) share every allocator
 /// operation; this trait is what lets those operations be written once.
 trait AddrKey: LeaseKey {
+    /// The expiry index, which every address table has: [`LeaseKey::EXPIRY`].
+    const BY_EXPIRY: ExpiryIndex<Self>;
     /// Caller guarantees `ip` is of this family (`Storage` panics on a mixed
     /// family, like the Postgres backend).
     fn key_of(ip: IpAddr) -> Self::SelfType<'static>;
@@ -447,6 +462,7 @@ trait AddrKey: LeaseKey {
 }
 
 impl AddrKey for u32 {
+    const BY_EXPIRY: ExpiryIndex<Self> = EXPIRY_V4;
     fn key_of(ip: IpAddr) -> u32 {
         match ip {
             IpAddr::V4(a) => u32::from(a),
@@ -459,6 +475,7 @@ impl AddrKey for u32 {
 }
 
 impl AddrKey for [u8; 16] {
+    const BY_EXPIRY: ExpiryIndex<Self> = EXPIRY_V6;
     fn key_of(ip: IpAddr) -> [u8; 16] {
         match ip {
             IpAddr::V6(a) => a.octets(),
@@ -497,7 +514,7 @@ where
     }
 }
 
-/// Store `rec` at `key` and index it under its owner.
+/// Store `rec` at `key` and index it under its owner and its expiry.
 fn write_rec<'k, K: LeaseKey>(
     txn: &WriteTransaction,
     table: &mut Table<'_, K, &'static [u8]>,
@@ -510,6 +527,7 @@ fn write_rec<'k, K: LeaseKey>(
         .insert(key, bytes.as_slice())?
         .map(|old| decode("leases", old.value()))
         .transpose()?;
+    let old_expiry = old.as_ref().map(|old| old.expires_at);
     let old_id = old.and_then(|old| old.client_id);
     if old_id != rec.client_id {
         let mut clients = txn.open_multimap_table(K::CLIENTS)?;
@@ -520,10 +538,32 @@ fn write_rec<'k, K: LeaseKey>(
             clients.insert(id.as_slice(), key)?;
         }
     }
+    move_expiry::<K>(txn, *key, old_expiry, Some(rec.expires_at))
+}
+
+/// Replace the entry of `key` in the expiry index, if its table has one. `None`
+/// stands for no record.
+fn move_expiry<K: LeaseKey>(
+    txn: &WriteTransaction,
+    key: K,
+    old: Option<i64>,
+    new: Option<i64>,
+) -> Result<()> {
+    let Some(index) = K::EXPIRY.filter(|_| old != new) else {
+        return Ok(());
+    };
+    let mut expiry = txn.open_table(index)?;
+    if let Some(old) = old {
+        let removed = expiry.remove((old, key))?;
+        debug_assert!(removed.is_some(), "every address has an expiry entry");
+    }
+    if let Some(new) = new {
+        expiry.insert((new, key), ())?;
+    }
     Ok(())
 }
 
-/// Delete the record at `key` and its index entry.
+/// Delete the record at `key` and its index entries.
 fn remove_rec<'k, K: LeaseKey>(
     txn: &WriteTransaction,
     key: impl Borrow<K::SelfType<'k>>,
@@ -534,11 +574,14 @@ fn remove_rec<'k, K: LeaseKey>(
         .remove(key)?
         .map(|old| decode("leases", old.value()))
         .transpose()?;
-    if let Some(id) = old.and_then(|old| old.client_id) {
+    let Some(old) = old else {
+        return Ok(());
+    };
+    if let Some(id) = old.client_id {
         txn.open_multimap_table(K::CLIENTS)?
             .remove(id.as_slice(), key)?;
     }
-    Ok(())
+    move_expiry::<K>(txn, *key, Some(old.expires_at), None)
 }
 
 /// Outcome of a write closure: whether to commit (fsync) or abort.
@@ -795,7 +838,7 @@ fn spawn_flusher(inner: Weak<Inner>, every: Duration) {
 type Upgrade = fn(&WriteTransaction) -> Result<()>;
 
 /// `UPGRADES[n]` migrates a store at schema version `n` to `n + 1`.
-const UPGRADES: [Upgrade; SCHEMA_VERSION as usize] = [create_v1, create_v2];
+const UPGRADES: [Upgrade; SCHEMA_VERSION as usize] = [create_v1, create_v2, create_v3];
 
 fn migrate(txn: &WriteTransaction) -> Result<()> {
     let found = txn
@@ -853,6 +896,23 @@ fn index_clients<K: LeaseKey>(txn: &WriteTransaction) -> Result<()> {
         if let Some(id) = rec.client_id {
             clients.insert(id.as_slice(), key.value())?;
         }
+    }
+    Ok(())
+}
+
+/// 2 → 3: index the addresses by expiry.
+fn create_v3(txn: &WriteTransaction) -> Result<()> {
+    index_expiry::<u32>(txn)?;
+    index_expiry::<[u8; 16]>(txn)
+}
+
+fn index_expiry<K: AddrKey>(txn: &WriteTransaction) -> Result<()> {
+    let table = txn.open_table(K::TABLE)?;
+    let mut expiry = txn.open_table(K::BY_EXPIRY)?;
+    for item in table.iter()? {
+        let (key, rec) = item?;
+        let rec: LeaseRec = decode("leases", rec.value())?;
+        expiry.insert((rec.expires_at, key.value()), ())?;
     }
     Ok(())
 }
@@ -1038,11 +1098,97 @@ fn delete_in<K: AddrKey>(txn: &WriteTransaction, ip: IpAddr) -> Result<Txn<()>> 
     Ok(Txn::Commit(()))
 }
 
-/// Lowest non-excluded address in `range` that is expired or owned by `id`; the
-/// id match is range-bounded on purpose so a client's binding in another range
-/// is left alone. `probation` is always cleared (Postgres parity); `network`
-/// is left untouched. An offer does not replace a live lease of `id`, see
-/// [`keep_lease`].
+/// The non-excluded address in `range` that `id` owns, live or not. With several,
+/// the one that expires last, so that a running offer comes before an old lease,
+/// and the lowest of those that expire together.
+fn own_in_range<K: AddrKey>(
+    txn: &WriteTransaction,
+    table: &Table<'_, K, &'static [u8]>,
+    range: &RangeInclusive<IpAddr>,
+    exclusions: &HashSet<IpAddr>,
+    id: &[u8],
+) -> Result<Option<(IpAddr, LeaseRec)>> {
+    let mut own: Option<(IpAddr, LeaseRec)> = None;
+    // in order of address, and only the client's own rows
+    for key in txn.open_multimap_table(K::CLIENTS)?.get(id)? {
+        let key = key?.value();
+        let ip = K::ip_of(key);
+        if !range.contains(&ip) || exclusions.contains(&ip) {
+            continue;
+        }
+        if let Some(rec) = read_rec::<K, _>(table, key)?
+            && rec.owned_by(id)
+            && own
+                .as_ref()
+                .is_none_or(|(_, best)| rec.expires_at > best.expires_at)
+        {
+            own = Some((ip, rec));
+        }
+    }
+    Ok(own)
+}
+
+/// The non-excluded address in `range` that expired first, the lowest one of
+/// those that expired together.
+///
+/// Reads the expiry index and the rows of `range` in step. The index ends at the
+/// first live entry, but it has the expired addresses of all ranges, and there can
+/// be many of them. So whichever ends first has the answer: the cost is at most
+/// twice the shorter one, and a single entry if nothing has expired.
+fn first_expired<K: AddrKey>(
+    txn: &WriteTransaction,
+    table: &Table<'_, K, &'static [u8]>,
+    range: &RangeInclusive<IpAddr>,
+    exclusions: &HashSet<IpAddr>,
+    now: i64,
+) -> Result<Option<(IpAddr, LeaseRec)>> {
+    let usable = |ip: &IpAddr| range.contains(ip) && !exclusions.contains(ip);
+    let mut rows = table.range(K::key_of(*range.start())..=K::key_of(*range.end()))?;
+    // of the rows read so far
+    let mut first: Option<(IpAddr, LeaseRec)> = None;
+    for item in txn.open_table(K::BY_EXPIRY)?.iter()? {
+        let (expires_at, key) = item?.0.value();
+        if expires_at >= now {
+            break;
+        }
+        let ip = K::ip_of(key);
+        if usable(&ip)
+            && let Some(rec) = read_rec::<K, _>(table, key)?
+            && rec.is_expired(now)
+        {
+            return Ok(Some((ip, rec)));
+        }
+
+        let Some(row) = rows.next() else {
+            return Ok(first);
+        };
+        let (key, value) = row?;
+        let ip = K::ip_of(key.value());
+        if !usable(&ip) {
+            continue;
+        }
+        match decode::<LeaseRec>("leases", value.value()) {
+            Ok(rec) => {
+                if rec.is_expired(now)
+                    && first
+                        .as_ref()
+                        .is_none_or(|(_, best)| rec.expires_at < best.expires_at)
+                {
+                    first = Some((ip, rec));
+                }
+            }
+            // it may well be live, which is no reason to refuse the others
+            Err(err) => debug!(?err, %ip, "skipping an unreadable lease record"),
+        }
+    }
+    Ok(None)
+}
+
+/// Take over the address in `range` that `id` owns, or else the one that expired
+/// first, see [`own_in_range`] and [`first_expired`]. The id match is range-bounded
+/// on purpose so a client's binding in another range is left alone. `probation` is
+/// always cleared (Postgres parity); `network` is left untouched. An offer does not
+/// replace a live lease of `id`, see [`keep_lease`].
 fn next_expired_in<K: AddrKey>(
     txn: &WriteTransaction,
     range: RangeInclusive<IpAddr>,
@@ -1053,23 +1199,9 @@ fn next_expired_in<K: AddrKey>(
 ) -> Result<Txn<Option<IpAddr>>> {
     let mut table = txn.open_table(K::TABLE)?;
     let now = now_epoch();
-    let start = K::key_of(*range.start());
-    let end = K::key_of(*range.end());
-    let found = {
-        let mut found = None;
-        for item in table.range(start..=end)? {
-            let (k, v) = item?;
-            let ip = K::ip_of(k.value());
-            if exclusions.contains(&ip) {
-                continue;
-            }
-            let rec: LeaseRec = decode("leases", v.value())?;
-            if rec.is_expired(now) || rec.owned_by(id) {
-                found = Some((ip, rec));
-                break;
-            }
-        }
-        found
+    let found = match own_in_range(txn, &table, &range, exclusions, id)? {
+        Some(own) => Some(own),
+        None => first_expired(txn, &table, &range, exclusions, now)?,
     };
     let Some((ip, mut rec)) = found else {
         return Ok(Txn::Abort(None));
@@ -2076,13 +2208,14 @@ mod redb_tests {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("v1.redb");
         let later = systime_epoch(SystemTime::now()) + 600;
-        let rec = |id: u8, network: Vec<u8>| LeaseRec {
+        let expiring = |id: u8, network: Vec<u8>, expires_at| LeaseRec {
             client_id: Some(vec![id]),
             network,
-            expires_at: later,
+            expires_at,
             leased: true,
             probation: false,
         };
+        let rec = |id, network| expiring(id, network, later);
         let addr = Ipv6Addr::from(0x2001_0db8_u128 << 96);
         {
             let db = Database::create(&path)?;
@@ -2096,9 +2229,18 @@ mod redb_tests {
                 .insert(v6, encode(&rec(2, v6.to_vec()))?.as_slice())?;
             txn.open_table(LEASES_PD)?
                 .insert((v6, 56), encode(&rec(3, v6.to_vec()))?.as_slice())?;
+            // expired, one address above the live leases, and a prefix there
+            let (next, past) = (Ipv6Addr::from(u128::from(addr) + 1).octets(), later - 700);
+            txn.open_table(LEASES_V4)?
+                .insert(10, encode(&expiring(4, vec![0; 4], past))?.as_slice())?;
+            let old = encode(&expiring(4, v6.to_vec(), past))?;
+            txn.open_table(LEASES_V6)?.insert(next, old.as_slice())?;
+            txn.open_table(LEASES_PD)?
+                .insert((next, 56), old.as_slice())?;
             txn.commit()?;
         }
         let db = RedbDb::open(&path, RedbOptions::default())?;
+        assert_expiry_in_step(&db).await?;
         assert_eq!(db.get_id(&[1]).await?, Some(Ipv4Addr::from(9).into()));
         let held = db.held_v6(&[2]).await?;
         assert_eq!(held[0].as_ref().ip(), IpAddr::from(addr));
@@ -2106,6 +2248,331 @@ mod redb_tests {
         assert_eq!(held[0].as_ref().ip(), IpAddr::from(addr));
         assert_eq!(held[0].as_ref().delegated_len(), Some(56));
         assert_eq!(db.swap_dns_record(Ipv4Addr::from(9), None).await?, None);
+        // the client's own address, the expired one, and then nothing
+        let (exp, none) = (SystemTime::now() + Duration::from_secs(60), HashSet::new());
+        let v4 = |n: u32| IpAddr::from(Ipv4Addr::from(n));
+        let v6 = |n: u32| IpAddr::from(Ipv6Addr::from(u128::from(addr) + u128::from(n)));
+        for (range, own) in [(v4(9)..=v4(20), 1), (v6(0)..=v6(20), 2)] {
+            let first = *range.start();
+            let expired = if first.is_ipv4() { v4(10) } else { v6(1) };
+            for (id, expected) in [(own, Some(first)), (8, Some(expired)), (9, None)] {
+                let id = [id];
+                let got = db.next_expired(range.clone(), &none, first, &id, exp, None);
+                assert_eq!(got.await?, expected, "client {id:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// An upgrade that fails leaves the file as it was, for the version before.
+    #[tokio::test]
+    async fn failed_upgrade_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("v2.redb");
+        {
+            let db = Database::create(&path)?;
+            let txn = db.begin_write()?;
+            create_v1(&txn)?;
+            create_v2(&txn)?;
+            txn.open_table(META)?.insert(SCHEMA_VERSION_KEY, 2)?;
+            let rec = encode(&LeaseRec {
+                client_id: None,
+                network: vec![0; 4],
+                expires_at: 5,
+                leased: true,
+                probation: false,
+            })?;
+            txn.open_table(LEASES_V4)?.insert(1, rec.as_slice())?;
+            // the last table to be indexed has a record that can't be read
+            txn.open_table(LEASES_V6)?.insert([1; 16], &[0xff_u8][..])?;
+            txn.commit()?;
+        }
+        for _ in 0..2 {
+            assert!(RedbDb::open(&path, RedbOptions::default()).is_err());
+        }
+        let db = Database::open(&path)?;
+        let txn = db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        assert_eq!(meta.get(SCHEMA_VERSION_KEY)?.map(|v| v.value()), Some(2));
+        assert!(txn.open_table(EXPIRY_V4).is_err(), "no half-made index");
+        assert!(txn.open_table(LEASES_V4)?.get(1)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn version_2_store_is_indexed_on_open() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("v2.redb");
+        let now = now_epoch();
+        let net = Ipv6Addr::from(0x2001_0db8_u128 << 96);
+        let v6 = |n: u8| Ipv6Addr::from(u128::from(net) | u128::from(n));
+        // live, expired, expired before that, released
+        let expiries = [now + 600, now - 10, now - 100, 0];
+        {
+            let db = Database::create(&path)?;
+            let txn = db.begin_write()?;
+            create_v1(&txn)?;
+            create_v2(&txn)?;
+            txn.open_table(META)?.insert(SCHEMA_VERSION_KEY, 2)?;
+            for (n, expires_at) in (1u8..).zip(expiries) {
+                let mut rec = LeaseRec {
+                    client_id: None,
+                    network: vec![0; 4],
+                    expires_at,
+                    leased: expires_at != 0,
+                    probation: false,
+                };
+                txn.open_table(LEASES_V4)?
+                    .insert(u32::from(n), encode(&rec)?.as_slice())?;
+                rec.network = net.octets().to_vec();
+                txn.open_table(LEASES_V6)?
+                    .insert(v6(n).octets(), encode(&rec)?.as_slice())?;
+            }
+            txn.commit()?;
+        }
+        let db = RedbDb::open(&path, RedbOptions::default())?;
+        assert_expiry_in_step(&db).await?;
+        let exp = SystemTime::now() + Duration::from_secs(60);
+        let v4 = |n: u8| Ipv4Addr::from(u32::from(n));
+        let none = HashSet::new();
+        for (id, expected) in [(1, Some(4)), (2, Some(3)), (3, Some(2)), (4, None)] {
+            let id = [id];
+            let range = IpAddr::from(v4(1))..=IpAddr::from(v4(9));
+            let got = db.next_expired(range, &none, v4(0).into(), &id, exp, None);
+            assert_eq!(got.await?, expected.map(|n| IpAddr::from(v4(n))));
+            let range = IpAddr::from(v6(1))..=IpAddr::from(v6(9));
+            let got = db.next_expired(range, &none, net.into(), &id, exp, None);
+            assert_eq!(got.await?, expected.map(|n| IpAddr::from(v6(n))));
+        }
+        Ok(())
+    }
+
+    /// The expiry index has exactly one entry per address, with its expiry.
+    async fn assert_expiry_in_step(db: &RedbDb) -> Result<()> {
+        fn check<K: AddrKey + Ord + std::fmt::Debug>(txn: &ReadTransaction) -> Result<()> {
+            let mut leases = Vec::new();
+            for item in txn.open_table(K::TABLE)?.iter()? {
+                let (key, rec) = item?;
+                let rec: LeaseRec = decode("leases", rec.value())?;
+                leases.push((rec.expires_at, key.value()));
+            }
+            leases.sort();
+            let mut index = Vec::new();
+            for item in txn.open_table(K::BY_EXPIRY)?.iter()? {
+                index.push(item?.0.value());
+            }
+            assert_eq!(index, leases);
+            Ok(())
+        }
+        db.with_read(|txn| {
+            check::<u32>(txn)?;
+            check::<[u8; 16]>(txn)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn expiry_index_follows_every_write() -> Result<(), Box<dyn std::error::Error>> {
+        let db = RedbDb::new_test()?;
+        let in_secs = |secs| SystemTime::now() + Duration::from_secs(secs);
+        let (lease, offer) = (Some(IpState::Lease), Some(IpState::Reserve));
+        let none = HashSet::new();
+        for (net, a, b) in [
+            ("10.0.0.0", "10.0.0.1", "10.0.0.2"),
+            ("2001:db8::", "2001:db8::1", "2001:db8::2"),
+        ] {
+            let [net, a, b]: [IpAddr; 3] = [net, a, b].map(|ip| ip.parse().unwrap());
+            db.insert(a, net, &[1], in_secs(20), lease).await?;
+            assert_expiry_in_step(&db).await?;
+            // an offer extends the lease in DHCPv4
+            db.update_expired(a, offer, &[1], in_secs(60)).await?;
+            assert_expiry_in_step(&db).await?;
+            db.update_expired(a, lease, &[1], in_secs(90)).await?;
+            assert_expiry_in_step(&db).await?;
+            db.update_unexpired(a, IpState::Probate, &[1], in_secs(30), None)
+                .await?;
+            assert_expiry_in_step(&db).await?;
+            db.update_ip(a, IpState::Lease, Some(&[2]), in_secs(40))
+                .await?;
+            assert_expiry_in_step(&db).await?;
+            db.release_ip(a, &[2]).await?;
+            assert_expiry_in_step(&db).await?;
+            let got = db.next_expired(a..=b, &none, net, &[3], in_secs(50), offer);
+            assert_eq!(got.await?, Some(a));
+            assert_expiry_in_step(&db).await?;
+            let got = db.insert_max_in_range(a..=b, &none, net, &[3], in_secs(70), offer);
+            assert_eq!(got.await?, Some(b));
+            assert_expiry_in_step(&db).await?;
+            if let (IpAddr::V4(a), IpAddr::V4(b)) = (a, b) {
+                assert_eq!(db.release_others(a..=b, &[3], b, true).await?, [a]);
+                assert_expiry_in_step(&db).await?;
+            }
+            db.delete(b).await?;
+            assert_expiry_in_step(&db).await?;
+        }
+        // a /128 is an address
+        let (net, ip): (IpAddr, IpAddr) = ("2001:db8::".parse()?, "2001:db8::9".parse()?);
+        db.upsert_pd(ip, 128, net, &[4], in_secs(20), lease).await?;
+        assert_expiry_in_step(&db).await?;
+        db.claim_pd(ip, 128, net, &[4], in_secs(30), lease).await?;
+        assert_expiry_in_step(&db).await?;
+        db.renew_pd(ip, 128, &[4], in_secs(40)).await?;
+        assert_expiry_in_step(&db).await?;
+        db.release_pd(ip, 128, &[4]).await?;
+        assert_expiry_in_step(&db).await?;
+        Ok(())
+    }
+
+    fn rec_until(expires_at: i64) -> LeaseRec {
+        LeaseRec {
+            client_id: Some(vec![9]),
+            network: vec![0; 4],
+            expires_at,
+            leased: true,
+            probation: false,
+        }
+    }
+
+    /// What [`first_expired`] finds in `range`, as address and expiry.
+    fn first_in<K: AddrKey>(
+        txn: &WriteTransaction,
+        range: RangeInclusive<IpAddr>,
+        exclusions: &HashSet<IpAddr>,
+        now: i64,
+    ) -> Result<Option<(i64, IpAddr)>> {
+        let table = txn.open_table(K::TABLE)?;
+        let found = first_expired::<K>(txn, &table, &range, exclusions, now)?;
+        Ok(found.map(|(ip, rec)| (rec.expires_at, ip)))
+    }
+
+    /// Many addresses of other ranges expired before those of a small range: its
+    /// own rows give the answer.
+    #[tokio::test]
+    async fn expired_rows_of_other_ranges_do_not_matter() -> Result<()> {
+        fn check<K: AddrKey>(txn: &WriteTransaction, ip: fn(u32) -> IpAddr) -> Result<()> {
+            let now = now_epoch();
+            let none = HashSet::new();
+            let write = |n: u32, expires_at| {
+                let mut table = txn.open_table(K::TABLE)?;
+                write_rec::<K>(txn, &mut table, K::key_of(ip(n)), &rec_until(expires_at))
+            };
+            for n in (1..=200).chain(301..=500) {
+                write(n, now - 1000)?;
+            }
+            for n in 251..=254 {
+                write(n, now + 600)?;
+            }
+            let range = || ip(250)..=ip(259);
+            assert_eq!(first_in::<K>(txn, range(), &none, now)?, None);
+            // a live row that can't be read is passed over
+            txn.open_table(K::TABLE)?
+                .insert(K::key_of(ip(252)), &[0xff_u8][..])?;
+            assert_eq!(first_in::<K>(txn, range(), &none, now)?, None);
+
+            write(251, now - 10)?;
+            write(253, now - 20)?;
+            write(254, now - 20)?;
+            let found = |n, ago| Some((now - ago, ip(n)));
+            assert_eq!(first_in::<K>(txn, range(), &none, now)?, found(253, 20));
+            let exclusions = [ip(253), ip(254)].into();
+            assert_eq!(
+                first_in::<K>(txn, range(), &exclusions, now)?,
+                found(251, 10)
+            );
+            // the search ended with the range: it did not get as far as the entries
+            // of these addresses in the index
+            for (n, ago) in [(251, 10), (253, 20), (254, 20)] {
+                let entry = (now - ago, K::key_of(ip(n)));
+                assert!(txn.open_table(K::BY_EXPIRY)?.remove(entry)?.is_some());
+            }
+            assert_eq!(first_in::<K>(txn, range(), &none, now)?, found(253, 20));
+            Ok(())
+        }
+        RedbDb::new_test()?
+            .with_write(|txn| {
+                check::<u32>(txn, |n| Ipv4Addr::from(n).into())?;
+                check::<[u8; 16]>(txn, |n| Ipv6Addr::from(u128::from(n)).into())?;
+                Ok(Txn::Abort(()))
+            })
+            .await
+    }
+
+    /// Whichever of the two walks ends first, the answer is the first match in the
+    /// order of the index.
+    #[tokio::test]
+    async fn first_expired_matches_the_order_of_the_index() -> Result<()> {
+        const ROWS: u32 = 48;
+        fn check<K: AddrKey>(txn: &WriteTransaction, ip: fn(u32) -> IpAddr) -> Result<()> {
+            let now = now_epoch();
+            // a fixed sequence of numbers that look random
+            let mut seed = 7_u32;
+            let mut next = |below: u32| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) % below
+            };
+            let mut found = 0;
+            for round in 0..300 {
+                // most writes make the row live, one in ten releases it
+                for _ in 0..8 {
+                    let expires_at = match next(10) {
+                        0..8 => now + i64::from(next(5)),
+                        8 => 0,
+                        _ => now - 1 - i64::from(next(6)),
+                    };
+                    let mut table = txn.open_table(K::TABLE)?;
+                    let key = K::key_of(ip(next(ROWS)));
+                    write_rec::<K>(txn, &mut table, key, &rec_until(expires_at))?;
+                }
+                let start = next(ROWS);
+                let range = ip(start)..=ip(start + next(ROWS / 4));
+                let exclusions: HashSet<_> = (0..next(6)).map(|_| ip(next(ROWS))).collect();
+                let mut expected = None;
+                for item in txn.open_table(K::BY_EXPIRY)?.iter()? {
+                    let (expires_at, key) = item?.0.value();
+                    let ip = K::ip_of(key);
+                    if expires_at < now && range.contains(&ip) && !exclusions.contains(&ip) {
+                        expected = Some((expires_at, ip));
+                        break;
+                    }
+                }
+                let got = first_in::<K>(txn, range.clone(), &exclusions, now)?;
+                assert_eq!(got, expected, "round {round}: {range:?} {exclusions:?}");
+                found += u32::from(got.is_some());
+            }
+            assert!((50..250).contains(&found), "both outcomes occur: {found}");
+            Ok(())
+        }
+        RedbDb::new_test()?
+            .with_write(|txn| {
+                check::<u32>(txn, |n| Ipv4Addr::from(n).into())?;
+                check::<[u8; 16]>(txn, |n| Ipv6Addr::from(u128::from(n)).into())?;
+                Ok(Txn::Abort(()))
+            })
+            .await
+    }
+
+    /// The live leases of a range are not read: one that can't be decoded does not
+    /// get in the way.
+    #[tokio::test]
+    async fn next_expired_does_not_read_live_leases() -> Result<(), Box<dyn std::error::Error>> {
+        let db = RedbDb::new_test()?;
+        let [net, live, expired] = [0, 1, 2].map(|n| IpAddr::V4(Ipv4Addr::from(n)));
+        let exp = SystemTime::now() + Duration::from_secs(60);
+        db.insert(live, net, &[1], exp, Some(IpState::Lease))
+            .await?;
+        db.insert(expired, net, &[2], SystemTime::UNIX_EPOCH, None)
+            .await?;
+        db.with_write(|txn| {
+            txn.open_table(LEASES_V4)?.insert(1, &[0xff_u8][..])?;
+            Ok(Txn::Commit(()))
+        })
+        .await?;
+        let none = HashSet::new();
+        // an expired row, the client's own, and nothing
+        for (id, expected) in [([3], Some(expired)), ([3], Some(expired)), ([4], None)] {
+            let got = db.next_expired(live..=expired, &none, net, &id, exp, None);
+            assert_eq!(got.await?, expected);
+        }
         Ok(())
     }
 

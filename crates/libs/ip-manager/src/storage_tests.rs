@@ -1662,25 +1662,180 @@ v6:
         Ok(())
     }
 
+    /// The network and four addresses of block `n`, in each family.
+    fn blocks(n: u8) -> [[IpAddr; 5]; 2] {
+        let host = [0, 1, 2, 3, 4];
+        [
+            host.map(|host: u8| v4(&format!("10.20.{n}.{host}"))),
+            host.map(|host: u8| v6(&format!("2001:db8:20:{n:x}::{host}"))),
+        ]
+    }
+
+    /// Lease an address of `range` to `id` for a minute, through `next_expired`.
+    async fn take<S: Storage>(
+        db: &S,
+        range: std::ops::RangeInclusive<IpAddr>,
+        id: u8,
+    ) -> Result<Option<IpAddr>, S::Error> {
+        let (net, lease) = (*range.start(), Some(IpState::Lease));
+        db.next_expired(range, &HashSet::new(), net, &[id], secs_from_now(60), lease).await
+    }
+
+    /// The client's own address comes before one that has expired, whatever their
+    /// order and whether its own is live or not.
     #[tokio::test]
-    async fn next_expired_picks_lowest_expired_before_own_row_and_clears_probation() -> TestResult {
+    async fn next_expired_prefers_the_own_row() -> TestResult {
         let db = $new.await?;
-        let net = v4("10.5.0.0");
-        let (a, b, c) = (v4("10.5.0.100"), v4("10.5.0.101"), v4("10.5.0.102"));
-        db.insert(a, net, &[0xaa], secs_from_now(-10), Some(IpState::Probate)).await?; // expired, other
-        db.insert(b, net, &[1], secs_from_now(60), Some(IpState::Lease)).await?; // live, ours
-        db.insert(c, net, &[0xcc], secs_from_now(-10), Some(IpState::Lease)).await?; // expired
-        let range = v4("10.5.0.100")..=v4("10.5.0.110");
-        let got = db
-            .next_expired(range, &HashSet::new(), net, &[1], secs_from_now(60), Some(IpState::Lease))
-            .await?;
-        assert_eq!(got, Some(a), "the lowest expired address wins over our own live row");
-        match db.get(a).await? {
-            Some(State::Leased(info)) => assert_eq!(info.id(), Some(&[1u8][..])),
-            other => panic!("expected Leased by us (probation cleared), got {other:?}"),
+        for (n, ttl) in [(0, 60), (1, -10)] {
+            // one time for both rows, or they may differ by a second
+            let own = secs_from_now(ttl);
+            for [net, a, b, c, d] in blocks(n) {
+                db.insert(a, net, &[8], secs_from_now(-100), Some(IpState::Lease)).await?;
+                db.insert(b, net, &[1], own, Some(IpState::Lease)).await?;
+                db.insert(c, net, &[9], secs_from_now(-100), Some(IpState::Lease)).await?;
+                db.insert(d, net, &[1], own, Some(IpState::Lease)).await?;
+                let others = [db.get(a).await?, db.get(c).await?, db.get(d).await?];
+                assert_eq!(take(&db, a..=d, 1).await?, Some(b), "the lowest own address");
+                assert_eq!(lease_of(db.get(b).await?), (true, Some(vec![1]), 60));
+                assert_eq!([db.get(a).await?, db.get(c).await?, db.get(d).await?], others);
+            }
         }
-        // our live row at b is left alone
-        assert_eq!(db.get(b).await?.unwrap().as_ref().id(), Some(&[1u8][..]));
+        Ok(())
+    }
+
+    /// The client's running offer comes before its expired lease at a lower address,
+    /// and of two expired ones the later one.
+    #[tokio::test]
+    async fn next_expired_prefers_the_latest_own_row() -> TestResult {
+        let db = $new.await?;
+        for [net, a, b, c, d] in blocks(7) {
+            db.insert(a, net, &[1], secs_from_now(-100), Some(IpState::Lease)).await?;
+            db.insert(b, net, &[1], secs_from_now(-10), Some(IpState::Lease)).await?;
+            db.insert(c, net, &[1], secs_from_now(60), Some(IpState::Reserve)).await?;
+            let exp = secs_from_now(60);
+            let offer = Some(IpState::Reserve);
+            assert_eq!(db.next_expired(a..=d, &HashSet::new(), net, &[1], exp, offer).await?, Some(c));
+            db.delete(c).await?;
+            assert_eq!(db.next_expired(a..=d, &HashSet::new(), net, &[1], exp, offer).await?, Some(b));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_expired_takes_the_first_to_expire() -> TestResult {
+        let db = $new.await?;
+        for [net, a, b, c, d] in blocks(2) {
+            for (ip, ttl) in [(a, -10), (b, -100), (c, -100), (d, 60)] {
+                db.insert(ip, net, &[9], secs_from_now(ttl), Some(IpState::Lease)).await?;
+            }
+            db.release_ip(d, &[9]).await?;
+            // released, then by expiry, then by address
+            for (id, expected) in [(1, Some(d)), (2, Some(b)), (3, Some(c)), (4, Some(a)), (5, None)] {
+                assert_eq!(take(&db, a..=d, id).await?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_expired_ends_expired_probation_only() -> TestResult {
+        let db = $new.await?;
+        for [net, a, b, _, d] in blocks(3) {
+            db.insert(a, net, &[8], secs_from_now(60), Some(IpState::Probate)).await?;
+            db.insert(b, net, &[9], secs_from_now(-10), Some(IpState::Probate)).await?;
+            assert_eq!(take(&db, a..=d, 1).await?, Some(b));
+            match db.get(b).await? {
+                Some(State::Leased(info)) => assert_eq!(info.id(), Some(&[1u8][..])),
+                other => panic!("expected Leased by us (probation cleared), got {other:?}"),
+            }
+            assert_eq!(take(&db, a..=d, 2).await?, None);
+            assert!(matches!(db.get(a).await?, Some(State::Probated(_))));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_expired_leaves_expired_rows_outside_the_range() -> TestResult {
+        let db = $new.await?;
+        for [net, a, b, c, d] in blocks(4) {
+            for ip in [a, d] {
+                db.insert(ip, net, &[9], secs_from_now(-10), Some(IpState::Lease)).await?;
+            }
+            let outside = [db.get(a).await?, db.get(d).await?];
+            assert_eq!(take(&db, b..=c, 1).await?, None);
+            assert_eq!([db.get(a).await?, db.get(d).await?], outside);
+        }
+        Ok(())
+    }
+
+    /// Whether an address can be taken follows from the last write to it.
+    #[tokio::test]
+    async fn next_expired_follows_every_write() -> TestResult {
+        let db = $new.await?;
+        for [net, ip, ..] in blocks(5) {
+            let range = ip..=ip;
+            db.insert(ip, net, &[1], secs_from_now(60), Some(IpState::Lease)).await?;
+            assert_eq!(take(&db, range.clone(), 2).await?, None, "leased");
+            db.release_ip(ip, &[1]).await?;
+            assert_eq!(take(&db, range.clone(), 2).await?, Some(ip), "released");
+            assert_eq!(take(&db, range.clone(), 3).await?, None, "taken");
+            db.update_ip(ip, IpState::Lease, Some(&[2]), secs_from_now(-10)).await?;
+            assert!(db.update_expired(ip, Some(IpState::Lease), &[2], secs_from_now(60)).await?);
+            assert_eq!(take(&db, range.clone(), 3).await?, None, "renewed");
+            db.update_unexpired(ip, IpState::Probate, &[2], secs_from_now(60), None).await?;
+            assert_eq!(take(&db, range.clone(), 2).await?, None, "on probation");
+            db.update_ip(ip, IpState::Probate, None, secs_from_now(-10)).await?;
+            assert_eq!(take(&db, range.clone(), 3).await?, Some(ip), "probation is over");
+            db.update_ip(ip, IpState::Lease, Some(&[3]), secs_from_now(-10)).await?;
+            db.delete(ip).await?;
+            assert_eq!(take(&db, range.clone(), 3).await?, None, "deleted");
+            db.insert(ip, net, &[4], secs_from_now(60), Some(IpState::Lease)).await?;
+            assert_eq!(take(&db, range, 3).await?, None, "leased again");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_expired_ignores_delegated_prefixes() -> TestResult {
+        let db = $new.await?;
+        let [_, [net, a, b, c, d]] = blocks(6);
+        db.upsert_pd(a, 64, net, &[1], secs_from_now(-10), Some(IpState::Lease)).await?;
+        // neither as an expired row nor as the client's own
+        assert_eq!(take(&db, a..=d, 1).await?, None);
+        assert_eq!(take(&db, a..=d, 2).await?, None);
+        // but a /128 is an address
+        db.upsert_pd(b, 128, net, &[1], secs_from_now(-10), Some(IpState::Lease)).await?;
+        assert_eq!(take(&db, a..=d, 2).await?, Some(b));
+        // and a client's prefix doesn't keep it from an expired address
+        db.insert(c, net, &[9], secs_from_now(-10), Some(IpState::Lease)).await?;
+        assert_eq!(take(&db, a..=d, 1).await?, Some(c));
+        Ok(())
+    }
+
+    /// More clients than expired addresses, all at the same moment: each address
+    /// goes to exactly one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clients_share_out_the_expired_rows() -> TestResult {
+        const ROWS: u8 = 15;
+        let db = std::sync::Arc::new($new.await?);
+        for (net, end) in [("10.21.0.0", "10.21.0.99"), ("2001:db8:21::", "2001:db8:21::99")] {
+            let (net, end): (IpAddr, IpAddr) = (net.parse()?, end.parse()?);
+            for n in 1..=ROWS {
+                let ip = if net.is_ipv4() { v4(&format!("10.21.0.{n}")) } else { v6(&format!("2001:db8:21::{n}")) };
+                db.insert(ip, net, &[0xff], secs_from_now(-10), Some(IpState::Lease)).await?;
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            for id in 0..40 {
+                let db = std::sync::Arc::clone(&db);
+                tasks.spawn(async move { take(&*db, net..=end, id).await.unwrap() });
+            }
+            let mut taken = Vec::new();
+            while let Some(got) = tasks.join_next().await {
+                taken.extend(got?);
+            }
+            let distinct: HashSet<_> = taken.iter().collect();
+            assert_eq!((taken.len(), distinct.len()), (ROWS.into(), ROWS.into()));
+        }
         Ok(())
     }
 
@@ -2193,6 +2348,9 @@ v6:
             // neither as an expired row nor as the client's own
             assert_eq!(db.next_expired(a..=b, &excl, net, &[1], exp, None).await?, Some(b));
             assert_eq!(db.next_expired(a..=b, &excl, net, &[2], exp, None).await?, None);
+            // an excluded own row doesn't keep the client from an expired one
+            db.update_ip(b, IpState::Lease, Some(&[3]), secs_from_now(-5)).await?;
+            assert_eq!(db.next_expired(a..=b, &excl, net, &[1], exp, None).await?, Some(b));
         }
         Ok(())
     }
