@@ -12,4 +12,4 @@ client_interfaces:
     - name: relayc1
       rate_limit: 5
       v4: {}
-      v6: {}
+      v6: { client_link_layer_address: false }

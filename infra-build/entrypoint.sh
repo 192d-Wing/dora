@@ -28,8 +28,8 @@ case "${DORA_SERVICE:-}" in
         # The same arguments as for api / migrate below, but the relay agent never
         # runs as root: it becomes `dhcpd`, or stays the user the container was
         # started as. It keeps two capabilities, if the container has them: ports
-        # below 1024, and raw sockets for DHCPv4 replies by unicast. If one is
-        # missing that the config needs, the relay agent says so.
+        # below 1024, and raw sockets, for DHCPv4 replies by unicast and for option 79
+        # of DHCPv6. If one is missing that the config needs, the relay agent says so.
         #
         # Anything unknown means stop. An error in an expansion makes bash leave the
         # whole `case`; the check after it stops then.

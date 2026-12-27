@@ -16,7 +16,7 @@ use std::{
 use common::{
     relay::{
         BROADCAST_MAC, GIADDR_1, Packet, Port, RelayProcess, Unprivileged, as_root, in_netns,
-        output,
+        mac_in, output,
     },
     relay_v6::{CLIENTS, ENDS, LINK_1, LinksV6, UPSTREAM, Udp, ip, run_in},
 };
@@ -58,7 +58,13 @@ fn relays_both(servers: &Udp) {
     let solicit = [1, 1, 2, 3];
     client.send("fe80::c1", CLIENTS, 547, &solicit);
     let (link, peer) = (ip(LINK_1).octets(), ip("fe80::c1").octets());
-    let options = [option(18, b"relayc1"), option(9, &solicit)].concat();
+    let address = [&[0, 1][..], &mac_in(ENDS, "relaycli1")].concat();
+    let options = [
+        option(18, b"relayc1"),
+        option(79, &address),
+        option(9, &solicit),
+    ]
+    .concat();
     let mut relayed = [&[12, 0][..], &link, &peer, &options].concat();
     let request = servers.receive(WAIT, |_| true).expect("the request");
     assert_eq!(request.payload, relayed);
@@ -200,6 +206,18 @@ fn what_is_missing() {
     refused(&without_raw, None, &[], "CAP_NET_RAW");
     refused(DROP, None, &[], "CAP_NET_BIND_SERVICE");
     refused("", Some(4711), &[], "CAP_NET_BIND_SERVICE");
+
+    // DHCPv6 alone needs it too, unless option 79 is off
+    for (config, starts) in [("relay_v6_defaults.yaml", false), ("relay_v6.yaml", true)] {
+        let from = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
+        fs::copy(from, user.dir().join("relay.yaml")).unwrap();
+        if starts {
+            let command = user.entrypoint(&without_raw, None, &["--dora-log", "debug"]);
+            RelayProcess::spawn(command, "relay_entrypoint_v6").stop();
+        } else {
+            refused(&without_raw, None, &[], "v6.client_link_layer_address");
+        }
+    }
 
     // the config: only for root, and missing
     let config = user.dir().join("relay.yaml");

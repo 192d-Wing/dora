@@ -1,0 +1,14 @@
+# For tests/relay_v6_identity.rs and tests/relay_v6.rs: all that can be told about a client
+upstream_interfaces: [relayup]
+v6:
+    servers:
+        - address: 2001:db8::1
+client_interfaces:
+    - name: relayc1
+      downstream_relays: true
+      v6:
+          remote_id: { enterprise: 32473, id: port 7 }
+          subscriber_id: { hex: "00ff" }
+    - name: relayc2
+      rate_limit: 100000
+      v6: {}

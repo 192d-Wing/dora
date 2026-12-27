@@ -3,7 +3,11 @@
 //! is in [`crate::relay_v6`]; `State` serves both.
 
 use std::{
-    borrow::Cow, collections::HashMap, io, net::Ipv4Addr, sync::atomic::Ordering::Relaxed,
+    borrow::Cow,
+    collections::HashMap,
+    io,
+    net::Ipv4Addr,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
 
@@ -192,14 +196,16 @@ impl<L> State<L> {
             if total == *logged {
                 continue;
             }
-            let omitted = counters.option_82_omitted.load(Relaxed);
+            // left out of the line if it is 0, as without the option
+            let omitted =
+                |counter: &AtomicU64| Some(counter.load(Relaxed)).filter(|&count| count > 0);
             info!(
                 interface = %counters.name(),
                 requests = counters.requests.load(Relaxed),
                 replies = counters.replies.load(Relaxed),
                 send_errors = counters.send_errors.load(Relaxed),
-                // left out of the line if it is 0, as without option 82
-                option_82_omitted = Some(omitted).filter(|&count| count > 0),
+                option_82_omitted = omitted(&counters.option_82_omitted),
+                option_79_omitted = omitted(&counters.option_79_omitted),
                 dropped = %counters.drops(),
                 "{} counters",
                 self.protocol

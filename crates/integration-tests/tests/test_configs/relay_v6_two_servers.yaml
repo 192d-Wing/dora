@@ -9,6 +9,6 @@ v6:
 client_interfaces:
     - name: relayc1
       downstream_relays: true
-      v6: {}
+      v6: { client_link_layer_address: false }
     - name: relayc2
-      v6: { link_address: "2001:db8:2::1", interface_id: { hex: ff00 } }
+      v6: { link_address: "2001:db8:2::1", interface_id: { hex: ff00 }, client_link_layer_address: false }

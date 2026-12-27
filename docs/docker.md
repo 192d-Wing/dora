@@ -138,8 +138,9 @@ are the same for `podman`, as root.
   and no setting changes that. This is a guard against mistakes, not against whoever starts
   the container: `--entrypoint`, another `DORA_SERVICE`, or a command such as `sh` get around
   it.
-- **`NET_RAW`** isn't needed for every config, see [Privileges](./relay.md#privileges) of the
-  relay agent. Leave it out if yours works without.
+- **`NET_RAW`** is needed with the defaults, for DHCPv4 and for DHCPv6. With
+  `client_reply: broadcast` and `client_link_layer_address: false` you can leave it out, see
+  [Privileges](./relay.md#privileges) of the relay agent.
 - **The user id of `dhcpd`** is set when the image is built, and can also belong to a service
   of the host. With `--net=host` such a service, if it has `CAP_NET_BIND_SERVICE`, could join
   [port 547](./relay.md#port-547) at the start. If that matters, choose another user with
@@ -152,7 +153,8 @@ are the same for `podman`, as root.
 - **Mount the directory** of the config, not the file, or an editor that replaces the file
   leaves the container with the old one.
 - **Open files:** if the start fails because of their limit, set `--ulimit nofile=4096`. See
-  [many client links](./relay.md#dhcpv6-with-many-client-links).
+  [many client links](./relay.md#dhcpv6-with-many-client-links), also for the memory that it
+  needs then.
 - **[Flags](./relay.md#options)** go to `dora-relay`, also after `dora-service`, its name in
   the image. Anything else is run as a command instead, as the user of the container, for
   example `sh`: as root by default.

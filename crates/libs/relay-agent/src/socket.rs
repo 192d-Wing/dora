@@ -138,6 +138,36 @@ impl DhcpSocket {
     }
 }
 
+/// The size of a type, as system calls take it.
+pub(crate) fn len_of<T>() -> io::Result<libc::socklen_t> {
+    size_of::<T>().try_into().map_err(io::Error::other)
+}
+
+/// The address of a packet socket: a protocol on an interface, and a hardware address to
+/// send to.
+pub(crate) fn packet_address(
+    protocol: libc::c_int,
+    ifindex: u32,
+    to: Option<[u8; 6]>,
+) -> io::Result<LinkAddr> {
+    let mut sll_addr = [0; 8];
+    sll_addr[..6].copy_from_slice(&to.unwrap_or_default());
+    let addr = libc::sockaddr_ll {
+        sll_family: u16::try_from(libc::AF_PACKET).map_err(io::Error::other)?,
+        sll_protocol: u16::try_from(protocol).map_err(io::Error::other)?.to_be(),
+        sll_ifindex: ifindex.try_into().map_err(io::Error::other)?,
+        sll_hatype: 0,
+        sll_pkttype: 0,
+        sll_halen: if to.is_some() { 6 } else { 0 },
+        sll_addr,
+    };
+    let len = len_of::<libc::sockaddr_ll>()?;
+    // SAFETY: the pointer is to an initialized `sockaddr_ll`, which lives until after the
+    // call, with the family and the length of that type. `from_raw` only copies it.
+    let addr = unsafe { LinkAddr::from_raw((&raw const addr).cast(), Some(len)) };
+    addr.ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
 /// Sends IPv4 packets to hardware addresses. It receives nothing: its protocol is
 /// 0.
 #[derive(Debug)]
@@ -151,27 +181,7 @@ impl PacketSocket {
     }
 
     fn send(&self, ifindex: u32, to: [u8; 6], packet: &[u8]) -> io::Result<()> {
-        let mut sll_addr = [0; 8];
-        sll_addr[..6].copy_from_slice(&to);
-        let addr = libc::sockaddr_ll {
-            sll_family: libc::AF_PACKET as u16,
-            sll_protocol: (libc::ETH_P_IP as u16).to_be(),
-            sll_ifindex: ifindex.try_into().map_err(io::Error::other)?,
-            sll_hatype: 0,
-            sll_pkttype: 0,
-            sll_halen: 6,
-            sll_addr,
-        };
-        // SAFETY: the pointer is to an initialized `sockaddr_ll`, which lives
-        // until after the call, with the family and the length of that type.
-        // `from_raw` only copies it.
-        let addr = unsafe {
-            LinkAddr::from_raw(
-                (&raw const addr).cast(),
-                Some(size_of::<libc::sockaddr_ll>() as libc::socklen_t),
-            )
-        }
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        let addr = packet_address(libc::ETH_P_IP, ifindex, Some(to))?;
         sendto(self.0.as_raw_fd(), packet, &addr, MsgFlags::empty())?;
         Ok(())
     }

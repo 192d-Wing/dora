@@ -11,6 +11,7 @@ use std::{
 use relay_agent::{
     Config, Relay, RelayV6,
     iface::{AddressV6, Interface},
+    link_layer::{Key, Mac},
     relay::Network,
     relay_v6, v4, v6,
 };
@@ -120,6 +121,14 @@ impl relay_v6::Network for Failing {
     }
 }
 
+struct NoAddress;
+
+impl relay_v6::LinkLayer for NoAddress {
+    fn address(&mut self, _: usize, _: &Key, _: Instant) -> Option<Mac> {
+        None
+    }
+}
+
 /// The first failure of each server and each client interface is logged, then no
 /// other until the next interval.
 #[test]
@@ -223,8 +232,9 @@ client_interfaces:
                 source,
                 destination: v6::ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
                 truncated: false,
+                extended: false,
             };
-            relay.handle(msg, &meta, Instant::now(), network);
+            relay.handle(msg, &meta, Instant::now(), network, &mut NoAddress);
         }
         log.lines()
     };

@@ -25,7 +25,7 @@ processes to a Kubernetes deployment.
 | Management API | `dora-api` | `usg-dora-api` | health, metrics, mode, runtime reservations |
 | Schema migrator | `dora-migrate` | `usg-dora-migrate` | run-once DB migrations |
 | Embedded (all roles) | `dora-embedded` | `usg-dora-embedded` | v4 + v6 + API in one process on a redb file |
-| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; adds option 82 if configured |
+| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; can add option 82, and the DHCPv6 options 37, 38 and 79 |
 
 The servers and the API are thin `main`s built on the shared
 [`dora-runtime`](../crates/dora-runtime) library; the DHCP datapath itself lives in

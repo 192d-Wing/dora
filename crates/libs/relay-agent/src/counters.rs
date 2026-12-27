@@ -99,6 +99,9 @@ pub struct InterfaceCounters {
     /// requests that were relayed without the configured option 82, because they would
     /// have been too large or are plain BOOTP
     pub option_82_omitted: AtomicU64,
+    /// DHCPv6 messages of clients that were relayed without option 79 although it is
+    /// configured, because the link-layer address isn't known
+    pub option_79_omitted: AtomicU64,
     dropped: [AtomicU64; DropReason::ALL.len()],
 }
 
@@ -110,6 +113,7 @@ impl InterfaceCounters {
             replies: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
             option_82_omitted: AtomicU64::new(0),
+            option_79_omitted: AtomicU64::new(0),
             dropped: [const { AtomicU64::new(0) }; DropReason::ALL.len()],
         }
     }
@@ -149,6 +153,7 @@ impl InterfaceCounters {
             &self.replies,
             &self.send_errors,
             &self.option_82_omitted,
+            &self.option_79_omitted,
         ]
         .into_iter()
         .chain(&self.dropped)
