@@ -1,0 +1,10 @@
+# For tests/relay.rs: dora-relay between two client links and one to the servers
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.1
+client_interfaces:
+    - name: relayc1
+      v4: {}
+    - name: relayc2
+      v4: {}

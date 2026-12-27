@@ -134,6 +134,11 @@ jobs:
       - name: Allow ICMP socket creation
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 
+      # The common default is too low for `dead_servers_under_load` (relay.rs),
+      # which would skip itself and still count as passed.
+      - name: Allow a larger socket send buffer
+        run: sudo sysctl -w net.core.wmem_max=4194304
+
       # The integration-tests harness execs the service binaries (dora-migrate,
       # dora-v4, dora-v6) as child processes, locating them in target/. nextest
       # only builds test targets, not those [[bin]] crates (and a test crate
@@ -344,6 +349,11 @@ jobs:
 
       - name: Allow ICMP socket creation
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+
+      # The common default is too low for `dead_servers_under_load` (relay.rs),
+      # which would skip itself and still count as passed.
+      - name: Allow a larger socket send buffer
+        run: sudo sysctl -w net.core.wmem_max=4194304
 
       # Coverage runs through nextest so it honors the serial test-groups in
       # .config/nextest.toml (the v6 server-id and integration-tests netns tests

@@ -1,0 +1,115 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "$id": "https://github.com/192d-Wing/dora/relay_config_schema.json",
+    "title": "dora-relay schema",
+    "description": "configuration of the DHCP relay agent, dora-relay",
+    "type": "object",
+    "required": ["upstream_interfaces", "v4", "client_interfaces"],
+    "additionalProperties": false,
+    "properties": {
+        "upstream_interfaces": {
+            "description": "interfaces on which the servers are reached; replies are accepted on them only",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": { "$ref": "#/definitions/interface_name" }
+        },
+        "v4": {
+            "type": "object",
+            "required": ["servers"],
+            "additionalProperties": false,
+            "properties": {
+                "servers": {
+                    "description": "every request goes to each of them",
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "required": ["address"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "address": {
+                                "description": "unicast address of a DHCP server",
+                                "type": "string",
+                                "format": "ipv4"
+                            },
+                            "reply_from": {
+                                "description": "source addresses of this server's replies, /24 or longer (default: `address`)",
+                                "type": ["array", "null"],
+                                "minItems": 1,
+                                "items": {
+                                    "type": "string",
+                                    "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(2[4-9]|3[0-2])$"
+                                }
+                            }
+                        }
+                    }
+                },
+                "max_hops": {
+                    "description": "requests with a higher `hops` are dropped",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16,
+                    "default": 4
+                },
+                "client_reply": {
+                    "description": "how to send replies to clients that don't ask for a broadcast; `unicast` needs CAP_NET_RAW",
+                    "enum": ["unicast", "broadcast"],
+                    "default": "unicast"
+                },
+                "accept_short_messages": {
+                    "description": "accept client messages of less than 300 bytes; replies of the servers may always be shorter",
+                    "type": "boolean",
+                    "default": false
+                }
+            }
+        },
+        "client_interfaces": {
+            "description": "interfaces from which requests are relayed",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "items": {
+                "type": "object",
+                "required": ["name", "v4"],
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "$ref": "#/definitions/interface_name" },
+                    "downstream_relays": {
+                        "description": "accept messages that were relayed before, and option 82 added on this link",
+                        "type": "boolean",
+                        "default": false
+                    },
+                    "rate_limit": {
+                        "description": "client messages per second; a message counts once for each started 1500 bytes, but never more than `rate_limit`",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100000,
+                        "default": 1000
+                    },
+                    "v4": {
+                        "description": "relay DHCPv4 from this interface; `{}` for the defaults",
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "giaddr": {
+                                "description": "address of this interface to relay with (default: its only IPv4 address)",
+                                "type": ["string", "null"],
+                                "format": "ipv4"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "definitions": {
+        "interface_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 15
+        }
+    }
+}

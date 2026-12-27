@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `dora-relay`, a DHCPv4 relay agent. It takes requests from the links where clients are
+  to up to 8 DHCP servers elsewhere, dora's or others, and the replies back. It is a
+  separate program with its own config, without a database or a management API, and
+  changes nothing in dora's servers. `dora-relay --check` validates a config. See
+  [docs/relay.md](docs/relay.md) and `relay-example.yaml`.
+
+  It doesn't relay DHCPv6 and doesn't add option 82 yet. There is no container image and
+  no package: build it with `cargo build --release -p relay`.
+
+  Before you use it:
+  - It can't run on the same host as a DHCPv4 server, because both need UDP port 67. The
+    second one to start fails.
+  - It needs `CAP_NET_BIND_SERVICE`, and `CAP_NET_RAW` unless `client_reply` is
+    `broadcast`. It doesn't need root.
+  - Clients renew directly with the server, so there must be a route between them.
+  - By default it drops client messages of less than 300 bytes (`accept_short_messages`),
+    requests that another relay agent forwarded or that contain option 82
+    (`downstream_relays`), requests that passed through more than 4 relay agents
+    (`max_hops`), and what exceeds 1000 messages per second on a link (`rate_limit`).
+  - It accepts replies only on an upstream interface, from port 67 and the configured
+    address of a server. List other addresses that a server answers from in `reply_from`.
+  - With three or more servers, `net.core.wmem_max` may have to be raised. Otherwise
+    servers that are down can cost the others messages. It warns at the start.
+
 ## [0.13.2] - 2026-12-26
 
 ### Fixed

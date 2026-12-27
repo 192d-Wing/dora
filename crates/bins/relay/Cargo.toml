@@ -1,0 +1,18 @@
+[package]
+name = "relay"
+version.workspace = true
+edition = "2024"
+license = "MPL-2.0"
+
+[[bin]]
+name = "dora-relay"
+path = "src/main.rs"
+
+[dependencies]
+relay-agent = { path = "../../libs/relay-agent" }
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = "0.2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

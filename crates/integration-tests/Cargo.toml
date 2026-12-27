@@ -30,6 +30,7 @@ dora-core = { path = "../dora-core" }
 ip-manager = { path = "../libs/ip-manager" }
 anyhow = { workspace = true }
 mac_address = "1.2.1"
+nix = { workspace = true }
 derive_builder = "0.20.2"
 crossbeam-channel = "0.5.17"
 rand = "0.10"

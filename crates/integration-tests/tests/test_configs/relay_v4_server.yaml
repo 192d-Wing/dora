@@ -1,0 +1,31 @@
+# For tests/relay.rs: the server behind dora-relay. Its clients are in networks
+# that it has no interface in.
+v4:
+    interfaces:
+        - dhcpsrv
+        - relaysrv
+    networks:
+        198.51.100.0/24:
+            ranges:
+                - start: 198.51.100.100
+                  end: 198.51.100.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values:
+                          3:
+                              type: ip
+                              value: 198.51.100.1
+        203.0.113.0/24:
+            ranges:
+                - start: 203.0.113.100
+                  end: 203.0.113.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values:
+                          3:
+                              type: ip
+                              value: 203.0.113.1

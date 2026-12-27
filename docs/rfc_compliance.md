@@ -363,6 +363,58 @@ could get addresses of that network.
 
 ---
 
+## Relay agent (`dora-relay`)
+
+The sections above are about dora's servers. This one is about the relay agent, a
+separate program: see [relay.md](./relay.md). It relays DHCPv4 only, and adds no relay
+agent information (option 82). The relay agent parts of RFC 8415 are not implemented.
+
+| RFC, section | Level | Requirement | Status | Notes |
+| --- | --- | --- | --- | --- |
+| 1542 §4.1.1 | MUST | Relaying can be switched on and off, and is off by default | ✅ | Only the interfaces in the config are served |
+| 1542 §4.1 | MUST | Accept requests from 0.0.0.0 and from legal source addresses | ✅ | As far as the kernel passes them on: strict `rp_filter` drops sources that are routed elsewhere, and Linux accepts source 0.0.0.0 only to 255.255.255.255 |
+| 1542 §4.1 | MUST | Discard messages to port 68 | ✅ | |
+| 1542 §2.1, §4.1 | SHOULD | Check for 300 bytes and a valid `op` | 🟡 | Requests: ✅; `accept_short_messages: true` lowers the minimum to the 236 bytes of the fixed fields. Replies: always 236 bytes, see below |
+| 1542 §4.1.1 | MAY | Consider `secs` | ❌ | |
+| 1542 §4.1.1 | MUST; SHOULD | Discard requests with `hops` above 16; configurable, 4 by default | ✅ | `max_hops` |
+| 1542 §4.1.1 | MUST | Fill in a `giaddr` of 0 with the address of the receiving interface, never with a broadcast address | ✅ | |
+| 1542 §4.1.1 | SHOULD | Use one address consistently if there are several | ✅ | It has to be configured then |
+| 1542 §4.1.1 | MUST | Increment `hops`; keep a `giaddr` that isn't 0, and all other fields | ✅ | The message is patched in place |
+| 1542 §4.1.1 | MUST | Configurable destination, the same for all requests of a client | ✅ | Every request goes to all servers |
+| 1542 §4.1.2 | MUST | Discard replies whose `giaddr` isn't ours | ✅ | |
+| 1542 §4.1.2, 2131 §4.1 | SHOULD | Broadcast flag set: broadcast; clear: unicast to `yiaddr` and `chaddr` | ✅ | Broadcast if unicast is impossible. `client_reply: broadcast` always broadcasts |
+| 1542 §4.1.2 | MUST | Send replies to port 68 with no field changed | ✅ | |
+| 1542 §4.1.1, §4.1.2 | must | Recalculate the UDP checksum | ✅ | |
+| 1542 §4.1.1 | may | TTL: the default, or that of the request minus 1 | ✅ | The default; `hops` limits loops |
+| 3046 §2.1 | SHALL | Discard and count option 82 from an untrusted circuit if `giaddr` is 0 | ✅ | Also if it is hidden in `sname` or `file`: in those that option 52 names, or in both if its value isn't 1, 2 or 3 or servers could read it differently. `downstream_relays: true` marks a circuit as trusted |
+| 3046 §2.1.1 | SHALL | Discard a request whose `giaddr` is one of ours | ✅ | |
+| 3046 §2.1.1 | SHALL | Forward a request with another valid `giaddr` | 🟡 | Only with `downstream_relays: true`, see below |
+| 3046 §2.1 | — | Add option 82 to requests and remove it from replies | ❌ | An option 82 in a reply isn't ours, so it stays |
+
+Deviations:
+
+- **Requests that were relayed before** are dropped by default. The server answers to
+  `giaddr`, so any client could direct replies to an address of its choice.
+  `downstream_relays: true` on an interface conforms, apart from the checks below.
+- **Malformed messages** are dropped, also with `downstream_relays: true`: requests
+  whose options go past the end of the message or of their field, and all messages with
+  `hlen` above 16.
+- **Replies for impossible clients** are dropped: `yiaddr` is an address of the relay
+  agent, a broadcast, multicast, loopback or reserved address, or an Ethernet `chaddr`
+  is zero or a group address.
+- **Replies of less than 300 bytes** are forwarded, unchanged. RFC 1542 §2.1 says that
+  the length SHOULD be checked, but RFC 2131 has no minimum, and some servers, Kea among
+  them, don't pad. Their clients would get no DHCPNAK, and in some cases no address.
+- **Requests above `rate_limit`** (by default 1000 per second on each interface; large
+  ones count more than once) are dropped.
+- **Replies** are accepted only on an upstream interface, from an address in
+  `reply_from`, and from port 67. RFC 1542 has no such conditions. Without the first
+  two, any host could configure clients through the relay agent; without the last one, so
+  could a process without privileges on a server's host. None of them authenticates the
+  server, see [What is trusted](./relay.md#what-is-trusted).
+
+---
+
 ## Upgrading from 0.9.0
 
 Back up the database first. For `dora-embedded` see also
@@ -470,6 +522,7 @@ time short:
 
 ## References
 
+- [RFC 1542 — Clarifications and Extensions for BOOTP](https://datatracker.ietf.org/doc/html/rfc1542)
 - [RFC 2131 — DHCP](https://datatracker.ietf.org/doc/html/rfc2131)
 - [RFC 2132 — DHCP Options and BOOTP Vendor Extensions](https://datatracker.ietf.org/doc/html/rfc2132)
 - [RFC 8415 — DHCPv6](https://datatracker.ietf.org/doc/html/rfc8415)

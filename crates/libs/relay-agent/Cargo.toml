@@ -1,0 +1,28 @@
+[package]
+name = "relay-agent"
+version.workspace = true
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+# No dependency on dora-core, config or dora-runtime: they bring the server, its
+# plugins and its command line. The packet logic builds on every platform; only
+# the sockets need Linux.
+[dependencies]
+ipnet = { workspace = true }
+libc = "0.2"
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+yaml_serde = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+# only as an independent check of the packets: it can't round-trip a message
+dhcproto = { workspace = true }
+jsonschema = "0.67.0"
+serde_json = { workspace = true }
+tracing-subscriber = { workspace = true }

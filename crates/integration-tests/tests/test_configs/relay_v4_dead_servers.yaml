@@ -1,0 +1,12 @@
+# For tests/relay.rs: nobody answers for the first two servers, not even ARP.
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.21
+        - address: 192.0.2.22
+        - address: 192.0.2.10
+client_interfaces:
+    - name: relayc1
+      v4: {}
+    - name: relayc2
+      v4: {}

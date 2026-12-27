@@ -25,9 +25,16 @@ processes to a Kubernetes deployment.
 | Management API | `dora-api` | `usg-dora-api` | health, metrics, mode, runtime reservations |
 | Schema migrator | `dora-migrate` | `usg-dora-migrate` | run-once DB migrations |
 | Embedded (all roles) | `dora-embedded` | `usg-dora-embedded` | v4 + v6 + API in one process on a redb file |
+| Relay agent | `dora-relay` | none yet | forwards DHCPv4 between client links and servers elsewhere |
 
-All are thin `main`s built on the shared [`dora-runtime`](../crates/dora-runtime)
-library; the DHCP datapath itself lives in [`dora-core`](../crates/dora-core).
+The servers and the API are thin `main`s built on the shared
+[`dora-runtime`](../crates/dora-runtime) library; the DHCP datapath itself lives in
+[`dora-core`](../crates/dora-core).
+
+`dora-relay` stands apart. It runs where the clients are, with a config of its own and
+without the database, and shares no code with the servers. It can't run on the same host
+as a DHCPv4 server, since both need UDP port 67, and it isn't packaged yet. Its logic is
+in [`relay-agent`](../crates/libs/relay-agent). See [relay.md](./relay.md).
 
 ## Crate layout
 
@@ -39,6 +46,7 @@ graph TD
         API["api-server<br/><b>dora-api</b>"]
         MIG["migrate<br/><b>dora-migrate</b>"]
         EMB["embedded<br/><b>dora-embedded</b>"]
+        REL["relay<br/><b>dora-relay</b>"]
     end
 
     RT["dora-runtime<br/><i>shared bootstrap</i>"]
@@ -55,6 +63,7 @@ graph TD
     subgraph libs["libs"]
         CFG["config"]
         IPM["ip-manager<br/><i>Storage: PostgresDb | RedbDb</i>"]
+        RELA["relay-agent"]
         MISC["ddns · client-classification ·<br/>client-protection · icmp-ping · …"]
     end
 
@@ -63,6 +72,7 @@ graph TD
     API --> RT & EXT
     MIG --> IPM
     EMB --> RT & EXT & MT & SA & LE & LE6
+    REL --> RELA
 
     RT --> CORE & CFG & IPM
     CORE --> CFG
@@ -74,7 +84,7 @@ graph TD
 
     classDef bin fill:#2563eb,stroke:#1e40af,color:#fff;
     classDef store fill:#7c3aed,stroke:#5b21b6,color:#fff;
-    class V4,V6,API,MIG,EMB bin;
+    class V4,V6,API,MIG,EMB,REL bin;
     class PG,RDB store;
 ```
 
@@ -286,4 +296,5 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
   crate runs `dora-migrate` then spawns `dora-api` + `dora-v4` (and `dora-v6` for the
   relay test) as child processes, exercising the real split end-to-end. The
   `embedded` tests spawn `dora-embedded` instead and restart it (SIGTERM and
-  SIGKILL) to prove leases persist.
+  SIGKILL) to prove leases persist. The `relay` tests put `dora-relay` into a network
+  namespace between client links and a server.

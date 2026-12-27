@@ -1,0 +1,13 @@
+# For tests/relay.rs: the test itself is both servers. The second one answers from
+# another address.
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.10
+        - address: 192.0.2.11
+          reply_from: [192.0.2.12/32]
+client_interfaces:
+    - name: relayc1
+      v4: {}
+    - name: relayc2
+      v4: {}

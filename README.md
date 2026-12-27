@@ -54,8 +54,9 @@ dora is split into one binary per service, all in `crates/bins`:
 | `dora-api` | management/observability HTTP API |
 | `dora-migrate` | run-once database schema migrator |
 | `dora-embedded` | v4 + v6 + API in **one process** on an embedded redb file (no PostgreSQL) |
+| `dora-relay` | DHCPv4 relay agent for hosts without a DHCP server, with its own config; no DHCPv6, option 82 or container image yet ([docs/relay.md](./docs/relay.md)) |
 
-The services share the same CLI flags (config path, database URL, listen
+The services, but not `dora-relay`, share the same CLI flags (config path, database URL, listen
 addresses, …). By default a server binds privileged ports, which may require
 sudo. Run help for any of them:
 
@@ -70,6 +71,8 @@ cargo run --bin dora-v4 -- --help
 [To build and run dora in docker see docs/docker.md](./docs/docker.md)
 
 [To deploy dora on Kubernetes/K3s with Cilium see docs/kubernetes_deploy.md](./docs/kubernetes_deploy.md)
+
+[To relay DHCPv4 from other networks to a server see docs/relay.md](./docs/relay.md)
 
 [Before you upgrade from 0.9.0 see docs/rfc_compliance.md](./docs/rfc_compliance.md#upgrading-from-090)
 
@@ -116,7 +119,7 @@ cargo build
 optional: use `--release` flag for optimized binary without debug symbols
 
 `cargo build` builds the whole workspace; the service binaries will be present at
-target/{debug,release}/{dora-v4,dora-v6,dora-api,dora-migrate,dora-embedded}
+target/{debug,release}/{dora-v4,dora-v6,dora-api,dora-migrate,dora-embedded,dora-relay}
 
 For an `dora-embedded` binary that does not link the Postgres client at all,
 build the package on its own (cargo unifies features across a workspace-wide

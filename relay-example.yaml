@@ -1,0 +1,46 @@
+# Example config of the DHCP relay agent, dora-relay. Every key is shown, with its
+# default if it has one. See docs/relay.md.
+#
+# Read from /etc/dora-relay/relay.yaml unless -c or DORA_RELAY_CONFIG says otherwise.
+# Check a config on the host it is for with `dora-relay --check -c relay.yaml`.
+# A change takes effect at a restart.
+
+# Where the servers are reached. Their replies are accepted here and nowhere else.
+# 1 to 8.
+upstream_interfaces: [eth0]
+
+v4:
+  # 1 to 8. Every request goes to each of them.
+  servers:
+    - address: 192.0.2.10
+      # Source addresses of this server's replies, /24 or longer. By default only
+      # `address`. List others if the server answers from them, as one behind an
+      # anycast address may.
+      reply_from: [192.0.2.10/32]
+    - address: 192.0.2.11
+  # Drop requests that passed through more relay agents than this. 1 to 16.
+  max_hops: 4
+  # How to send replies to clients that don't ask for a broadcast: `unicast`, which
+  # needs CAP_NET_RAW, or `broadcast`.
+  client_reply: unicast
+  # Accept client messages of less than 300 bytes, the minimum in RFC 1542. Some
+  # small clients send them. Replies of the servers may always be shorter.
+  accept_short_messages: false
+
+# Where the clients are, 1 to 1024. Nothing is relayed from an interface that isn't
+# listed.
+client_interfaces:
+  - name: eth1
+    # true: accept messages that another relay agent forwarded, and option 82 that a
+    # switch added. Only for links where no client can send them itself.
+    downstream_relays: false
+    # Messages per second from all clients on this link together, 1 to 100000. What
+    # exceeds it is dropped. A message counts once for each started 1500 bytes, but
+    # never more than the whole limit.
+    rate_limit: 1000
+    v4:
+      # Address of this interface that tells the server which network the client is
+      # in. May be left out if the interface has only one.
+      giaddr: 198.51.100.1
+  - name: eth2
+    v4: {}
