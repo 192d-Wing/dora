@@ -43,6 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a route to it through the interface. Clients with a link-local address, as is usual,
     need none.
   - Relay agents on a client link have to send from port 547.
+- A container image for `dora-relay`, `ghcr.io/192d-wing/usg-dora-relay`, for amd64 and
+  arm64, and an example of a systemd service, `deploy/examples/dora-relay.service`.
+  Started as documented, the relay agent runs without root and with no other capabilities
+  than `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`.
+
+  What you have to do:
+  - Write the config to `/etc/dora-relay/relay.yaml`, writable only by root but readable by
+    everybody (`chmod 644`), since the relay agent has another user. It holds no secrets.
+  - Remove `CAP_NET_RAW` if you relay only DHCPv6 on Linux 5.7 or later, or have
+    `client_reply: broadcast`.
+  - Container: start it with `--net=host`, not rootless, and with the capabilities listed in
+    [docs/docker.md](docs/docker.md#the-relay-agent-image). Three of them are only for
+    giving up root. If that fails, the container stops with an error.
+  - systemd: build the binary and install it with the service file, as the comments in it
+    say. There is no ready-made binary, deb or rpm.
+  - If an interface or address in the config is missing, the relay agent exits. The service
+    tries again every 5 seconds; a container needs a restart policy. A mistake in the
+    config looks the same, so try it with `--check` first.
 
 ### Changed
 

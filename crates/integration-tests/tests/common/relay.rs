@@ -251,11 +251,7 @@ impl Unprivileged {
     /// With exactly `capabilities`, separated by commas: no others are left in the
     /// bounding set either.
     pub fn command(&self, capabilities: &str) -> Command {
-        let set: String = capabilities
-            .split(',')
-            .filter(|name| !name.is_empty())
-            .map(|name| format!(",+{name}"))
-            .collect();
+        let (set, _) = Self::sets(capabilities);
         let mut command = Command::new("ip");
         command
             .args(["netns", "exec", NETNS, "setpriv"])
@@ -272,6 +268,76 @@ impl Unprivileged {
             .env("NO_COLOR", "1")
             .stdin(Stdio::null());
         command
+    }
+
+    /// The entrypoint of the container image as root of a container that has these
+    /// capabilities, or as `user`. `DORA_BIN` is the relay agent, and there is a user
+    /// `dhcpd` with [`Self::UID`], as in the image.
+    pub fn entrypoint(&self, capabilities: &str, user: Option<u32>, args: &[&str]) -> Command {
+        let copy = |from: &str, to: &str, mode| {
+            fs::copy(from, self.0.join(to)).unwrap();
+            fs::set_permissions(self.0.join(to), Permissions::from_mode(mode)).unwrap();
+        };
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../infra-build/entrypoint.sh"
+        );
+        copy(source, "entrypoint.sh", 0o755);
+        let uid = Self::UID;
+        let passwd = format!("root:x:0:0::/root:/bin/sh\ndhcpd:x:{uid}:{uid}::/:/bin/false\n");
+        fs::write(self.0.join("passwd"), passwd).unwrap();
+        let group = format!("root:x:0:\ndhcpd:x:{uid}:\n");
+        fs::write(self.0.join("group"), group).unwrap();
+
+        let (set, _) = Self::sets(capabilities);
+        let start = match user {
+            // the bounding set limits what root gets
+            None => format!("--bounding-set=-all{set}"),
+            Some(user) => format!(
+                "--reuid={user} --regid={user} --clear-groups --bounding-set=-all{set} \
+                 --inh-caps=-all{set} --ambient-caps=-all{set}"
+            ),
+        };
+        // `ip netns exec` gives it a mount namespace of its own. Everything replaces itself
+        // with the next program, so signals reach the last one.
+        let script = format!(
+            "mount --bind {dir}/passwd /etc/passwd && mount --bind {dir}/group /etc/group && \
+             exec setpriv {start} {dir}/entrypoint.sh \"$@\"",
+            dir = self.0.display()
+        );
+        let mut command = Command::new("ip");
+        command
+            .args(["netns", "exec", NETNS, "sh", "-c", &script, "sh"])
+            .args(args)
+            .env("DORA_SERVICE", "relay")
+            .env("DORA_BIN", self.0.join("dora-relay"))
+            .env("DORA_RELAY_CONFIG", self.0.join("relay.yaml"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Names of capabilities, separated by commas, as `setpriv` takes them, and as the
+    /// kernel shows them in `/proc/<pid>/status`.
+    pub fn sets(capabilities: &str) -> (String, String) {
+        let names = || capabilities.split(',').filter(|name| !name.is_empty());
+        let bits = names().map(|name| match name {
+            "setgid" => 1 << 6,
+            "setuid" => 1 << 7,
+            "setpcap" => 1 << 8,
+            "net_bind_service" => 1 << 10,
+            "net_admin" => 1 << 12,
+            "net_raw" => 1 << 13,
+            _ => panic!("{name}"),
+        });
+        let bits: u64 = bits.sum();
+        let set = names().map(|name| format!(",+{name}")).collect();
+        (set, format!("{bits:016x}"))
+    }
+
+    /// The directory with the binary and the config.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.0
     }
 }
 

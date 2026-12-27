@@ -1,7 +1,8 @@
 # Creating dora container images
 
 dora is split into one image per service — `dora-v4`, `dora-v6`, `dora-api`, the
-run-once `dora-migrate`, and the single-process `dora-embedded` — each built from the same
+run-once `dora-migrate`, the single-process `dora-embedded`, and the relay agent
+`dora-relay` — each built from the same
 [`infra-build/Containerfile`](../infra-build/Containerfile) (multi-arch:
 `linux/amd64` and `linux/arm64`) by passing the `SERVICE` build-arg. The runtime
 base is the Iron Bank hardened UBI 10 image, so you must first authenticate to
@@ -21,6 +22,8 @@ podman build -f infra-build/Containerfile --build-arg SERVICE=api     -t usg-dor
 podman build -f infra-build/Containerfile --build-arg SERVICE=migrate -t usg-dora-migrate .
 # everything in one process on an embedded redb file (no Postgres)
 podman build -f infra-build/Containerfile --build-arg SERVICE=embedded -t usg-dora-embedded .
+# the DHCP relay agent: no server, no database
+podman build -f infra-build/Containerfile --build-arg SERVICE=relay   -t usg-dora-relay .
 ```
 
 With Docker (use buildx for multi-arch):
@@ -29,6 +32,9 @@ With Docker (use buildx for multi-arch):
 docker build -f infra-build/Containerfile --build-arg SERVICE=v4 -t usg-dora-v4 .
 docker buildx build --platform linux/amd64,linux/arm64 -f infra-build/Containerfile --build-arg SERVICE=v4 -t usg-dora-v4 .
 ```
+
+The rest of this page is about the servers, except for
+[the relay agent image](#the-relay-agent-image).
 
 Next, create a `data` directory if it does not exist, and put `config.yaml` in it. This directory is used to read the config. Lease state lives in **PostgreSQL** (not a file), so you also need a reachable Postgres and a `DATABASE_URL`.
 
@@ -68,7 +74,7 @@ workflow they were built from. To check it:
 gh attestation verify oci://ghcr.io/192d-wing/usg-dora-v4:<version> --repo 192d-Wing/dora
 ```
 
-This works for 0.9.0 and later.
+This works for 0.9.0 and later, and for `usg-dora-relay` from its first release on.
 
 ## The embedded image
 
@@ -95,7 +101,69 @@ docker run -it --rm --init --net=host \
 The data dir must be on persistent storage: it *is* the lease database. See
 [embedded.md](./embedded.md).
 
+## The relay agent image
+
+`usg-dora-relay` has nothing to do with the servers: no database, no data dir, and a config
+of its own. It is published from the first release after 0.14.0 on. Before that, build it as
+shown above.
+
+First [write the config](./relay.md#write-the-config) to `/etc/dora-relay/relay.yaml` on the
+host. Check it:
+
+```sh
+docker run --rm --net=host --user 65534:65534 --cap-drop=ALL --read-only \
+  -v /etc/dora-relay:/etc/dora-relay:ro \
+  ghcr.io/192d-wing/usg-dora-relay:<version> --check
+```
+
+Then start it, and look at the log:
+
+```sh
+docker run -d --name dora-relay --restart=unless-stopped --net=host --read-only \
+  --cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=NET_RAW \
+  --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP \
+  -v /etc/dora-relay:/etc/dora-relay:ro \
+  ghcr.io/192d-wing/usg-dora-relay:<version>
+docker logs dora-relay
+```
+
+After a change of the config, check it again, then `docker restart dora-relay`. The options
+are the same for `podman`, as root.
+
+- **`--net=host`** is needed, because it relays on the interfaces of the host. Rootless
+  containers can't do that: they have no rights on the host's network.
+- **Started like this, it doesn't run as root.** The entrypoint switches to the user `dhcpd`
+  of the image and keeps only `NET_BIND_SERVICE` and, if the container has it, `NET_RAW`. It
+  needs `SETUID`, `SETGID` and `SETPCAP` for that. If it can't switch, it stops with an error,
+  and no setting changes that. This is a guard against mistakes, not against whoever starts
+  the container: `--entrypoint`, another `DORA_SERVICE`, or a command such as `sh` get around
+  it.
+- **`NET_RAW`** isn't needed for every config, see [Privileges](./relay.md#privileges) of the
+  relay agent. Leave it out if yours works without.
+- **The user id of `dhcpd`** is set when the image is built, and can also belong to a service
+  of the host. With `--net=host` such a service, if it has `CAP_NET_BIND_SERVICE`, could join
+  [port 547](./relay.md#port-547) at the start. If that matters, choose another user with
+  Podman, see the next point. With Docker that isn't possible: use the
+  [systemd service](./relay.md#as-a-systemd-service) instead, which has a user of its own.
+- **Another user**, with `--user uid:gid`: the entrypoint keeps that one. Give the group too,
+  or it is 0, that of root. Podman passes on the capabilities of `--cap-add`, and the three
+  for switching aren't needed then. Docker gives such a process no capabilities, so there it
+  can only `--check`.
+- **Mount the directory** of the config, not the file, or an editor that replaces the file
+  leaves the container with the old one.
+- **Open files:** if the start fails because of their limit, set `--ulimit nofile=4096`. See
+  [many client links](./relay.md#dhcpv6-with-many-client-links).
+- **[Flags](./relay.md#options)** go to `dora-relay`, also after `dora-service`, its name in
+  the image. Anything else is run as a command instead, as the user of the container, for
+  example `sh`: as root by default.
+- It stops on SIGTERM and needs no `--init`.
+
+What was tried of this, and what wasn't, is in
+[relay.md](./relay.md#what-was-tested).
+
 ## Privileges
+
+This is about the servers. For the relay agent see [above](#the-relay-agent-image).
 
 Started without flags, a server runs as the owner of the data dir instead of
 root, and keeps only these capabilities, if the container has them:

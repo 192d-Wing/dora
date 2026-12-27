@@ -399,7 +399,7 @@ jobs:
       fail-fast: false
       matrix:
         # one single-binary image per service, built for each architecture
-        service: [v4, v6, api, migrate, embedded]
+        service: [v4, v6, api, migrate, embedded, relay]
         platform: [linux/amd64, linux/arm64]
         # attach the arch label + native runner to each platform
         include:
@@ -466,7 +466,7 @@ jobs:
           # The heavy compile artifacts live in the cache mounts above, so the
           # gha layer cache only needs to carry the small final-image layers
           # (runtime base + binary) — mode=min keeps that export cheap. Scope per
-          # service+platform so the four services don't clobber each other's
+          # service+platform so the services don't clobber each other's
           # final-layer cache.
           cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.platform }}
           cache-to: type=gha,mode=min,scope=${{ matrix.service }}-${{ matrix.platform }}
