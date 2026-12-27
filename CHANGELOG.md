@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-26
+
 ### Fixed
 
 - A DHCPv4 offer no longer shortens a lease that the same client gets or renews at the
@@ -685,7 +687,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.13.2...HEAD
+[0.13.2]: https://github.com/192d-Wing/dora/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/192d-Wing/dora/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/192d-Wing/dora/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/192d-Wing/dora/compare/v0.11.0...v0.12.0
