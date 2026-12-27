@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
 ### Added
 
 - `dora-relay`, a DHCPv4 relay agent. It takes requests from the links where clients are
@@ -29,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`downstream_relays`), requests that passed through more than 4 relay agents
     (`max_hops`), and what exceeds 1000 messages per second on a link (`rate_limit`).
   - It accepts replies only on an upstream interface, from port 67 and the configured
-    address of a server. List other addresses that a server answers from in `reply_from`.
+    address of a server. List other addresses that a server answers from in `reply_from`,
+    up to 16 for each server.
   - With three or more servers, `net.core.wmem_max` may have to be raised. Otherwise
     servers that are down can cost the others messages. It warns at the start.
 
@@ -37,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `dora-cfg` shows the warnings that dora logs for a config, such as for a reservation
   outside its network. They go to stderr. Use `dora-cfg -p <config> -f internal`.
+
+### Upgrading from 0.13.2
+
+- Nothing changes in the servers, the management API, their config or the database.
 
 ## [0.13.2] - 2026-12-26
 
@@ -718,7 +725,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.13.2...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/192d-Wing/dora/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/192d-Wing/dora/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/192d-Wing/dora/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/192d-Wing/dora/compare/v0.12.0...v0.13.0
