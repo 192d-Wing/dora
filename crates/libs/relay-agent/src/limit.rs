@@ -33,12 +33,14 @@ impl TokenBucket {
     }
 
     /// The tokens for a message of `len` bytes. Never more than the bucket holds,
-    /// or a low rate would make large messages impossible instead of rare.
+    /// or a low rate would make large messages impossible instead of rare. Never 0,
+    /// or a rate of 0, which the config refuses, would let everything pass.
     fn cost(&self, len: usize) -> u64 {
         let tokens = len.div_ceil(TOKEN_BYTES).max(1);
         TOKEN
             .saturating_mul(u64::try_from(tokens).unwrap_or(u64::MAX))
             .min(Self::capacity(self.rate))
+            .max(1)
     }
 
     /// Whether a message of `len` bytes may pass at `now`.
@@ -86,6 +88,16 @@ mod tests {
             passed(&mut bucket, start + Duration::from_secs(1_000_000)),
             3
         );
+    }
+
+    #[test]
+    fn rate_of_zero_lets_nothing_pass() {
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(0, start);
+        for len in [0, 300, 65_507] {
+            assert!(!bucket.allow(len, start), "{len}");
+            assert!(!bucket.allow(len, start + Duration::from_secs(10)), "{len}");
+        }
     }
 
     #[test]

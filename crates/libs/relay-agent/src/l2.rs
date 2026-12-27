@@ -53,8 +53,10 @@ pub fn reply_packet(source: Ipv4Addr, to: Ipv4Addr, payload: &[u8]) -> Option<Ve
 /// The Internet checksum (RFC 1071). Every part but the last has an even length.
 fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum: u64 = 0;
-    for part in parts {
+    let mut parts = parts.iter();
+    while let Some(part) = parts.next() {
         let (words, rest) = part.as_chunks::<2>();
+        debug_assert!(rest.is_empty() || parts.as_slice().is_empty());
         for word in words {
             sum += u64::from(u16::from_be_bytes(*word));
         }
@@ -62,6 +64,7 @@ fn checksum(parts: &[&[u8]]) -> u16 {
             sum += u64::from(u16::from_be_bytes([*last, 0]));
         }
     }
+    // ends, because each turn makes `sum` smaller
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
