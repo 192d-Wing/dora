@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - With three or more servers, `net.core.wmem_max` may have to be raised. Otherwise
     servers that are down can cost the others messages. It warns at the start.
 
+### Fixed
+
+- `dora-cfg` shows the warnings that dora logs for a config, such as for a reservation
+  outside its network. They go to stderr. Use `dora-cfg -p <config> -f internal`.
+
 ## [0.13.2] - 2026-12-26
 
 ### Fixed

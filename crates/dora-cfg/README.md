@@ -16,6 +16,22 @@ OPTIONS:
     -V, --version            Print version information
 ```
 
+## Warnings
+
+dora starts with some mistakes in a config, such as a reservation outside its network,
+and logs a warning for each. To see them before you use a config, run:
+
+```sh
+dora-cfg --path config.yaml --format internal
+```
+
+The warnings go to stderr and the config to stdout, so `> /dev/null` leaves only the
+warnings. They don't change the exit status. `--format wire` shows only the warnings
+about DHCPv6 option values, and without `--format` there are none.
+
+Run it on the host that dora runs on: `--format internal` looks up the network
+interfaces, and fails if one that the config names is missing.
+
 ## JSON schema
 
 `config_schema.json` (repo root) is a JSON Schema for the dora config. Validate
