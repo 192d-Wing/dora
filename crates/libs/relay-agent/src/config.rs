@@ -6,7 +6,6 @@
 use std::{collections::HashSet, net::Ipv4Addr};
 
 use ipnet::Ipv4Net;
-use serde::Deserialize;
 
 use crate::iface::{HostAddresses, Interface, is_unicast};
 
@@ -28,7 +27,10 @@ fn invalid<T>(key: impl Into<String>, reason: impl Into<String>) -> Result<T, Co
 /// The types of the config file. Unknown keys are refused, so that no setting is
 /// silently without effect.
 pub mod wire {
-    use super::*;
+    use std::net::Ipv4Addr;
+
+    use ipnet::Ipv4Net;
+    use serde::Deserialize;
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
