@@ -144,6 +144,8 @@ pub const MAX_SERVERS: usize = 8;
 const MAX_HOPS: u8 = 16;
 const MAX_RATE_LIMIT: u32 = 100_000;
 const MIN_REPLY_FROM: u8 = 24;
+/// For each server. The list is searched for every message from upstream.
+const MAX_REPLY_FROM: usize = 16;
 
 impl Config {
     /// Parse a config file and validate it against the interfaces of this host.
@@ -243,7 +245,6 @@ impl wire::Config {
         let mut client_interfaces = Vec::with_capacity(self.client_interfaces.len());
         for (i, client) in self.client_interfaces.into_iter().enumerate() {
             let key = format!("client_interfaces[{i}]");
-            let iface = find(&format!("{key}.name"), &client.name, interfaces)?;
             if !names.insert(client.name.clone()) {
                 return invalid(
                     format!("{key}.name"),
@@ -253,36 +254,51 @@ impl wire::Config {
                     ),
                 );
             }
-            if !(1..=MAX_RATE_LIMIT).contains(&client.rate_limit) {
-                return invalid(
-                    format!("{key}.rate_limit"),
-                    format!("must be 1 to {MAX_RATE_LIMIT}"),
-                );
-            }
-            let Some(v4) = client.v4 else {
-                return invalid(
-                    format!("{key}.v4"),
-                    "is missing, so nothing would be relayed; `v4: {}` has the defaults",
-                );
-            };
-            let key = format!("{key}.v4.giaddr");
-            let giaddr = giaddr(&key, v4.giaddr, iface, &host)?;
+            let client = client.validate(&key, interfaces, &host)?;
             // a reply to it could not be assigned to one of the interfaces
-            if !giaddrs.insert(giaddr) {
-                return invalid(key, format!("{giaddr} is used by another interface"));
+            if !giaddrs.insert(client.giaddr) {
+                return invalid(
+                    format!("{key}.v4.giaddr"),
+                    format!("{} is used by another interface", client.giaddr),
+                );
             }
-            client_interfaces.push(ClientInterface {
-                name: client.name,
-                downstream_relays: client.downstream_relays,
-                rate_limit: client.rate_limit,
-                giaddr,
-            });
+            client_interfaces.push(client);
         }
 
         Ok(Config {
             upstream_interfaces: self.upstream_interfaces,
             v4,
             client_interfaces,
+        })
+    }
+}
+
+impl wire::ClientInterface {
+    /// What can be checked without the other interfaces of the config.
+    fn validate(
+        self,
+        key: &str,
+        interfaces: &[Interface],
+        host: &HostAddresses,
+    ) -> Result<ClientInterface, ConfigError> {
+        let iface = find(&format!("{key}.name"), &self.name, interfaces)?;
+        if !(1..=MAX_RATE_LIMIT).contains(&self.rate_limit) {
+            return invalid(
+                format!("{key}.rate_limit"),
+                format!("must be 1 to {MAX_RATE_LIMIT}"),
+            );
+        }
+        let Some(v4) = self.v4 else {
+            return invalid(
+                format!("{key}.v4"),
+                "is missing, so nothing would be relayed; `v4: {}` has the defaults",
+            );
+        };
+        Ok(ClientInterface {
+            giaddr: giaddr(&format!("{key}.v4.giaddr"), v4.giaddr, iface, host)?,
+            name: self.name,
+            downstream_relays: self.downstream_relays,
+            rate_limit: self.rate_limit,
         })
     }
 }
@@ -317,6 +333,7 @@ impl wire::V4 {
             if reply_from.is_empty() {
                 return invalid(key, "is empty, so no reply would be accepted");
             }
+            check_count(&key, reply_from.len(), MAX_REPLY_FROM)?;
             for net in reply_from {
                 if net.prefix_len() < MIN_REPLY_FROM {
                     return invalid(key, format!("{net} is shorter than /{MIN_REPLY_FROM}"));

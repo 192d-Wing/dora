@@ -80,8 +80,10 @@ pub enum Delivery {
     },
 }
 
-fn addr(header: &[u8; HEADER], at: usize) -> Ipv4Addr {
-    Ipv4Addr::new(header[at], header[at + 1], header[at + 2], header[at + 3])
+/// The address field at offset `AT`.
+fn addr<const AT: usize>(header: &[u8; HEADER]) -> Ipv4Addr {
+    const { assert!(AT + 4 <= HEADER, "the field is outside the header") };
+    Ipv4Addr::new(header[AT], header[AT + 1], header[AT + 2], header[AT + 3])
 }
 
 /// The fixed fields, if they are all there and well-formed (RFC 1542 §2.1, §4.1).
@@ -134,7 +136,7 @@ pub fn forward_request(
     }
     let hops = hops.checked_add(1).ok_or(DropReason::TooManyHops)?;
 
-    let giaddr = addr(header, GIADDR);
+    let giaddr = addr::<GIADDR>(header);
     if giaddr.is_unspecified() {
         // "Relay agents receiving a DHCP packet from an untrusted circuit with
         // giaddr set to zero […] but with a Relay Agent Information option
@@ -197,14 +199,14 @@ pub fn forward_reply(
     // agent's directly-connected logical interfaces, the BOOTREPLY messsage MUST
     // be silently discarded" (RFC 1542 §4.1.2). Validation made sure that no two
     // interfaces have the same.
-    let giaddr = addr(header, GIADDR);
+    let giaddr = addr::<GIADDR>(header);
     let client = config
         .client_interfaces
         .iter()
         .position(|client| client.giaddr == giaddr)
         .ok_or(DropReason::UnknownGiaddr)?;
 
-    let yiaddr = addr(header, YIADDR);
+    let yiaddr = addr::<YIADDR>(header);
     // no address in a NAK or in the answer to an INFORM
     let no_address = yiaddr.is_unspecified();
     if !no_address && (!is_unicast(yiaddr) || host.is_local(yiaddr) || host.is_broadcast(yiaddr)) {

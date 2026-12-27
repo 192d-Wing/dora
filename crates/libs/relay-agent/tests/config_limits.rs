@@ -64,6 +64,30 @@ fn counts() {
     assert!(Config::new(&eight, &host).is_ok());
 }
 
+/// At most 16 networks in the `reply_from` of each server.
+#[test]
+fn reply_from_count() {
+    let host = interfaces(1);
+    let server = |last: u8, count: usize| {
+        let list: Vec<_> = (0..count).map(|i| format!("10.1.{i}.0/24")).collect();
+        format!(
+            "{{address: 192.0.2.{last}, reply_from: [{}]}}",
+            list.join(", ")
+        )
+    };
+    let new = |a: String, b: String| {
+        let servers = format!("  servers: [{a}, {b}]\n");
+        Config::new(&yaml("[eth0]", &servers, 1), &host)
+    };
+    let config = new(server(10, 16), server(11, 16)).unwrap();
+    assert_eq!(config.v4.reply_from.len(), 32);
+    let err = new(server(10, 16), server(11, 17)).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "v4.servers[1].reply_from: needs 1 to 16 entries, has 17"
+    );
+}
+
 /// The smallest and largest values that are allowed; those one beyond are in the
 /// tests of the module.
 #[test]

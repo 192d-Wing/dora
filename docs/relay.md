@@ -123,7 +123,7 @@ host needs another protection against forged source addresses, such as a firewal
 
 The role of an interface decides which side a message comes from. A reply is accepted
 only on an upstream interface, and only from port 67 of an address in the `reply_from`
-of a server.
+of a server, which can have up to 16 entries.
 
 **`reply_from` is a filter, not authentication.** It compares the source address, which
 the sender writes itself. It doesn't prove that a reply comes from the server, that it

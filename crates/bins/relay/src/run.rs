@@ -125,6 +125,8 @@ async fn relay(config: Config, interfaces: Vec<iface::Interface>) -> Result<()> 
     );
     let mut relay = Relay::new(config, &interfaces, Instant::now());
     let mut buf = vec![0; BUFFER_SIZE];
+    // Runs until a signal or until the socket is unusable. Every turn waits for an
+    // event, and after another receive error for `RECEIVE_RETRY`, so it can't spin.
     let result = loop {
         tokio::select! {
             _ = terminate.recv() => break Ok(()),
