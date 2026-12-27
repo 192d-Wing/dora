@@ -154,12 +154,16 @@ fn with_prefixes() -> Test {
             allowed: vec![allowed],
             max_bindings: 2,
             max_bindings_per_client: 2,
+            allowed_sources: vec![],
         });
         v6.prefix_delegation = Some(PrefixDelegation {
             state_file: "/nowhere/bindings.json".into(),
             control_socket: "/nowhere/control.sock".into(),
             max_bindings: 2,
             next_hop_change: NextHopChange::Follow,
+            ingress_filter: false,
+            loop_filter: false,
+            loop_filter_exclude: vec![],
         });
     })
 }

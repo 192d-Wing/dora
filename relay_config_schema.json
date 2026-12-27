@@ -49,6 +49,23 @@
                     "description": "if a prefix is delegated to another client address than before: `probe` moves the binding only if the old one doesn't answer, and needs CAP_NET_RAW; `follow` moves it at once",
                     "enum": ["probe", "follow"],
                     "default": "probe"
+                },
+                "ingress_filter": {
+                    "description": "drop forwarded packets from the client interfaces with `prefix_delegation` if their source is neither delegated nor on-link there, nor in `allowed_sources`. Needs /usr/sbin/nft and CAP_NET_ADMIN",
+                    "type": "boolean",
+                    "default": false
+                },
+                "loop_filter": {
+                    "description": "drop packets for a delegated prefix that come from the client that has it. Needs the same",
+                    "type": "boolean",
+                    "default": false
+                },
+                "loop_filter_exclude": {
+                    "description": "destinations that `loop_filter` ignores",
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "$ref": "#/definitions/filter_network" },
+                    "default": []
                 }
             }
         },
@@ -300,7 +317,7 @@
                                 "default": true
                             },
                             "prefix_delegation": {
-                                "description": "learn which prefixes are delegated to clients on this link; no routes or filters are installed",
+                                "description": "learn which prefixes are delegated to clients on this link; no routes are installed",
                                 "type": "object",
                                 "required": ["allowed"],
                                 "additionalProperties": false,
@@ -348,6 +365,13 @@
                                         "minimum": 1,
                                         "maximum": 256,
                                         "default": 8
+                                    },
+                                    "allowed_sources": {
+                                        "description": "more prefixes from which hosts on this link may send, for `ingress_filter`",
+                                        "type": "array",
+                                        "maxItems": 16,
+                                        "items": { "$ref": "#/definitions/filter_network" },
+                                        "default": []
                                     }
                                 }
                             }
@@ -379,6 +403,11 @@
                     }
                 }
             ]
+        },
+        "filter_network": {
+            "description": "IPv6 network, global or unique local, without host bits",
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"
         },
         "ipv6_network": {
             "description": "IPv6 network, /48 or longer",

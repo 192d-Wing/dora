@@ -8,10 +8,11 @@ others. It relays DHCPv4, DHCPv6 or both.
 
 What this version doesn't do:
 
-- **It installs no routes and no filters for delegated prefixes.** IA_PD works between
-  client and server, but something else has to route the prefix to the client. The relay
-  agent can [remember which client has which prefix](#delegated-prefixes), and show that,
-  no more. The requirements of RFC 8987 as a whole are not met.
+- **It installs no routes for delegated prefixes.** IA_PD works between client and server, but
+  something else has to route the prefix to the client. The relay agent can
+  [remember which client has which prefix](#delegated-prefixes), show that, and
+  [filter by it](#filters-for-delegated-prefixes). The requirements of RFC 8987 as a whole are
+  not met.
 - [Option 82](#option-82) for DHCPv4 is off by default, and isn't authenticated (RFC 4030).
 - It has no Helm chart, and no ready-made binary, deb or rpm. There is a
   [container image](#as-a-container), and an example of a
@@ -206,8 +207,13 @@ names it.
 | DHCPv6 with `client_link_layer_address: false` on every client interface | `CAP_NET_BIND_SERVICE` |
 | the same with `prefix_delegation`, and `next_hop_change: probe`, its default | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
 | the same with `prefix_delegation`, and `next_hop_change: follow` | `CAP_NET_BIND_SERVICE` |
+| `ingress_filter` or `loop_filter` | `CAP_NET_ADMIN` besides the others. The program `nft` inherits it |
 
 With both protocols, `CAP_NET_RAW` can be left out only if neither needs it.
+
+**A container keeps `NET_ADMIN` if it is started with it**, also without a filter: the entrypoint
+doesn't know the config. `CAP_NET_ADMIN` allows much more than the filters need. So don't use
+`--privileged`, and give the container only the capabilities in this table.
 
 **Before Linux 5.7, DHCPv6 needs `CAP_NET_RAW` too**, because older kernels ask for it to
 bind a socket to an interface. That is from the kernel's rules; no such kernel was tried.
@@ -244,6 +250,8 @@ so on. So all interfaces and their addresses have to be there before the start.
 | `max_bindings_per_client` | 1 to 256 |
 | `allowed` | 1 to 16 prefixes for each interface, global or unique local. None may overlap another one, on whatever interface, or contain a server or an address of this host. Lengths up to 64 |
 | `control_socket` | 107 bytes |
+| `allowed_sources` of an interface, and `loop_filter_exclude` | up to 16 prefixes each, global or unique local |
+| names of the interfaces with `prefix_delegation`, if there is a filter | printable ASCII without `"`, `*` and `\` |
 
 **The address of a client interface** tells the server which network the client is in. It
 is found if there is only one that can be used, and has to be chosen if there are more. No
@@ -654,8 +662,9 @@ messages that this host receives through IPsec. Neither was tried.
 ## Delegated prefixes
 
 With `prefix_delegation`, the relay agent remembers which prefix the servers delegated to
-which client. **It installs no routes and no filters**: this is a list for the operator, and
-nothing in the network changes by it. It is off by default.
+which client. **It installs no routes**, and [filters](#filters-for-delegated-prefixes) only if
+you switch them on: otherwise this is a list for the operator, and nothing in the network
+changes by it. It is off by default.
 
 ```yaml
 upstream_interfaces: [eth0]
@@ -688,6 +697,9 @@ The general section is needed as soon as one interface has its own; `{}` has the
 | `control_socket` | `/run/dora-relay/control.sock` | for [`dora-relay bindings`](#view-and-clear-them). The directory needs mode 0700 |
 | `max_bindings` | 4096 | prefixes on all interfaces together |
 | `next_hop_change` | `probe` | [what to do if another client gets the prefix](#if-another-client-gets-the-prefix) |
+| `ingress_filter` | `false` | [drop packets from sources that aren't permitted on a link](#filters-for-delegated-prefixes) |
+| `loop_filter` | `false` | [drop packets that a client sends back](#filters-for-delegated-prefixes) |
+| `loop_filter_exclude` | none | destinations that `loop_filter` ignores |
 
 Each interface has two limits more: `max_bindings`, 64 by default, and
 `max_bindings_per_client`, 8 by default, for one client identifier. Nothing that is in the
@@ -754,7 +766,9 @@ host uses a copied DUID, the server confirms it for another one.
 - **With `follow`** it moves at once. That needs no `CAP_NET_RAW`, but a copied DUID is enough
   to take over a binding.
 
-The new client keeps what the server gave it, but isn't in the list. **If the log says `the
+So with `probe`, the old client keeps a prefix while it answers, but not beyond the lifetime
+that the server gave it, even if the server has given the prefix to another client. The new
+client keeps what the server gave it, but isn't in the list. **If the log says `the
 server gave it to another client, but the one before still answers`**, the two also have
 different client identifiers. Either the server gave the prefix to somebody else while the
 first client goes on using it, or the server got a Release that didn't come from that client.
@@ -793,8 +807,9 @@ disk doesn't answer within 5 seconds.
 possible, it had 2.7 MB in a test, and 6.6 MB with the longest client identifiers. On a busy
 relay agent that can be every second, and a single client that keeps releasing its prefix and
 asking again is enough for that, if the server answers. A smaller `max_bindings` makes the file
-smaller, but not the writes fewer, and `rate_limit` doesn't prevent them either. If that matters, put `state_file` on storage that bears it. In a file
-system in memory it is lost when the host restarts.
+smaller, but not the writes fewer, and `rate_limit` doesn't prevent them either. If that
+matters, put `state_file` on storage that bears it. In a file system in memory it is lost when
+the host restarts.
 
 - **Only the user of the relay agent, or root, may be able to write to it and to its
   directory.** It has client identifiers in it, so it is readable only for that user (mode 0600).
@@ -838,6 +853,214 @@ makes a new binding. It is logged with the user id of the caller.
 
 If the relay agent is stopped or busy, the command says so within 5 seconds. It and the relay
 agent have to be of the same version.
+
+With a [filter](#filters-for-delegated-prefixes), `list` has a column for it (in JSON
+`ingress_filter` and `loop_filter`):
+
+| State | Meaning |
+| --- | --- |
+| `active` | the kernel has the entry for this binding |
+| `pending` | not yet, or not with the last change. If that lasts longer than a few seconds, the log says why |
+| `no-link-layer` (in JSON `no_link_layer`) | only for `loop_filter`: the Ethernet address of the client isn't known |
+
+### Filters for delegated prefixes
+
+```yaml
+prefix_delegation:
+  ingress_filter: true
+  loop_filter: true
+```
+
+Both work on IPv6 packets that this host forwards from the interfaces with
+`prefix_delegation`, and on nothing else. They are off by default.
+
+**`ingress_filter`** drops packets whose source isn't permitted on that interface, so that
+clients can't use the addresses of others (RFC 8987 §4.2, R-3). Permitted are
+
+- each delegated prefix, with exactly its length and only on the interface of its binding,
+  until the binding ends;
+- the networks of the addresses that this host has on the interface, read every 5 seconds.
+  That covers what clients get by SLAAC, and by IA_NA if it is of such a network. **Set
+  `accept_ra` to 0 on these interfaces**, and don't let a network manager take addresses from
+  router advertisements there. Otherwise any host on the link can advertise a prefix of another
+  customer, this host takes an address of it, and the prefix is permitted. If
+  `net.ipv6.conf.<interface>.accept_ra` is 2, there is a warning at the start and with `--check`;
+  what a network manager does isn't seen;
+- the prefixes in `allowed_sources` of the interface: for customers with static routes, for
+  example, or for another network on the link.
+
+**`loop_filter`** drops packets to a delegated prefix that its own client sends back (R-5). That
+happens if the client has no route for a part of its prefix and sends the packet to its default
+router, this host. Such a packet has the Ethernet address that the binding has; on a
+point-to-point interface it is enough that it comes back. Traffic between two customers on
+one link isn't dropped. `loop_filter_exclude` has destinations for which nothing is dropped as
+a loop.
+
+- **Some loops aren't found**, and end only with the hop limit: on Ethernet those of bindings
+  [without an Ethernet address](#when-it-is-missing) (`no-link-layer` in the list), those of
+  clients that forward from another address than they ask from, and all on links that are neither
+  Ethernet nor point-to-point.
+- **WireGuard, OpenVPN and the like** count as point-to-point, but can have many clients on one
+  interface. There, traffic from one client to the prefix of another one is dropped too. Put
+  the prefixes in `loop_filter_exclude`, or leave `loop_filter` off.
+
+**Neither filter sends ICMPv6 errors**, and that can't be set. RFC 8987 (R-5) and RFC 4443 §3.1
+recommend a setting or the error itself. But a packet with a source that isn't permitted often
+has a forged one, and the error would go to whoever has that address. So a client that uses a
+prefix after its lifetime gets no answer, only timeouts.
+
+**What they need:** the program `/usr/sbin/nft`, `CAP_NET_ADMIN`, and Linux 5.6 or later. The
+start fails without them, and so does `--check`, which asks the kernel whether it would accept
+the rules. So with a filter `--check` needs that capability too.
+
+**They are one table in nftables, `inet dora_relay`.** The relay agent never touches another
+one, and yours still count: a packet has to pass all of them. Don't change this table. If
+somebody deletes it, as `nft flush ruleset` does, or changes its rules, the relay agent creates
+it again within about 5 seconds and logs an error. **Until then packets with any source can
+pass.** It doesn't notice if only entries of a set are changed. If your firewall reloads its
+rules with `flush ruleset`, restrict that to its own tables, or add the table of the
+[next section](#before-the-relay-agent-has-started). See the table with
+
+```sh
+nft list table inet dora_relay
+```
+
+The `counter` in its chains has the dropped packets, since the table was last written as a
+whole.
+
+**A change takes about a second** to get into the table, more with
+[many bindings](#many-delegated-prefixes). A client that sends from a new prefix at once loses
+its first packets.
+
+**When the table is written as a whole, packets of permitted sources can get lost too**, for a
+moment: in a test about 1 ms with 16384 bindings, and single packets with one. That happens at a
+start, after a failure of `nft`, if the networks of an interface change, and if more than 64
+entries change at once and these are more than 1/16 of all. Packets that aren't permitted don't
+pass meanwhile. Smaller changes lose nothing.
+
+**When `ingress_filter` drops the traffic of clients that did nothing wrong.** Whatever isn't
+known to be permitted is dropped, so check these before you switch it on:
+
+- **The first start with prefixes that are in use.** The relay agent learns of them only when
+  clients renew. Let it run without the filter until `bindings list` has all of them, for as
+  long as the longest lifetime.
+- **A prefix that gets no binding**, because it isn't in `allowed`, a limit is reached, or for
+  [another reason](#what-is-remembered-and-until-when). The client gets it from the server all the
+  same. The log says `no binding for a delegated prefix` with the reason, and `prefixes_refused`
+  counts it.
+- **Clients behind another router or relay agent on the link.** Their networks and delegated
+  prefixes get no binding here, and **nothing is logged or counted for them**. The same goes for
+  a client that asks from an address that isn't link-local. Put these prefixes in
+  `allowed_sources`. If an interface has `downstream_relays` and no `allowed_sources`, there is a
+  warning at the start and with `--check`.
+- **A neighbour on the same link that does it on purpose.** DHCPv6 has no authentication, so it can
+  - send a Release in the name of a client. The client's traffic is dropped until it renews, also
+    if the server ignored the Release. The log has `a delegated prefix was released` with
+    interface and prefix, although the server still has the lease, perhaps again and again;
+  - use up `max_bindings` of the interface with invented clients, if the server gives them
+    prefixes. The log has ``no binding for a delegated prefix: the interface has `max_bindings` ``,
+    and `bindings list` shows many clients on that interface;
+  - with `loop_filter`, send a Renew in the name of a client. Its own Ethernet address is then in
+    the binding, and what it sends to that client's prefix is dropped until the client renews. The
+    log doesn't show that; `bindings list` has the wrong address in `LINK LAYER`.
+
+  Only a link or an isolated VLAN for each customer prevents that.
+- **A client that took over a prefix, if the old binding stays**, see
+  [If another client gets the prefix](#if-another-client-gets-the-prefix). On the same link its
+  traffic passes until the lifetime of the old binding ends. On another link it doesn't.
+- **A crash.** Renewals of the last minute may not be in the state file, so a binding can end up
+  to a minute too early, if the client doesn't renew before. The table itself stays, with the
+  lifetimes it had.
+- **A state file that is gone.** The relay agent then starts without bindings, and writes the
+  table anew: all delegated prefixes are blocked until their clients renew.
+- **A failure of `nft` while the relay agent runs.** What is in the table stays, until its
+  lifetimes end; new and renewed prefixes aren't added. The log has
+  `can't change the filters of delegated prefixes` with the reason, and it is tried again every
+  5 seconds. DHCP is relayed all the time.
+- **Networks that this host has no address of** on the link, and customers with static
+  routes: put them in `allowed_sources`.
+- **An interface that was down.** When it is up again, delegated prefixes pass at once, but the
+  networks of its addresses only when they are read again, up to about 5 seconds later.
+
+**A stop leaves the table**, also a crash: clients go on with what they have, each prefix until
+its lifetime ends, and nothing opens. A lifetime that is `infinite` doesn't end. A network that
+is new on a link isn't permitted then. A boot removes it, see below.
+
+**To switch both off**, set them to `false` or remove them, and restart. The start then deletes
+the table, for which it needs `nft` and `CAP_NET_ADMIN` once more; take the capability away
+after that. If it can't delete it, it logs an error and goes on relaying, but the old table goes
+on dropping. If you remove all of `prefix_delegation`, lose the state file, or don't start the
+relay agent again, delete the table yourself: `nft delete table inet dora_relay`. If your
+firewall has the table of the next section, remove it there first.
+
+**What they don't see:**
+
+- packets to this host itself, whatever their source is. Your firewall has to protect it;
+- IPv4;
+- packets of interfaces without `prefix_delegation`;
+- packets on a client interface that is a port of a bridge. They aren't filtered at all: in a
+  test, packets with any source passed. Make the bridge itself the client interface;
+- packets on a client interface while it has another name than in the config;
+- perhaps packets on an interface that belongs to a VRF or a bond: the kernel can show them under
+  another name. That wasn't tried, nor flow tables and network cards that forward packets
+  themselves.
+
+A warning at the start and with `--check` names interfaces that belong to a bridge, a VRF or a
+bond.
+
+**If the client interface is itself a bridge**, they can see too much. With the kernel module
+`br_netfilter`, which container software loads, and `net.bridge.bridge-nf-call-ip6tables` at its
+default of 1, packets from one port of the bridge to another count as forwarded. The filters then
+drop them as well, also link-local ones. That disturbs neighbour discovery between these hosts,
+and DHCPv6 between them and another server or relay agent there. Set it to 0 if nothing else needs
+it, and `nf_call_ip6tables` of the bridge too: one of them is enough to have this effect. There is a
+warning at the start and with `--check`, but not if the module is loaded later.
+
+Two customers on one link can still use each other's source addresses. Only a link of its own
+for each customer prevents that.
+
+#### Before the relay agent has started
+
+**A boot removes the table, and until the relay agent has started, nothing is filtered.** That
+takes some seconds. If the start fails, because the state file is damaged or an interface is
+missing, for example, it lasts until somebody repairs that. Meanwhile this host forwards packets
+with any source.
+
+To close this gap, add a table with the same name to the firewall that is loaded before the
+network, in the network namespace of the relay agent. It blocks all IPv6 that is forwarded from
+the client interfaces:
+
+```text
+table inet dora_relay {
+    chain boot {
+        type filter hook forward priority filter; policy accept;
+        meta nfproto ipv6 iifname { "eth1", "eth2" } counter drop
+    }
+}
+```
+
+List all client interfaces that have `prefix_delegation`. They needn't exist yet. Leave the name of
+the chain as it is.
+
+- **The start replaces this table** with the real one, in one step, so there is no moment without
+  a filter.
+- **If the start fails, the table stays**, and these clients have no IPv6 beyond their link until
+  the relay agent starts. That is the price: it fails closed. `--check` doesn't change the table.
+- **DHCP:** the table doesn't touch messages to and from the relay agent. But while that doesn't
+  run, nothing is relayed, neither DHCPv4 nor DHCPv6. DHCPv6 that others on the link send past the
+  relay agent straight to a server, such as another relay agent there, is forwarded, so it is
+  blocked too.
+- **If the firewall is reloaded** with these rules, whether it uses `flush ruleset` or not, the
+  clients are blocked until the relay agent notices, up to about 5 seconds, and it logs an error.
+  If the relay agent doesn't run, they stay blocked.
+- **If the firewall is only stopped**, and that deletes all tables, everything can pass until the
+  relay agent notices.
+- **Remove it from the firewall before you switch both filters off**, or stop using the relay
+  agent. Nothing else replaces it then, and these clients stay blocked.
+
+Check that your firewall really is loaded before the network. With systemd,
+`systemctl show -p Before nftables.service` has to name `network-pre.target`; use the name of your
+service.
 
 ## What is trusted
 
@@ -959,6 +1182,10 @@ Single messages are logged only at level `debug`, with the interface, the source
 and the reason. Client identifiers and the hardware addresses in messages are never logged,
 but the IPv6 source address of a client can contain its hardware address.
 
+With a [filter](#filters-for-delegated-prefixes), `filters of delegated prefixes` has two counters
+more: `failures`, how often `nft` failed, and `restored`, how often the table had been deleted or
+changed by somebody else. They are logged when they change.
+
 With `prefix_delegation`, changes of bindings are logged at `info`, with the interface and the
 prefix, and refused ones as warnings. Clients can cause them, so there are at most 20 lines of
 each kind in a minute for each interface. `left_out` says how many more there were. Renewals
@@ -1063,6 +1290,33 @@ longest client identifiers, the whole process had 60 MB at most in a test, again
 binding. Notes on requests can take about 50 MB more if 1024 links are flooded; that is
 calculated, not measured. By this, `1G` is enough for all of it.
 
+### Many delegated prefixes
+
+With a [filter](#filters-for-delegated-prefixes), `nft` writes the changes, one run at a time and
+beside the relaying of messages. Measured on one aarch64 machine, with 16384 bindings and both
+filters:
+
+| What | Time |
+| --- | --- |
+| up to 10 changed bindings | below 0.03 s |
+| 100 | about 0.1 s |
+| 1000 | about 1 s |
+| the whole table, at the start, after a failure, or if the networks of an interface change | 0.7 s, or 2.4 s if all bindings are on one interface |
+| from the start of the process until it relays | 3.5 s, all bindings on one interface |
+
+After each run the relay agent waits as long as it took, up to a second. While a full table was
+renewed all the time, 99.9 % of the replies took less than 3 ms, also with one CPU for
+everything.
+
+`nft` needs about 50 MB for the whole table, and the kernel 14 MB to keep it. An `nft` that hangs
+is killed after 10 seconds, or about a minute for the largest table. That counts as a failure.
+With the systemd service, its memory counts against `MemoryMax`; that wasn't tried with a full
+table.
+
+If the relay agent gets SIGKILL, or is stopped while it still starts, nobody ends an `nft` that
+hangs at that moment. The systemd service ends it with the others. Without systemd, look for it and
+end it yourself.
+
 ### Port 547
 
 The relay agent opens a DHCPv6 socket for each client link at the start, and again when a
@@ -1117,6 +1371,24 @@ over a restart of the relay agent. A disk that hangs was only simulated, by dela
 the process. If a real one hangs, the process may not end when it is stopped, until the disk
 answers. Not tried: other DHCP servers, real routers as clients, a host that suspends, and x86_64.
 
+The filters for delegated prefixes were tested on aarch64 only, with Linux 7.2 and nft 1.1.6, and
+with packets that the kernel forwarded between virtual Ethernet links, a `tun` tunnel and a bridge.
+Test programs were server and clients.
+
+- Prefixes were delegated, renewed, released, moved and expired, and interfaces went away and came
+  back, with up to 16384 bindings and 1024 interfaces.
+- `nft` was missing, failed, hung and wrote without end. The relay agent was killed and started
+  again, and somebody else deleted or changed the table.
+- The table for the time [before the start](#before-the-relay-agent-has-started) was replaced by a
+  start, stayed after starts that failed, and was loaded again while the relay agent ran.
+
+Packets that aren't permitted passed only in the cases that
+[are named there](#filters-for-delegated-prefixes). Not tried: the boot of a host, with the order of
+its services; older kernels and versions of nft; whether the kernel loads its modules for nftables
+by itself, since they were loaded; VRFs, bonds, VLAN interfaces and flow tables; how much the
+filters slow down forwarding; the container image with `nft` in it; dora's or other DHCP servers
+together with the filters; and x86_64.
+
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you
 rely on them.
@@ -1127,11 +1399,14 @@ The two ways to run it were tried less, and only on aarch64:
   network. It relayed both protocols, also with 1024 client interfaces, and started again after
   an interface was missing and after it was killed. With delegated prefixes, it created both
   directories with mode 0700, and the bindings were there again after a restart and after
-  SIGKILL. Not tried: the boot of a host, and x86_64.
+  SIGKILL. With `CAP_NET_ADMIN` in both lines, the filters worked too, and the table outlasted a
+  stop and SIGKILL. `nft` came from the test host, not from a package. Not
+  tried: the boot of a host, and x86_64.
 - **The container:** the entrypoint ran with Podman, in other base images than that of the
   published image. The relay agent relayed both protocols under this entrypoint in network
   namespaces, not in a container. Not tried: the published image itself, a volume for
-  [delegated prefixes](./docker.md#delegated-prefixes), Docker, `--net=host`, `--restart`, also at the boot of a host, and SELinux.
+  [delegated prefixes](./docker.md#delegated-prefixes), Docker, `--net=host`, `--restart`, also
+  at the boot of a host, and SELinux.
 
 The requirements of the RFCs, one by one, and all deviations are in
 [rfc_compliance.md](./rfc_compliance.md#relay-agent-dora-relay).

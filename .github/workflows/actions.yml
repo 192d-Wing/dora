@@ -139,6 +139,13 @@ jobs:
       - name: Allow a larger socket send buffer
         run: sudo sysctl -w net.core.wmem_max=4194304
 
+      # For the filters of delegated prefixes (relay_pd_filter.rs). These tests fail
+      # without it.
+      - name: Install nft
+        run: |
+          [ -x /usr/sbin/nft ] || { sudo apt-get update && sudo apt-get install -y nftables; }
+          /usr/sbin/nft --version
+
       # The integration-tests harness execs the service binaries (dora-migrate,
       # dora-v4, dora-v6) as child processes, locating them in target/. nextest
       # only builds test targets, not those [[bin]] crates (and a test crate
@@ -354,6 +361,13 @@ jobs:
       # which would skip itself and still count as passed.
       - name: Allow a larger socket send buffer
         run: sudo sysctl -w net.core.wmem_max=4194304
+
+      # For the filters of delegated prefixes (relay_pd_filter.rs). These tests fail
+      # without it.
+      - name: Install nft
+        run: |
+          [ -x /usr/sbin/nft ] || { sudo apt-get update && sudo apt-get install -y nftables; }
+          /usr/sbin/nft --version
 
       # Coverage runs through nextest so it honors the serial test-groups in
       # .config/nextest.toml (the v6 server-id and integration-tests netns tests

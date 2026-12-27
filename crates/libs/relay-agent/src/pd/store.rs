@@ -39,6 +39,8 @@ pub struct Snapshot {
     /// the moment, on both clocks
     pub now: Instant,
     pub wall: SystemTime,
+    /// there can be an nftables table of ours
+    pub nft_table: bool,
     pub bindings: Vec<Binding>,
 }
 
@@ -64,6 +66,9 @@ struct Contents {
     version: u32,
     /// seconds since 1970, as all times here
     written_at: u64,
+    /// left out if the filters weren't used
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nft_table: bool,
     bindings: Vec<Entry>,
 }
 
@@ -85,6 +90,7 @@ struct Entry {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     pub written_at: u64,
+    pub nft_table: bool,
     pub bindings: Vec<SavedBinding>,
 }
 
@@ -173,6 +179,7 @@ fn parse(text: &str) -> Result<Saved, String> {
     }
     Ok(Saved {
         written_at,
+        nft_table: contents.nft_table,
         bindings,
     })
 }
@@ -238,6 +245,7 @@ pub fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     let contents = Contents {
         version: VERSION,
         written_at,
+        nft_table: snapshot.nft_table,
         bindings: bindings.collect(),
     };
     let text = serde_json::to_vec(&contents)?;

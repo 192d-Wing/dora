@@ -11,6 +11,7 @@ use relay_agent::{
     Config, Relay, RelayV6,
     config::{ClientReply, V4, V6, wire},
     iface::{self, Interface},
+    pd::filter::Settings,
     socket::{BUFFER_SIZE, DhcpSocket, PacketSocket, Sockets, needed_wmem_max},
     socket_v6::{ControlBuffer, SocketsV6},
     tap::{READ_INTERVAL, Taps},
@@ -25,7 +26,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::bindings::{self, Bindings, Event};
+use crate::{
+    bindings::{self, Bindings, Event},
+    filter,
+};
 
 /// How often the interfaces and their addresses are read again, and an unusable socket
 /// is replaced.
@@ -80,6 +84,12 @@ pub fn main() -> Result<()> {
     if args.check {
         for warning in &warnings {
             println!("warning: {warning}");
+        }
+        if let Some(settings) = config.v6.as_ref().and_then(Settings::new) {
+            for warning in filter::host_warnings(&settings) {
+                println!("warning: {warning}");
+            }
+            filter::check(&settings, &interfaces).with_context(invalid)?;
         }
         println!("{path} is valid");
         return Ok(());
@@ -289,7 +299,7 @@ impl ServiceV6 {
              net.core.optmem_max, and before Linux 5.7 CAP_NET_RAW"
         );
         // after the port, which only one relay agent can have
-        let bindings = Bindings::start(&config, &mut relay)?;
+        let bindings = Bindings::start(&config, interfaces, &mut relay)?;
         let mut tap_timer = time::interval(READ_INTERVAL);
         tap_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Self {
@@ -368,6 +378,9 @@ impl Service for ServiceV6 {
 
     fn update_interfaces(&mut self, interfaces: &[Interface]) -> Result<()> {
         self.relay.update_interfaces(interfaces);
+        if let Some(bindings) = &mut self.bindings {
+            bindings.update_interfaces(interfaces);
+        }
         // Before the groups, as at the start. It has logged which link has no tap, once. This
         // runs again after `INTERFACE_INTERVAL`; until then, option 79 is missing there.
         let links = self.relay.link_layer_links();
@@ -387,6 +400,9 @@ impl Service for ServiceV6 {
 
     fn log_counters(&mut self) {
         self.relay.log_counters();
+        if let Some(bindings) = &mut self.bindings {
+            bindings.log_counters();
+        }
     }
 
     fn stop(&mut self) {

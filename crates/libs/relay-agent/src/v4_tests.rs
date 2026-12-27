@@ -32,6 +32,7 @@ pub(crate) fn interfaces() -> Vec<Interface> {
         index,
         loopback: false,
         ethernet: true,
+        point_to_point: false,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
         mtu: Some(1500),

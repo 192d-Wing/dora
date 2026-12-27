@@ -57,6 +57,7 @@ fn snapshot() -> Snapshot {
         names: ["eth1".to_owned(), "eth2".to_owned()].into(),
         now,
         wall: SystemTime::UNIX_EPOCH + Duration::from_millis(5_000_900),
+        nft_table: false,
         bindings: vec![
             binding("2001:db8:1::/56", Some([2, 0, 0, 0, 0, 0xa]), None),
             binding(
@@ -90,6 +91,20 @@ fn saved_and_loaded() {
     assert_eq!((&first.interface[..], first.iaid), ("eth2", 7));
     assert_eq!(first.duid[..], [0, 3, 0xff]);
     assert_eq!((second.link_layer, second.expires_at), (None, Some(5002)));
+
+    // what it was before there were filters, unless they are used
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.starts_with(r#"{"version":1,"written_at":5000,"bindings":["#),
+        "{text}"
+    );
+    assert!(!saved.nft_table);
+    let filtered = Snapshot {
+        nft_table: true,
+        ..snapshot()
+    };
+    save(&path, &filtered).unwrap();
+    assert!(load(&path, dir.me()).unwrap().nft_table);
 
     // atomic: another file under the same name
     let before = fs::metadata(&path).unwrap().ino();

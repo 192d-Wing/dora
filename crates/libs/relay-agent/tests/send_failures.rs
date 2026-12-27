@@ -85,6 +85,7 @@ fn relay() -> Relay {
         index,
         loopback: false,
         ethernet: true,
+        point_to_point: false,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
         mtu: Some(1500),
@@ -208,6 +209,7 @@ fn logged_once_v6(log: &Log) {
         index,
         loopback: false,
         ethernet: true,
+        point_to_point: false,
         v4: vec![],
         v6: vec![AddressV6 {
             net: net.parse().unwrap(),

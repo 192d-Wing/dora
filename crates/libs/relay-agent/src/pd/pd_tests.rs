@@ -26,6 +26,7 @@ fn config() -> V6 {
         }],
         max_bindings: 1000,
         max_bindings_per_client: 100,
+        allowed_sources: vec![],
     };
     let mut third = config.client_interfaces[0].clone();
     third.name = "eth9".to_owned();
@@ -39,6 +40,9 @@ fn config() -> V6 {
         control_socket: "/nowhere/control.sock".into(),
         max_bindings: 1000,
         next_hop_change: NextHopChange::Probe,
+        ingress_filter: false,
+        loop_filter: false,
+        loop_filter_exclude: vec![],
     });
     config
 }
@@ -122,6 +126,7 @@ impl Test {
         });
         let saved = Saved {
             written_at: store::unix_seconds(saved.wall),
+            nft_table: saved.nft_table,
             bindings: entries.collect(),
         };
         let (problems, expired) = pd.restore(saved, self.now, wall);
@@ -137,6 +142,58 @@ fn only_if_it_is_configured() {
     test.reply(2, PEER, P, 900);
     assert!(test.hops().is_empty());
     assert_eq!(test.pd.refused(2), 0);
+}
+
+/// The filters get every change, also those that are saved only later.
+#[test]
+fn entries_for_the_filters() {
+    let mut test = Test::new();
+    let count = |test: &mut Test| test.pd.entries_if_changed().map(|entries| entries.len());
+    assert_eq!(count(&mut test), Some(0), "at the start");
+    assert_eq!(count(&mut test), None);
+    test.reply(0, PEER, P, 900);
+    let entries = test.pd.entries_if_changed().unwrap();
+    let expected = crate::pd::filter::Entry {
+        prefix: P.parse().unwrap(),
+        client: 0,
+        link_layer: None,
+        expires: Some(test.now + 900 * SECOND),
+    };
+    assert_eq!(entries[..], [expected]);
+    // refused, or not decided yet
+    test.reply(0, PEER, "2001:db8:9::/56", 900);
+    test.reply(1, PEER, P, 900);
+    assert_eq!(count(&mut test), None);
+    test.pass(SECOND);
+    test.reply(0, PEER, P, 900);
+    let entries = test.pd.entries_if_changed().unwrap();
+    assert_eq!(entries[0].expires, Some(test.now + 900 * SECOND));
+    let release = message(8, DUID, &[ia(1, &[prefix(P, 0)])]);
+    let peer = PEER.parse().unwrap();
+    test.pd.request(0, peer, &release, None, test.now);
+    assert_eq!(count(&mut test), Some(0));
+    test.reply(0, PEER, P, 900);
+    assert_eq!(count(&mut test), Some(1));
+    test.reply(0, PEER, P, 0);
+    assert_eq!(count(&mut test), Some(0));
+    test.reply(0, PEER, P, 900);
+    assert_eq!(count(&mut test), Some(1));
+    test.pd.clear(&crate::pd::control::Selector::All).unwrap();
+    assert_eq!(count(&mut test), Some(0));
+}
+
+/// The note that there is an nftables table is saved once.
+#[test]
+fn a_table_is_noted() {
+    let mut test = Test::new();
+    test.pd.set_nft_table(false);
+    assert!(test.tick(Neighbor::Unknown).is_none());
+    for exists in [true, false] {
+        test.pd.set_nft_table(exists);
+        assert_eq!(test.tick(Neighbor::Unknown).unwrap().nft_table, exists);
+        test.pd.set_nft_table(exists);
+        assert!(test.tick(Neighbor::Unknown).is_none());
+    }
 }
 
 #[test]

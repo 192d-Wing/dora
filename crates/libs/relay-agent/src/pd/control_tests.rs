@@ -22,6 +22,8 @@ fn listed() -> Listed {
         iaid: 7,
         link_layer: None,
         remaining_lifetime: Some(9),
+        ingress_filter: None,
+        loop_filter: None,
     }
 }
 

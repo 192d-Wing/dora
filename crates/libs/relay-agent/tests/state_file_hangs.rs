@@ -41,6 +41,7 @@ fn snapshot() -> Snapshot {
         names: Vec::new().into(),
         now: Instant::now(),
         wall: SystemTime::now(),
+        nft_table: false,
         bindings: Vec::new(),
     }
 }

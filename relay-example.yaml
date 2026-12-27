@@ -53,8 +53,8 @@ v6:
 
 # Remember which prefix is delegated to which client (RFC 8987), for the interfaces that
 # have `prefix_delegation` under `v6`. Needed if there is one, and refused if there is none;
-# `{}` has these defaults. This only keeps a list, which `dora-relay bindings list` shows.
-# No routes and no filters are installed: routes to the clients have to come from elsewhere.
+# `{}` has these defaults. That only keeps a list, which `dora-relay bindings list` shows.
+# No routes are installed: those to the clients have to come from elsewhere.
 prefix_delegation:
   # Keeps the list for the next start. It and its directory have to belong to the user of the
   # relay agent or to root, and nobody else may be able to write there. It can be written
@@ -68,6 +68,17 @@ prefix_delegation:
   # has it. `probe`: ask the old address, and move the prefix only if it doesn't answer.
   # That needs CAP_NET_RAW. `follow`: move it at once.
   next_hop_change: probe
+  # true: on the interfaces with `prefix_delegation`, drop IPv6 packets that this host would
+  # forward if their source isn't permitted there. Permitted are the prefixes that are
+  # delegated on that interface, the networks of its own addresses, and `allowed_sources`.
+  # This and `loop_filter` need /usr/sbin/nft, CAP_NET_ADMIN and Linux 5.6. See docs/relay.md
+  # for what clients can lose by it.
+  ingress_filter: false
+  # true: drop packets to a delegated prefix that its own client has sent back here, since it
+  # has no route for them. Otherwise they go to and fro until their hop limit ends that.
+  loop_filter: false
+  # Destinations that `loop_filter` ignores, up to 16.
+  loop_filter_exclude: []
 
 # Where the clients are, 1 to 1024. Nothing is relayed from an interface that isn't
 # listed.
@@ -121,6 +132,9 @@ client_interfaces:
         # For one client identifier on this interface, 1 to 256. RFC 8987 recommends to
         # support 8.
         max_bindings_per_client: 8
+        # More prefixes from which hosts on this link may send, up to 16, for
+        # `ingress_filter`: those of customers with static routes, for example.
+        allowed_sources: []
   - name: eth2
     v4: {}
     v6: {}

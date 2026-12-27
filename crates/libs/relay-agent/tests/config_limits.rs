@@ -12,6 +12,7 @@ fn interfaces(clients: usize) -> Vec<Interface> {
         index: index as u32,
         loopback: false,
         ethernet: true,
+        point_to_point: false,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
         mtu: Some(1500),
