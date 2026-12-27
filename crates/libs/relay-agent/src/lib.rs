@@ -19,6 +19,7 @@ pub mod counters;
 pub mod iface;
 pub mod l2;
 pub mod limit;
+pub mod link_layer;
 pub(crate) mod option82;
 pub mod relay;
 pub mod relay_v6;
@@ -26,6 +27,8 @@ pub mod relay_v6;
 pub mod socket;
 #[cfg(target_os = "linux")]
 pub mod socket_v6;
+#[cfg(target_os = "linux")]
+pub mod tap;
 pub mod v4;
 pub mod v6;
 

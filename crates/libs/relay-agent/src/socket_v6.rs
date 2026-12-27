@@ -24,7 +24,7 @@ use crate::{
     config::MAX_SERVERS,
     iface,
     relay_v6::{Network, Peer},
-    socket::{NONBLOCKING, RECEIVE_BUFFER, needed_send_buffer},
+    socket::{NONBLOCKING, RECEIVE_BUFFER, len_of, needed_send_buffer},
     v6::{ALL_DHCP_RELAY_AGENTS_AND_SERVERS, MULTICAST_HOP_LIMIT, RxMeta, SERVER_PORT},
 };
 
@@ -60,6 +60,42 @@ struct LinkSocket {
     fd: OwnedFd,
     /// of the interface it is bound to
     index: u32,
+}
+
+/// Room for all that the kernel tells about a message. It has the extension headers in it,
+/// each of at least 8 bytes and with 16 more for its head, and they are in a packet of at most
+/// 65535 bytes. The rest is for the packet info and the size of the fragments.
+const CONTROL_BUFFER: usize = 3 * 65_535 + 64;
+
+/// For [`SocketsV6::recv`].
+#[derive(Debug)]
+pub struct ControlBuffer(Vec<u8>);
+
+impl Default for ControlBuffer {
+    fn default() -> Self {
+        Self(vec![0; CONTROL_BUFFER])
+    }
+}
+
+/// Have the kernel tell with each message whether it had this.
+fn enable(fd: &OwnedFd, option: libc::c_int) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    let len = len_of::<libc::c_int>()?;
+    // SAFETY: the descriptor is open. The pointer is to an initialized `int` of this length,
+    // which these options take, and the kernel copies it before it returns.
+    let result = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            option,
+            (&raw const on).cast(),
+            len,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn udp_socket() -> io::Result<OwnedFd> {
@@ -149,6 +185,15 @@ impl SocketsV6 {
         let fd = udp_socket()?;
         // before `bind`, so that no message arrives without it
         setsockopt(&fd, sockopt::Ipv6RecvPacketInfo, &true)?;
+        // All that makes a packet differ from what the tap accepts, see `RxMeta::extended`.
+        for option in [
+            libc::IPV6_RECVFRAGSIZE,
+            libc::IPV6_RECVHOPOPTS,
+            libc::IPV6_RECVDSTOPTS,
+            libc::IPV6_RECVRTHDR,
+        ] {
+            enable(&fd, option)?;
+        }
         setsockopt(&fd, sockopt::Ipv6MulticastHops, &MULTICAST_HOP_LIMIT.into())?;
         // the kernel limits both without an error
         setsockopt(
@@ -296,19 +341,22 @@ impl SocketsV6 {
 
     /// Wait for a message. Returns its length in `buf`, and how it arrived.
     /// Cancel safe: no message is taken from the kernel before this completes.
-    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<(usize, RxMeta)> {
+    pub async fn recv(
+        &self,
+        buf: &mut [u8],
+        control: &mut ControlBuffer,
+    ) -> io::Result<(usize, RxMeta)> {
         self.udp
-            .async_io(Interest::READABLE, || self.try_recv(buf))
+            .async_io(Interest::READABLE, || self.try_recv(buf, control))
             .await
     }
 
-    fn try_recv(&self, buf: &mut [u8]) -> io::Result<(usize, RxMeta)> {
-        let mut control = nix::cmsg_space!(libc::in6_pktinfo);
+    fn try_recv(&self, buf: &mut [u8], control: &mut ControlBuffer) -> io::Result<(usize, RxMeta)> {
         let mut iov = [IoSliceMut::new(buf)];
         let msg = recvmsg::<SockaddrIn6>(
             self.udp.as_raw_fd(),
             &mut iov,
-            Some(&mut control),
+            Some(&mut control.0),
             MsgFlags::empty(),
         )?;
         let mut meta = RxMeta {
@@ -316,11 +364,16 @@ impl SocketsV6 {
             source: msg.address.map_or(Ipv6Addr::UNSPECIFIED, |addr| addr.ip()),
             destination: Ipv6Addr::UNSPECIFIED,
             truncated: msg.flags.contains(MsgFlags::MSG_TRUNC),
+            extended: false,
         };
         for cmsg in msg.cmsgs()? {
-            if let ControlMessageOwned::Ipv6PacketInfo(info) = cmsg {
-                meta.ifindex = info.ipi6_ifindex;
-                meta.destination = info.ipi6_addr.s6_addr.into();
+            match cmsg {
+                ControlMessageOwned::Ipv6PacketInfo(info) => {
+                    meta.ifindex = info.ipi6_ifindex;
+                    meta.destination = info.ipi6_addr.s6_addr.into();
+                }
+                // nothing else was asked for
+                _ => meta.extended = true,
             }
         }
         Ok((msg.bytes, meta))

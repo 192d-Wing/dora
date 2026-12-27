@@ -8,6 +8,6 @@ v6:
         - address: 2001:db8::10
 client_interfaces:
     - name: relayc1
-      v6: {}
+      v6: { client_link_layer_address: false }
     - name: relayc2
-      v6: {}
+      v6: { client_link_layer_address: false }

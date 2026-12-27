@@ -11,10 +11,6 @@ What this version doesn't do:
 - **It installs no routes or filters for delegated prefixes.** IA_PD works between client
   and server, but something else has to route the prefix to the client. The requirements
   of RFC 8987 are not met.
-- **It doesn't tell a DHCPv6 server the hardware address of the client** (option 79).
-  RFC 9915 §19.1.1 says that a relay agent SHOULD, so this is a deviation. It doesn't add
-  Remote-ID and Subscriber-ID (options 37 and 38) either: Interface-Id is the only
-  information it adds about the client's port.
 - [Option 82](#option-82) for DHCPv4 is off by default, and isn't authenticated (RFC 4030).
 - It has no Helm chart, and no ready-made binary, deb or rpm. There is a
   [container image](#as-a-container), and an example of a
@@ -30,6 +26,7 @@ Contents:
 - [DHCPv4 in detail](#dhcpv4-in-detail)
 - [Option 82](#option-82)
 - [DHCPv6 in detail](#dhcpv6-in-detail)
+- [What DHCPv6 servers are told about the client](#what-dhcpv6-servers-are-told-about-the-client)
 - [What is trusted](#what-is-trusted)
 - [Setting up the servers](#setting-up-the-servers)
 - [Logs and counters](#logs-and-counters)
@@ -199,9 +196,11 @@ names it.
 
 | Config | Capabilities |
 | --- | --- |
-| DHCPv4, with or without DHCPv6 | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
-| the same with `v4.client_reply: broadcast` | `CAP_NET_BIND_SERVICE` |
-| DHCPv6 alone | `CAP_NET_BIND_SERVICE` |
+| the defaults, for each protocol | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
+| DHCPv4 with `v4.client_reply: broadcast` | `CAP_NET_BIND_SERVICE` |
+| DHCPv6 with `client_link_layer_address: false` on every client interface | `CAP_NET_BIND_SERVICE` |
+
+With both protocols, `CAP_NET_RAW` can be left out only if neither needs it.
 
 **Before Linux 5.7, DHCPv6 needs `CAP_NET_RAW` too**, because older kernels ask for it to
 bind a socket to an interface. That is from the kernel's rules; no such kernel was tried.
@@ -230,7 +229,8 @@ so on. So all interfaces and their addresses have to be there before the start.
 | `reply_from` | 1 to 16 networks for each server: DHCPv4 /24 or longer, DHCPv6 /48 or longer |
 | `rate_limit` | 1 to 100000 |
 | `v4.max_hops` | 1 to 16 |
-| `interface_id`, `circuit_id`, `remote_id` | 1 to 128 bytes each |
+| `interface_id`, `circuit_id`, `remote_id`, `subscriber_id` | 1 to 128 bytes each |
+| `remote_id.enterprise` | 1 to 4294967294 |
 | option 82 in all | 1 to 255 bytes, with 2 for the head of each part |
 | `max_packet_size` | 328 to 65535 bytes |
 
@@ -511,7 +511,8 @@ link selection. The client gets no answer. It is counted for the upstream interf
 
 A message from a client is put into a Relay-forward message as it came, byte for byte, and
 sent to **every** server. The Relay-forward has `link_address`, the source address of the
-client, and the Interface-Id. The client's message isn't read beyond its type, so malformed
+client, the Interface-Id, and [what else is configured](#what-dhcpv6-servers-are-told-about-the-client).
+The client's message isn't read beyond its type, so malformed
 messages reach the server too, and so do new and unknown types. Dropped are:
 
 - Relay-forward messages, unless the interface has `downstream_relays: true`. With it,
@@ -552,6 +553,92 @@ router on the link knows.
 
 DHCPv6 clients renew through the relay agent too. Only clients and servers older than RFC
 9915 can agree to use unicast (option 12); such messages go to the server directly.
+
+## What DHCPv6 servers are told about the client
+
+Besides `link_address` and Interface-Id, these options can be in the Relay-forward, set for
+each client interface:
+
+```yaml
+client_interfaces:
+  - name: eth1
+    v6:
+      remote_id: {enterprise: 32473, id: relay-7.example.com/eth1}
+      subscriber_id: customer-1024
+      client_link_layer_address: true
+```
+
+| Key | Option | Default |
+| --- | --- | --- |
+| `remote_id` | 37 (RFC 4649), who is at the other end of the link. `enterprise` is the number that IANA assigned to your organization; with `id` it must be globally unique. The relay agent can only check that its own are different | not sent |
+| `subscriber_id` | 38 (RFC 4580), a value that means something to your servers. Several interfaces can have the same | not sent |
+| `client_link_layer_address` | 79 (RFC 6939), the Ethernet address that the message came from | `true` |
+
+They are added to all messages from clients, also to those of unknown types. Relay-forward,
+Leasequery and Reconfigure-Request get none of them, because they come from other relay agents
+or from hosts that ask about clients. Servers needn't return the options. `dora-v6` accepts
+them, but doesn't use them.
+
+**Kea with `remote_id`:** set `mac-sources` to `client-link-addr-option` alone. By default,
+Kea can take the beginning of the Remote-ID for the client's hardware address if it finds no
+other. All such clients of a link would then have the same one, which matters if you reserve
+addresses by it. This was read in Kea's source, not tried.
+
+### The link-layer address of the client (option 79)
+
+It allows a server to recognize a client that it knows from DHCPv4. RFC 9915 recommends it,
+so it is on by default. It **needs `CAP_NET_RAW`**, and without that the start fails, with
+the name of the key in the error.
+
+- **It is a claim, not proof.** Every host can send from any address, as with `chaddr` in
+  DHCPv4.
+- **A missing option means nothing.** A client can cause that itself, and another host on the
+  link can cause it for others. So servers must not give a client more rights because the
+  option isn't there. If you reserve addresses by it, expect that a client sometimes isn't
+  recognized.
+- **It is personal data**, and crosses the network in clear. RFC 6939 §9 strongly recommends
+  IPsec for that, on this host and the servers. If that isn't possible, or the servers belong
+  to somebody else, consider switching the option off.
+- **How it is found:** for each client interface, a packet socket gets copies of the frames
+  with DHCPv6 for this relay agent, and of those only the first 52 bytes after the Ethernet
+  header. The messages themselves still come from the UDP port. A firewall on this host
+  doesn't filter these copies.
+
+#### When it is missing
+
+A message never waits for the address. If the relay agent isn't sure of it, it relays the
+message without the option, and counts that in `option_79_omitted`:
+
+| Case | How long |
+| --- | --- |
+| The interface isn't Ethernet, such as a tunnel. There is a warning at the start and with `--check` | always |
+| The message has IPv6 extension headers, or came in fragments | that message |
+| The client sent it by unicast to an address of this host other than `link_address` and the link-local address of the interface. If there are several link-local ones, the lowest counts | that message |
+| Frames from different Ethernet addresses seem to be the same message | 1 second after the last one |
+| The packet socket was opened again, for example because the interface was replaced or its address changed | 1 second |
+| Frames on the link were lost, or there were too many, see below | as long as that goes on, and a few seconds more |
+| The packet socket can't be opened, for which there is a warning. It is tried again every 5 seconds | until it works |
+
+Unicast messages from an address that isn't link-local don't get it either, since they can
+have come through a router. That isn't counted. Usual clients send no such messages.
+
+**Any host on the link can keep the option off all messages there**, for as long as it keeps
+sending, and modest traffic is enough. Don't take any rate as safe. Even without such a host,
+the option is missing from most messages of a link with more than about
+2000 a second. Those above `rate_limit` count too, and a higher `rate_limit` doesn't help.
+
+The messages themselves are still relayed, within `rate_limit`. Clients on other links keep the
+option, since each link has a packet socket of its own. But valid messages in large numbers can
+fill the [receive buffer](#receive-buffer) that all links share. If `option_79_omitted` rises
+on a link with usual clients, look for a host that sends too much, and limit multicast for
+each port on the switch.
+
+**For usual clients it isn't missing:** in a test, 10,000 messages from as many addresses, 1000
+per second on one link and with all processors busy, all had it.
+
+**On older kernels**, probably before Linux 5.13, the relay agent may not recognize one kind of
+fragmented message, and could then give a wrong address for it. The same goes for client
+messages that this host receives through IPsec. Neither was tried.
 
 ## What is trusted
 
@@ -641,7 +728,8 @@ the kernel took it for at least one. It doesn't show that a server got it.
 and of each client interface, is logged as a warning with the error, then again at most
 once in 5 minutes.
 `option_82_omitted` is only there if it isn't 0, see
-[Option 82 in the counters](#option-82-in-the-counters).
+[Option 82 in the counters](#option-82-in-the-counters). `option_79_omitted` is the same for
+DHCPv6 and [option 79](#the-link-layer-address-of-the-client-option-79).
 `dropped` lists the reasons:
 
 | Reason | Protocol | Meaning |
@@ -680,6 +768,9 @@ but the IPv6 source address of a client can contain its hardware address.
   address is never used instead. An interface may come back with another index; DHCPv6 then
   needs a new socket for it, see [Port 547](#port-547). If none can be opened, a warning is
   logged, its replies are counted in `send_errors`, and it is tried again every 5 seconds.
+  The same goes for the socket for [option 79](#the-link-layer-address-of-the-client-option-79);
+  without it, only the option is missing. If that socket fails while it is in use, the warning
+  is `can't read link-layer addresses; trying again`.
 - **A socket that becomes unusable** ends the process if only one protocol is relayed. With
   both, the other one goes on, and a new socket is tried every 5 seconds.
 - **A server that is down** isn't noticed. The others still get every message, if the
@@ -744,9 +835,23 @@ looks for the hardware address for some seconds.
 
 ### DHCPv6 with many client links
 
-The process needs a limit of open files (`ulimit -n`) above the number of client
-interfaces. The memberships in ff02::1:2 count against `net.core.optmem_max`. If either is
-too low, the start fails, and the error names it.
+The process needs a limit of open files (`ulimit -n`) above twice the number of client
+interfaces, or above that number without option 79. With 1024 interfaces it had 2060 open
+files. The memberships in ff02::1:2 count against `net.core.optmem_max`. If either is too low,
+the start fails, and the error names it.
+
+Option 79 needs memory for each client link on which many frames arrive, and the process keeps
+its part until it ends:
+
+| Flooded links | In the process | In the kernel, at most |
+| --- | --- | --- |
+| 1 | 260 KB | 256 KiB |
+| 1024 | about 270 MB, calculated from a test with 200 | 256 MiB |
+
+With about 230 MB for the other sockets of 1024 links, that is close to the `MemoryMax=512M` in
+the example of the service. With several hundred links or more, set it to `1G`, which is enough
+for the kernel's part too. In the one test with 1023 flooded links, that part wasn't counted
+against the limit; other kernels may count it.
 
 ### Port 547
 
@@ -789,6 +894,11 @@ renewed and released addresses from dora, with both kinds of storage, although t
 no route to the client links. A test program played servers that return the option changed,
 twice, or not at all. Not tried with option 82: other DHCP servers, switches that add the
 option themselves, clients that use RFC 3118, and x86_64.
+
+Options 37, 38 and 79 for DHCPv6 were tested on aarch64 only, too, and on one kernel, Linux
+7.2, with virtual Ethernet links and a bridge. dora's servers gave out, renewed and released
+leases with all three. What other servers do with them wasn't tried. A tunnel interface (`tun`)
+was only started, without clients.
 
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you

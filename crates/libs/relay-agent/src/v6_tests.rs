@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     Config,
+    config::ClientV6,
     iface::{AddressV6, HostAddressesV6, Interface},
 };
 
@@ -51,6 +52,7 @@ pub(crate) fn interfaces() -> Vec<Interface> {
     .collect()
 }
 
+/// Without option 79, as it was before that existed
 pub(crate) fn config() -> V6 {
     let yaml = "
 upstream_interfaces: [eth0]
@@ -61,11 +63,16 @@ v6:
       reply_from: [2001:db8:e::/64]
 client_interfaces:
   - name: eth1
-    v6: {}
+    v6: {client_link_layer_address: false}
   - name: eth2
-    v6: {interface_id: {hex: 'ff00'}}
+    v6: {interface_id: {hex: 'ff00'}, client_link_layer_address: false}
 ";
     Config::new(yaml, &interfaces()).unwrap().v6.unwrap()
+}
+
+/// Nobody asks for the link-layer address.
+fn unused() -> Option<[u8; 6]> {
+    panic!("it isn't configured")
 }
 
 fn host() -> HostAddressesV6 {
@@ -78,6 +85,7 @@ pub(crate) fn from(ifindex: u32, source: &str) -> RxMeta {
         source: ip(source),
         destination: ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
         truncated: false,
+        extended: false,
     }
 }
 
@@ -120,7 +128,155 @@ pub(crate) fn reply(message: &[u8]) -> Vec<u8> {
 fn request_from(source: &str, msg: &[u8], downstream_relays: bool) -> Result<Vec<u8>, DropReason> {
     let mut client = config().client_interfaces.remove(0);
     client.downstream_relays = downstream_relays;
-    forward_request(msg, &from(3, source), &client, &host())
+    forward_request(msg, &from(3, source), &client, &host(), unused)
+}
+
+const MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xc1];
+
+/// The first link with options 37, 38 and 79
+fn identified() -> ClientV6 {
+    let mut client = config().client_interfaces.remove(0);
+    client.downstream_relays = true;
+    client.remote_id = Some([&[0, 0, 0x7e, 0xd9][..], b"port 7"].concat());
+    client.subscriber_id = Some(b"s".to_vec());
+    client.client_link_layer_address = true;
+    client
+}
+
+/// T-id, byte for byte (RFC 4649 §3, RFC 4580 §2, RFC 6939 §4)
+#[test]
+fn identity_options() {
+    let msg = solicit();
+    let options = [
+        option(OPTION_INTERFACE_ID, b"eth1"),
+        [&[0, 37, 0, 10, 0, 0, 0x7e, 0xd9][..], b"port 7"].concat(),
+        vec![0, 38, 0, 1, b's'],
+        vec![0, 79, 0, 8, 0, 1, 2, 0, 0, 0, 0, 0xc1],
+        option(OPTION_RELAY_MSG, &msg),
+    ];
+    let expected =
+        |options: &[Vec<u8>], source| relay_message(RELAY_FORW, 0, LINK_1, source, options);
+    let client = identified();
+    let relayed = forward_request(&msg, &from(3, CLIENT), &client, &host(), || Some(MAC));
+    assert_eq!(relayed, Ok(expected(&options, CLIENT)));
+    let mut without = options.to_vec();
+    without.remove(3);
+    let relayed = forward_request(&msg, &from(3, CLIENT), &client, &host(), || None);
+    assert_eq!(relayed, Ok(expected(&without, CLIENT)));
+
+    // a routed message has the link-layer address of a router; DHCPV4-QUERY can be unicast
+    let mut query = msg.clone();
+    query[0] = 20;
+    without[3] = option(OPTION_RELAY_MSG, &query);
+    let routed = RxMeta {
+        destination: ip(LINK_1),
+        ..from(3, DOWNSTREAM)
+    };
+    let relayed = forward_request(&query, &routed, &client, &host(), unused);
+    assert_eq!(relayed, Ok(expected(&without, DOWNSTREAM)));
+    let on_link = RxMeta {
+        destination: ip("fe80::1"),
+        ..from(3, CLIENT)
+    };
+    for meta in [on_link, from(3, DOWNSTREAM)] {
+        let relayed = forward_request(&query, &meta, &client, &host(), || Some(MAC)).unwrap();
+        assert!(relayed.windows(12).any(|part| part == options[3]));
+    }
+}
+
+/// RFC 9686 §4.2.1: an ADDR-REG-INFORM comes from the address that it registers. It has the
+/// options of other client messages. What isn't of a client has none of them, but that of a
+/// type that nobody knows is.
+#[test]
+fn identity_options_by_type() {
+    for kind in 0..=u8::MAX {
+        let msg = [&[kind], &solicit()[1..]].concat();
+        for source in [CLIENT, DOWNSTREAM] {
+            let meta = from(3, source);
+            let relayed = forward_request(&msg, &meta, &identified(), &host(), || Some(MAC));
+            let options = |identity: &[Vec<u8>]| {
+                let id = [option(OPTION_INTERFACE_ID, b"eth1")];
+                let msg = [option(OPTION_RELAY_MSG, &msg)];
+                let options = [&id[..], identity, &msg].concat();
+                Ok(relay_message(RELAY_FORW, 0, LINK_1, source, &options))
+            };
+            let expected = match kind {
+                2 | 7 | 10 | 13 | 15 | 19 => Err(DropReason::ReplyFromClientLink),
+                12 => Err(DropReason::TooShort),
+                // of who asks about clients, and of a relay agent
+                14 | 18 => options(&[]),
+                _ => options(&[
+                    [&[0, 37, 0, 10, 0, 0, 0x7e, 0xd9][..], b"port 7"].concat(),
+                    vec![0, 38, 0, 1, b's'],
+                    vec![0, 79, 0, 8, 0, 1, 2, 0, 0, 0, 0, 0xc1],
+                ]),
+            };
+            assert_eq!(relayed, expected, "{kind} from {source}");
+        }
+    }
+}
+
+/// Another relay agent knows its clients. Its messages get only what this one needs.
+#[test]
+fn no_identity_of_a_relay_agent() {
+    let forward = relay_message(RELAY_FORW, 0, "::", "fe80::9", &[]);
+    let options = [
+        option(OPTION_INTERFACE_ID, b"eth1"),
+        option(OPTION_RELAY_MSG, &forward),
+    ];
+    for (source, link) in [(DOWNSTREAM, "::"), (CLIENT, LINK_1)] {
+        let meta = from(3, source);
+        let relayed = forward_request(&forward, &meta, &identified(), &host(), unused);
+        let expected = relay_message(RELAY_FORW, 1, link, source, &options);
+        assert_eq!(relayed, Ok(expected));
+    }
+}
+
+/// With all options, exactly up to what UDP can carry
+#[test]
+fn identity_options_and_size() {
+    let client = identified();
+    let max = MAX_MESSAGE - RELAY_HEADER - (4 + 4) - (4 + 10) - (4 + 1) - (4 + 8) - 4;
+    let relay = |len, address: Option<[u8; 6]>| {
+        let msg = vec![200; len];
+        forward_request(&msg, &from(3, CLIENT), &client, &host(), || address)
+    };
+    assert_eq!(relay(max, Some(MAC)).unwrap().len(), MAX_MESSAGE);
+    assert_eq!(relay(max + 1, Some(MAC)), Err(DropReason::TooLarge));
+    assert_eq!(relay(max + 12, None).unwrap().len(), MAX_MESSAGE);
+}
+
+/// With option 79 off, and without 37 and 38, nothing differs from before they existed.
+#[test]
+fn nothing_changes_without_identity_options() {
+    let mut client = config().client_interfaces.remove(0);
+    client.downstream_relays = true;
+    let (host, mut state) = (host(), 79);
+    let mut relayed = 0;
+    for _ in 0..50_000 {
+        let len = random(&mut state) % 600;
+        let msg: Vec<_> = (0..len).map(|_| random(&mut state) as u8 % 40).collect();
+        let source = [CLIENT, DOWNSTREAM][random(&mut state) % 2];
+        let meta = from(3, source);
+        let Ok(forward) = forward_request(&msg, &meta, &client, &host, unused) else {
+            continue;
+        };
+        relayed += 1;
+        let (hops, link) = match (msg[0], source) {
+            (RELAY_FORW, DOWNSTREAM) => (msg[1] + 1, "::"),
+            (RELAY_FORW, _) => (msg[1] + 1, LINK_1),
+            _ => (0, LINK_1),
+        };
+        let mut expected = vec![RELAY_FORW, hops];
+        expected.extend(ip(link).octets());
+        expected.extend(ip(source).octets());
+        expected.extend([0, 18, 0, 4]);
+        expected.extend(b"eth1");
+        expected.extend([0, 9, (len >> 8) as u8, len as u8]);
+        expected.extend(&msg);
+        assert_eq!(forward, expected);
+    }
+    assert!(relayed > 25_000, "{relayed}");
 }
 
 /// T-v6-1, byte for byte
@@ -204,7 +360,7 @@ fn unicast_from_clients() {
                 destination: ip(destination),
                 ..from(3, DOWNSTREAM)
             };
-            forward_request(&msg, &meta, &client, &host()).map(|_| ())
+            forward_request(&msg, &meta, &client, &host(), unused).map(|_| ())
         };
         let by_multicast = to("ff02::1:2");
         for unicast in ["fe80::1", LINK_1, "2001:db8::2"] {
@@ -543,7 +699,7 @@ fn mutated_messages() {
                 _ => msg.insert(at, random(&mut state) as u8),
             }
         }
-        if let Ok(relayed) = forward_request(&msg, &from(3, DOWNSTREAM), &client, &host) {
+        if let Ok(relayed) = forward_request(&msg, &from(3, DOWNSTREAM), &client, &host, unused) {
             requests += 1;
             assert!(relayed.ends_with(&msg));
             assert!(relayed[1] <= HOP_COUNT_LIMIT);

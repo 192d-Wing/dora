@@ -224,6 +224,36 @@
                             "interface_id": {
                                 "description": "Interface-Id option, 1 to 128 bytes, different for each interface (default: `name`)",
                                 "$ref": "#/definitions/identifier"
+                            },
+                            "remote_id": {
+                                "description": "Remote-ID option (37), different for each interface (default: not sent)",
+                                "type": ["object", "null"],
+                                "required": ["enterprise", "id"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "enterprise": {
+                                        "description": "enterprise number that IANA assigned to the organization that defines `id`",
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 4294967294
+                                    },
+                                    "id": {
+                                        "description": "1 to 128 bytes; together with `enterprise` globally unique",
+                                        "allOf": [
+                                            { "$ref": "#/definitions/identifier" },
+                                            { "not": { "type": "null" } }
+                                        ]
+                                    }
+                                }
+                            },
+                            "subscriber_id": {
+                                "description": "Subscriber-ID option (38), 1 to 128 bytes (default: not sent)",
+                                "$ref": "#/definitions/identifier"
+                            },
+                            "client_link_layer_address": {
+                                "description": "tell the servers the Ethernet address of the client (option 79); needs CAP_NET_RAW",
+                                "type": "boolean",
+                                "default": true
                             }
                         }
                     }

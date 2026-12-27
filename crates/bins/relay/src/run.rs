@@ -12,16 +12,17 @@ use relay_agent::{
     config::{ClientReply, V4, V6, wire},
     iface::{self, Interface},
     socket::{BUFFER_SIZE, DhcpSocket, PacketSocket, Sockets, needed_wmem_max},
-    socket_v6::SocketsV6,
+    socket_v6::{ControlBuffer, SocketsV6},
+    tap::{READ_INTERVAL, Taps},
     v6::ALL_DHCP_SERVERS,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
     task::JoinSet,
-    time::{self, MissedTickBehavior},
+    time::{self, Interval, MissedTickBehavior},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// How often the interfaces and their addresses are read again, and an unusable socket
@@ -242,13 +243,27 @@ impl Service for ServiceV4 {
 
 struct ServiceV6 {
     config: V6,
+    taps: Taps,
+    tap_timer: Interval,
     sockets: Option<SocketsV6>,
+    control: ControlBuffer,
     relay: RelayV6,
 }
 
 impl ServiceV6 {
     fn new(config: V6, interfaces: &[Interface]) -> Result<Self> {
         let relay = RelayV6::new(config.clone(), interfaces, Instant::now());
+        // before the first message can arrive, so that its frame isn't missed
+        let mut taps = Taps::default();
+        taps.update(&relay.link_layer_links(), Instant::now())
+            .with_context(|| {
+                format!(
+                    "client_interfaces[].v6.client_link_layer_address: `true`, the default, needs a \
+                     packet socket on each client interface, and with it CAP_NET_RAW, and a limit of \
+                     open files above {}; `false` works without",
+                    config.client_interfaces.len().saturating_mul(2)
+                )
+            })?;
         let (sockets, complete) = open_sockets_v6(&config, &relay)?;
         ensure!(
             complete,
@@ -256,8 +271,13 @@ impl ServiceV6 {
              open files above their number is needed, for many interfaces a higher \
              net.core.optmem_max, and before Linux 5.7 CAP_NET_RAW"
         );
+        let mut tap_timer = time::interval(READ_INTERVAL);
+        tap_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Self {
             sockets: Some(sockets),
+            control: ControlBuffer::default(),
+            taps,
+            tap_timer,
             relay,
             config,
         })
@@ -293,15 +313,30 @@ impl Service for ServiceV6 {
         let Some(sockets) = &self.sockets else {
             return std::future::pending().await;
         };
-        let (len, meta) = sockets.recv(buf).await?;
+        let received = tokio::select! {
+            received = sockets.recv(buf, &mut self.control) => received,
+            _ = self.tap_timer.tick(), if !self.taps.is_empty() => {
+                self.taps.read(Instant::now());
+                return Ok(());
+            }
+        };
+        let (len, meta) = received?;
         if let Some(message) = buf.get(..len) {
-            self.relay.handle(message, &meta, Instant::now(), sockets);
+            let now = Instant::now();
+            self.relay
+                .handle(message, &meta, now, sockets, &mut self.taps);
         }
         Ok(())
     }
 
     fn update_interfaces(&mut self, interfaces: &[Interface]) -> Result<()> {
         self.relay.update_interfaces(interfaces);
+        // Before the groups, as at the start. It has logged which link has no tap, once. This
+        // runs again after `INTERFACE_INTERVAL`; until then, option 79 is missing there.
+        let links = self.relay.link_layer_links();
+        if let Err(err) = self.taps.update(&links, Instant::now()) {
+            debug!(%err, "still can't see all link-layer addresses");
+        }
         if let Some(sockets) = &mut self.sockets {
             // Both return whether every link is served. If not, they have logged which, and
             // this runs again after `INTERFACE_INTERVAL`.

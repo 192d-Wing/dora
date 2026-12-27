@@ -17,8 +17,8 @@ use std::{
 use common::{
     env::DhcpServerEnv,
     relay::{
-        NETNS, RelayProcess, Unprivileged, as_root, eventually, in_netns, largest_buffers, output,
-        run_relay, within_netns,
+        NETNS, RelayProcess, Unprivileged, as_root, eventually, in_netns, largest_buffers, mac_in,
+        output, run_relay, within_netns,
     },
     relay_v6::{
         CLIENTS, Datagram, ENDS, LINK_1, LINK_2, LinksV6, NESTED, UPSTREAM, Udp, add_link,
@@ -213,21 +213,22 @@ fn client_lifecycle(srv: &DhcpServerEnv, client: &Client, net: u16) {
     assert!(eventually(|| !leased(&address) && !leased(&delegated)));
 }
 
-/// T-e2e: every exchange of a client, on two links
+/// T-e2e: every exchange of a client, on two links, with all that a server can be told
+/// about it
 fn all_exchanges(embedded: bool) {
     let links = LinksV6::new();
     let name = format!("relay_v6_e2e_{embedded}");
     let srv = DhcpServerEnv::start_v6_with_links(embedded, "relay_v6_server.yaml", &name, || {
         links.connect_servers()
     });
-    let relay = RelayProcess::start("relay_v6.yaml", &name);
+    let relay = RelayProcess::start("relay_v6_identity.yaml", &name);
     for (interface, addr, net) in [("relaycli1", CLIENT_1, 1), ("relaycli2", CLIENT_2, 2)] {
         let client = Client::new(interface, addr, net as u8);
         client_lifecycle(&srv, &client, net);
     }
     let log = relay.stop();
     for name in ["relayc1", "relayc2"] {
-        let counters = format!("interface={name} requests=8 replies=8 send_errors=0");
+        let counters = format!("interface={name} requests=8 replies=8 send_errors=0 dropped=");
         assert!(log.contains(&counters), "{counters:?} not in\n{log}");
     }
 }
@@ -1170,7 +1171,8 @@ fn a_tentative_address() {
 }
 
 /// What each combination of protocols needs, as a user without other rights: DHCPv6 only
-/// CAP_NET_BIND_SERVICE, also beside DHCPv4. Then DHCPv6 is really relayed.
+/// CAP_NET_BIND_SERVICE, also beside DHCPv4, but for option 79, the default, CAP_NET_RAW
+/// too. Then DHCPv6 is really relayed.
 #[test]
 fn capabilities_v6() {
     if !as_root("capabilities_v6") {
@@ -1191,6 +1193,7 @@ fn capabilities_v6() {
     for (config, needed, refused) in [
         ("relay_v6.yaml", bind, &["", "net_raw", "net_admin"][..]),
         ("relay_both_broadcast.yaml", bind, &["", "net_raw"]),
+        ("relay_v6_defaults.yaml", both, &["net_raw", bind]),
         ("relay_both_unicast.yaml", both, &["", "net_raw", bind]),
     ] {
         let user = Unprivileged::new(config);
@@ -1204,6 +1207,10 @@ fn capabilities_v6() {
             };
             assert!(out.contains(missing), "{config} {capabilities}: {out}");
             assert!(!out.contains("dora-relay started"), "{out}");
+            if config == "relay_v6_defaults.yaml" && *capabilities == bind {
+                let key = "client_interfaces[].v6.client_link_layer_address: ";
+                assert!(out.contains(key), "{out}");
+            }
         }
         let mut check = user.command("");
         check.arg("--check");
@@ -1217,7 +1224,12 @@ fn capabilities_v6() {
         assert_eq!(relay.proc_status("CapEff"), format!("{bits:016x}"));
         client.send(CLIENT_1, CLIENTS, 547, ODD);
         let request = servers.receive(WAIT, |_| true).expect("the request");
-        let expected = relay_message(12, 0, LINK_1, CLIENT_1, b"relayc1", ODD);
+        let mut expected = relay_message(12, 0, LINK_1, CLIENT_1, b"relayc1", ODD);
+        if needed == both {
+            let address = [&[0, 1][..], &mac_in(ENDS, "relaycli1")].concat();
+            let before = expected.len() - 4 - ODD.len();
+            expected.splice(before..before, option(79, &address));
+        }
         assert_eq!(request.payload, expected);
         let reply = relay_message(13, 0, LINK_1, CLIENT_1, b"relayc1", ODD);
         servers.send("2001:db8::1", UPSTREAM, 547, &reply);

@@ -1,5 +1,5 @@
 # For tests/relay_v6.rs: which rights both protocols need, with DHCPv4 replies by
-# broadcast
+# broadcast and without option 79
 upstream_interfaces: [relayup]
 v4:
     servers:
@@ -11,4 +11,4 @@ v6:
 client_interfaces:
     - name: relayc1
       v4: {}
-      v6: {}
+      v6: { client_link_layer_address: false }

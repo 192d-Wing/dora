@@ -16,16 +16,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counters. Add a `v6` section, and `v6: {}` to each client interface: see
   [docs/relay.md](docs/relay.md) and `relay-example.yaml`.
 
+  It tells the servers the hardware address of the client (option 79), and if you configure
+  them, a Remote-ID (option 37) and a Subscriber-ID (option 38) for each client interface.
+  They are only added to messages that come directly from a client, and not to Leasequery
+  and Reconfigure-request.
+
   **It installs no routes for delegated prefixes.** Something else has to route them to
-  the clients. It doesn't add the options 37 (Remote-ID), 38 (Subscriber-ID) and 79
-  (hardware address of the client) yet.
+  the clients.
 
   Before you use it for DHCPv6:
   - It can't run on the same host as a DHCPv6 server, such as `dora-v6` or
     `dora-embedded`, because both need UDP port 547.
-  - It needs `CAP_NET_BIND_SERVICE`, and before Linux 5.7 `CAP_NET_RAW` too. It doesn't
-    need root. Run it as a user of its own, and allow it more open files than there are
-    client interfaces.
+  - It needs `CAP_NET_BIND_SERVICE`, and for option 79 `CAP_NET_RAW`. Without that it
+    doesn't start, unless you set `client_link_layer_address: false` in the `v6` section of
+    every client interface. Before Linux 5.7 it always needs both. It doesn't need root.
+  - Run it as a user of its own, and allow it more than twice as many open files as there
+    are client interfaces.
+  - The hardware address in option 79 is what the client's Ethernet frame says. Every host
+    can choose it, and can cause the option to be missing, for itself and for others on its
+    link. So servers must take neither the address nor its absence as proof of who a client
+    is. It is also personal data: switch it off if the servers shouldn't get it.
+  - Option 79 is always missing if a message arrives in fragments or with IPv6 extension
+    headers, or if the interface isn't Ethernet. It is missing from most messages of a link
+    that has more than about 2000 a second. `option_79_omitted` counts that.
   - Each client interface needs a global or unique local address, by which the server
     selects the network. If it has several, choose one with `link_address`.
   - Without `v6.servers`, `v6.reply_from` is required: it lists the addresses that servers
@@ -73,8 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   What you have to do:
   - Write the config to `/etc/dora-relay/relay.yaml`, writable only by root but readable by
     everybody (`chmod 644`), since the relay agent has another user. It holds no secrets.
-  - Remove `CAP_NET_RAW` if you relay only DHCPv6 on Linux 5.7 or later, or have
-    `client_reply: broadcast`.
+  - `CAP_NET_RAW` is needed with the defaults of both protocols. You can remove it if
+    DHCPv4, where you relay it, has `client_reply: broadcast`, and DHCPv6 has
+    `client_link_layer_address: false` on every client interface and Linux 5.7 or later.
   - Container: start it with `--net=host`, not rootless, and with the capabilities listed in
     [docs/docker.md](docs/docker.md#the-relay-agent-image). Three of them are only for
     giving up root. If that fails, the container stops with an error.
@@ -107,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leases in the range. dora used to read all of them if none had expired, which limited
   how many new clients a large range could serve. This affected DHCPv4 and DHCPv6, on
   PostgreSQL and in `dora-embedded`.
+- `dora-relay` accepts interfaces without a hardware address, such as `tun`. It used to exit
+  with the error that the interface doesn't exist.
 
 ### Upgrading from 0.14.0
 

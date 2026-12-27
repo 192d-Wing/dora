@@ -11,6 +11,7 @@ use crate::{
     config::{ClientV6, V6},
     counters::DropReason,
     iface::{HostAddressesV6, is_global_v6, is_unicast_v6},
+    link_layer::Mac,
 };
 
 /// where servers and relay agents listen (RFC 9915 §7.2)
@@ -54,14 +55,23 @@ const RELEASE: u8 = 8;
 const DECLINE: u8 = 9;
 const RECONFIGURE: u8 = 10;
 const INFORMATION_REQUEST: u8 = 11;
-const RELAY_FORW: u8 = 12;
+pub(crate) const RELAY_FORW: u8 = 12;
 const RELAY_REPL: u8 = 13;
 const LEASEQUERY: u8 = 14;
 const LEASEQUERY_REPLY: u8 = 15;
+const RECONFIGURE_REQUEST: u8 = 18;
 const RECONFIGURE_REPLY: u8 = 19;
 
 const OPTION_RELAY_MSG: u16 = 9;
 const OPTION_INTERFACE_ID: u16 = 18;
+/// RFC 4649 §3
+const OPTION_REMOTE_ID: u16 = 37;
+/// RFC 4580 §2
+const OPTION_SUBSCRIBER_ID: u16 = 38;
+/// RFC 6939 §4
+const OPTION_CLIENT_LINKLAYER_ADDR: u16 = 79;
+/// Ethernet in the registry of hardware types that RFC 826 began
+const HARDWARE_ETHERNET: u16 = 1;
 
 /// How a message arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +82,8 @@ pub struct RxMeta {
     pub destination: Ipv6Addr,
     /// the message didn't fit into the buffer
     pub truncated: bool,
+    /// it had an IPv6 extension header, or came in fragments
+    pub extended: bool,
 }
 
 /// What a Relay-reply is for.
@@ -89,24 +101,17 @@ fn is_peer(addr: Ipv6Addr, client: &ClientV6, host: &HostAddressesV6) -> bool {
     is_unicast_v6(addr) && !host.contains(addr, &client.name)
 }
 
-/// The Relay-forward message for what arrived on the link of `client` (RFC 9915
-/// §19.1).
+/// `hop-count` and `link-address` for what arrived on the link of `client`, if it may be
+/// relayed.
 ///
 /// A type that isn't known is relayed (RFC 7283 §4). Some that are known are not, because
 /// the RFC that defines them says so.
-pub fn forward_request(
+fn header_fields(
     message: &[u8],
     meta: &RxMeta,
     client: &ClientV6,
-    host: &HostAddressesV6,
-) -> Result<Vec<u8>, DropReason> {
-    if message.len() < CLIENT_HEADER {
-        return Err(DropReason::TooShort);
-    }
-    if !is_peer(meta.source, client, host) {
-        return Err(DropReason::BadSource);
-    }
-    let (hop_count, link_address) = match message.first() {
+) -> Result<(u8, Ipv6Addr), DropReason> {
+    let fields = match message.first() {
         // What only servers send comes from none here, or from a rogue one. "Servers and
         // relay agents MUST discard any received" Advertise, Reply and Reconfigure (RFC
         // 9915 §16.3, §16.10, §16.11) and LEASEQUERY-REPLY (RFC 5007 §4.2.2). A
@@ -156,8 +161,69 @@ pub fn forward_request(
         // RFC 9915 §19.1.1
         _ => (0, client.link_address),
     };
+    Ok(fields)
+}
 
-    let len = RELAY_HEADER + 4 + client.interface_id.len() + 4 + message.len();
+/// The Relay-forward message for what arrived on the link of `client` (RFC 9915
+/// §19.1).
+///
+/// `link_layer` finds the link-layer address that the message came from. It is only asked
+/// if that is needed.
+pub fn forward_request(
+    message: &[u8],
+    meta: &RxMeta,
+    client: &ClientV6,
+    host: &HostAddressesV6,
+    link_layer: impl FnOnce() -> Option<Mac>,
+) -> Result<Vec<u8>, DropReason> {
+    if message.len() < CLIENT_HEADER {
+        return Err(DropReason::TooShort);
+    }
+    if !is_peer(meta.source, client, host) {
+        return Err(DropReason::BadSource);
+    }
+    let (hop_count, link_address) = header_fields(message, meta, client)?;
+
+    // Always, so that the way back doesn't depend on link-address, which can be 0 (RFC
+    // 9915 §19.1.1, §21.18)
+    let mut options = vec![(OPTION_INTERFACE_ID, &client.interface_id[..])];
+    let client_address;
+    // What follows is about the client, which is known only to the relay agent next to it. A
+    // Leasequery comes from who asks about clients (RFC 5007), and a Reconfigure-Request from
+    // a relay agent (RFC 6977), so it would be about the wrong one.
+    if !matches!(
+        message.first(),
+        Some(&(RELAY_FORW | LEASEQUERY | RECONFIGURE_REQUEST))
+    ) {
+        // RFC 4649 §4
+        options.extend(
+            client
+                .remote_id
+                .iter()
+                .map(|id| (OPTION_REMOTE_ID, &id[..])),
+        );
+        // RFC 4580 §3
+        let subscriber_id = client.subscriber_id.iter();
+        options.extend(subscriber_id.map(|id| (OPTION_SUBSCRIBER_ID, &id[..])));
+        // What a router forwarded has the link-layer address of the router. These two it
+        // doesn't forward (RFC 4291 §2.5.6, §2.7). Not only link-local sources: that of an
+        // ADDR-REG-INFORM is the address to register, and relay agents "MUST include the
+        // client's link-layer address" there too (RFC 9686 §4.2.1).
+        let on_link = meta.source.is_unicast_link_local() || meta.destination.is_multicast();
+        if client.client_link_layer_address
+            && on_link
+            && let Some(mac) = link_layer()
+        {
+            client_address = [&HARDWARE_ETHERNET.to_be_bytes()[..], &mac].concat();
+            // "The relay SHOULD insert a Client Link-Layer Address option" (RFC 9915
+            // §19.1.1)
+            options.push((OPTION_CLIENT_LINKLAYER_ADDR, &client_address));
+        }
+    }
+    options.push((OPTION_RELAY_MSG, message));
+
+    let options_len = options.iter().map(|(_, data)| data.len().saturating_add(4));
+    let len = options_len.fold(RELAY_HEADER, usize::saturating_add);
     if len > MAX_MESSAGE {
         return Err(DropReason::TooLarge);
     }
@@ -165,11 +231,9 @@ pub fn forward_request(
     relayed.extend([RELAY_FORW, hop_count]);
     relayed.extend(link_address.octets());
     relayed.extend(meta.source.octets());
-    // Always, so that the way back doesn't depend on link-address, which can be 0 (RFC
-    // 9915 §19.1.1, §21.18)
-    push_option(&mut relayed, OPTION_INTERFACE_ID, &client.interface_id)?;
-    // TODO(gap): the Client Link-Layer Address option, a SHOULD in RFC 9915 §19.1.1
-    push_option(&mut relayed, OPTION_RELAY_MSG, message)?;
+    for (code, data) in options {
+        push_option(&mut relayed, code, data)?;
+    }
     Ok(relayed)
 }
 

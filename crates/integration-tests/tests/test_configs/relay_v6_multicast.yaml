@@ -5,4 +5,4 @@ v6:
     reply_from: [fe80::/64, 2001:db8::/64]
 client_interfaces:
     - name: relayc1
-      v6: {}
+      v6: { client_link_layer_address: false }

@@ -25,24 +25,27 @@ Restart=on-failure
 RestartSec=5
 # No colours in the journal.
 Environment=NO_COLOR=1
-# DHCPv6 needs a socket for each client interface; there can be 1024.
+# DHCPv6 needs two sockets for each client interface; there can be 1024.
 LimitNOFILE=4096
 # It has one thread, and no other processes.
 TasksMax=8
 # With 1024 client interfaces, the buffers of their sockets can hold about 230 MB in all,
-# at the usual net.core.wmem_default. Raise this together with that.
+# at the usual net.core.wmem_default. Raise this together with that. Option 79 of DHCPv6 can
+# take about 270 MB more, if all these links are flooded. Together that is close to this
+# limit, and the kernel may count another 256 MiB. So with several hundred interfaces or
+# more, set 1G, unless option 79 is off.
 MemoryMax=512M
 
 # A user that no other process has, so none can join UDP port 547.
 DynamicUser=yes
-# CAP_NET_RAW is only for DHCPv4 with `client_reply: unicast`, the default. Remove it from
-# both lines for DHCPv6 alone (before Linux 5.7 that needs it too), or with
-# `client_reply: broadcast`.
+# CAP_NET_RAW is for two defaults: `client_reply: unicast` for DHCPv4 and
+# `client_link_layer_address: true` for DHCPv6. Remove it from both lines if no protocol
+# that you relay uses its default (before Linux 5.7, DHCPv6 always needs it).
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=yes
 
-# AF_PACKET is for the same replies as CAP_NET_RAW, AF_NETLINK for reading the interfaces.
+# AF_PACKET is for the same two as CAP_NET_RAW, AF_NETLINK for reading the interfaces.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_PACKET AF_NETLINK
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources

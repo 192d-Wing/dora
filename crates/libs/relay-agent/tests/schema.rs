@@ -86,6 +86,12 @@ fn example_shows_the_defaults() {
             ..full.v4.unwrap()
         }
     );
+    let shown = full.client_interfaces[0].v6.as_ref().unwrap();
+    let default = full.client_interfaces[1].v6.as_ref().unwrap();
+    assert_eq!(
+        shown.client_link_layer_address,
+        default.client_link_layer_address
+    );
     // off by default, so an interface of its own shows it
     let off = full.client_interfaces[1].v4.as_ref().unwrap();
     assert!(off.option_82.is_none() && !off.link_selection && !off.server_id_override);
@@ -95,6 +101,7 @@ fn example_shows_the_defaults() {
     assert_eq!(relay_flags, defaults.relay_flags);
 }
 
+const REMOTE_ID: &str = "/client_interfaces/0/v6/remote_id";
 const OPTION_82: &str = "/client_interfaces/2/v4/option_82";
 
 /// Whether schema and types agree about documents that differ from a valid one in
@@ -150,12 +157,25 @@ fn schema_and_types_agree() {
         ("/client_interfaces/0", "v6", "null", false),
         ("/client_interfaces/0", "v6", "{}", true),
         ("/client_interfaces/0/v6", "link_address", "null", true),
-        ("/client_interfaces/0/v6", "remote_id", "null", false),
-        ("/client_interfaces/0/v6", "subscriber_id", "null", false),
+        ("/client_interfaces/0/v6", "remote_id", "null", true),
+        ("/client_interfaces/0/v6", "remote_id", "\"a\"", false),
+        (REMOTE_ID, "id", "{\"hex\": \"00\"}", true),
+        (REMOTE_ID, "id", "null", false),
+        (REMOTE_ID, "enterprise", "4294967296", false),
+        (REMOTE_ID, "enterprise", "null", false),
+        (REMOTE_ID, "other", "null", false),
+        ("/client_interfaces/0/v6", "subscriber_id", "null", true),
+        ("/client_interfaces/0/v6", "subscriber_id", "7", false),
         (
             "/client_interfaces/0/v6",
             "client_link_layer_address",
-            "true",
+            "false",
+            true,
+        ),
+        (
+            "/client_interfaces/0/v6",
+            "client_link_layer_address",
+            "null",
             false,
         ),
         ("/client_interfaces/0/v6", "interface_id", "null", true),
@@ -254,6 +274,17 @@ fn schema_and_validation_agree() {
         (v6.into(), "v6: {interface_id: ''}", false),
         (v6.into(), "v6: {interface_id: {hex: ''}}", false),
         (v6.into(), "v6: {interface_id: {hex: abc}}", false),
+        (v6.into(), "v6: {remote_id: {enterprise: 0, id: a}}", false),
+        (v6.into(), "v6: {remote_id: {enterprise: 1, id: ''}}", false),
+        (v6.into(), "v6: {remote_id: {enterprise: 1, id: a}}", true),
+        (v6.into(), "v6: {remote_id: {enterprise: 1}}", false),
+        (
+            v6.into(),
+            "v6: {remote_id: {enterprise: 4294967295, id: a}}",
+            false,
+        ),
+        (v6.into(), "v6: {subscriber_id: ''}", false),
+        (v6.into(), "v6: {subscriber_id: s}", true),
         (v4.into(), "v4: {option_82: {}}", true),
         (v4.into(), "v4: {server_id_override: true}", false),
         (v4.into(), "v4: {link_selection: true}", false),

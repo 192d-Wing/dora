@@ -140,9 +140,15 @@ fn parse_mac(link: &str) -> [u8; 6] {
     bytes.try_into().unwrap()
 }
 
+/// The link-layer address of an interface in a namespace.
+pub fn mac_in(netns: &str, name: &str) -> [u8; 6] {
+    let show = format!("ip netns exec {netns} ip -br link show dev {name}");
+    parse_mac(&run_cmd(&show))
+}
+
 /// The link-layer address of an interface in the relay's namespace.
 pub fn mac_in_netns(name: &str) -> [u8; 6] {
-    parse_mac(&in_netns(&format!("ip -br link show dev {name}")))
+    mac_in(NETNS, name)
 }
 
 /// A running `dora-relay`, killed on drop.
@@ -581,8 +587,12 @@ impl Port {
     }
 
     pub fn send(&self, packet: &Packet) {
-        let frame = packet.frame(self.mac);
-        let sent = nix::sys::socket::send(self.fd.as_raw_fd(), &frame, MsgFlags::empty());
+        self.send_frame(&packet.frame(self.mac));
+    }
+
+    /// A finished frame, whatever is in it.
+    pub fn send_frame(&self, frame: &[u8]) {
+        let sent = nix::sys::socket::send(self.fd.as_raw_fd(), frame, MsgFlags::empty());
         assert_eq!(sent, Ok(frame.len()));
     }
 

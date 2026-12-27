@@ -197,13 +197,29 @@ pub mod wire {
         pub link_address: Option<Ipv6Addr>,
         /// Default: the name of the interface.
         pub interface_id: Option<Identifier>,
+        /// Identifies who is at the other end of the link (RFC 4649). Default: none.
+        pub remote_id: Option<RemoteId>,
+        /// Identifies the subscriber (RFC 4580). Default: none.
+        pub subscriber_id: Option<Identifier>,
+        /// Tell the servers the link-layer address of the client (RFC 6939); needs
+        /// `CAP_NET_RAW`.
+        #[serde(default = "default_client_link_layer_address")]
+        pub client_link_layer_address: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RemoteId {
+        /// Number that IANA assigned to whoever defines what `id` is.
+        pub enterprise: u32,
+        pub id: Identifier,
     }
 
     /// An identifier that is sent to the servers.
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(
         untagged,
-        expecting = "expected an identifier (`interface_id`, `remote_id`) to be a string, or {hex: \"0102\"}"
+        expecting = "expected an identifier (`interface_id`, `remote_id`, `subscriber_id`) to be a string, or {hex: \"0102\"}"
     )]
     pub enum Identifier {
         Text(String),
@@ -226,6 +242,11 @@ pub mod wire {
     }
 
     fn default_relay_flags() -> bool {
+        true
+    }
+
+    // "SHOULD" (RFC 9915 §19.1.1)
+    fn default_client_link_layer_address() -> bool {
         true
     }
 }
@@ -309,6 +330,11 @@ pub struct ClientV6 {
     /// Identifies this interface to us in the server's reply, and is the same after a
     /// restart (RFC 9915 §21.18).
     pub interface_id: Vec<u8>,
+    /// The data of option 37: enterprise number and remote-id. No other interface has the
+    /// same.
+    pub remote_id: Option<Vec<u8>>,
+    pub subscriber_id: Option<Vec<u8>>,
+    pub client_link_layer_address: bool,
 }
 
 const MAX_UPSTREAM_INTERFACES: usize = 8;
@@ -376,6 +402,7 @@ impl Config {
                 &v6.upstream_interfaces,
                 interfaces,
             );
+            warn_link_layer(&mut warnings, v6, interfaces);
             // "must have an address of sufficient scope to be reachable by the servers"
             // (RFC 9915 §7.1). The kernel takes one of the outgoing interface.
             let upstream = v6.upstream_interfaces.iter();
@@ -439,6 +466,21 @@ fn warn_elsewhere(
                 "{key}: {kind} {value} is on the link of {name:?}, which is not an upstream \
                  interface; replies from there are dropped, unless a more specific route goes \
                  through an upstream interface"
+            ));
+        }
+    }
+}
+
+/// The part of [`Config::warnings`] about option 79.
+fn warn_link_layer(warnings: &mut Vec<String>, v6: &V6, interfaces: &[Interface]) {
+    let clients = v6.client_interfaces.iter();
+    for client in clients.filter(|client| client.client_link_layer_address) {
+        let mut ifaces = interfaces.iter().filter(|iface| iface.name == client.name);
+        if ifaces.any(|iface| !iface.ethernet) {
+            warnings.push(format!(
+                "client_link_layer_address on {}: the interface isn't Ethernet, so option 79 is \
+                 not sent",
+                client.name
             ));
         }
     }
@@ -618,9 +660,14 @@ impl wire::ClientInterface {
                 return invalid(format!("{key}.v6"), "needs `v6` with the servers");
             };
             let key = format!("{key}.v6");
+            let subscriber_id = wire.subscriber_id;
+            let subscriber_id = subscriber_id.map(|id| id.bytes(&format!("{key}.subscriber_id")));
             v6.client_interfaces.push(ClientV6 {
                 link_address: v6.link_address(&key, wire.link_address, iface)?,
                 interface_id: v6.interface_id(&key, wire.interface_id, &self.name)?,
+                remote_id: v6.remote_id(&key, wire.remote_id)?,
+                subscriber_id: subscriber_id.transpose()?,
+                client_link_layer_address: wire.client_link_layer_address,
                 name: self.name,
                 downstream_relays: self.downstream_relays,
                 rate_limit: self.rate_limit,
@@ -809,6 +856,32 @@ impl V6 {
             return invalid(key, format!("is the same as that of {:?}", other.name));
         }
         Ok(interface_id)
+    }
+
+    /// The data of option 37, if none of the interfaces before has the same: "the octet
+    /// sequence of enterprise-number followed by remote-id must be globally unique" (RFC
+    /// 4649 §3).
+    fn remote_id(
+        &self,
+        key: &str,
+        configured: Option<wire::RemoteId>,
+    ) -> Result<Option<Vec<u8>>, ConfigError> {
+        let Some(wire::RemoteId { enterprise, id }) = configured else {
+            return Ok(None);
+        };
+        let key = format!("{key}.remote_id");
+        // the first and the last number are reserved (RFC 9371 §3)
+        if matches!(enterprise, 0 | u32::MAX) {
+            let reason = "must be a number that IANA assigned to an organization";
+            return invalid(format!("{key}.enterprise"), reason);
+        }
+        let id = id.bytes(&format!("{key}.id"))?;
+        let remote_id = Some([&enterprise.to_be_bytes()[..], &id].concat());
+        let mut others = self.client_interfaces.iter();
+        if let Some(other) = others.find(|c| c.remote_id == remote_id) {
+            return invalid(key, format!("is the same as that of {:?}", other.name));
+        }
+        Ok(remote_id)
     }
 }
 
@@ -1741,6 +1814,9 @@ client_interfaces:
                         rate_limit: 1000,
                         link_address: "2001:db8:1::1".parse().unwrap(),
                         interface_id: b"eth1".to_vec(),
+                        remote_id: None,
+                        subscriber_id: None,
+                        client_link_layer_address: true,
                     }],
                 }),
             }
@@ -1907,10 +1983,7 @@ client_interfaces:
         }
         for id in ["5", "[1]", "{hex: 12}", "{hex: '12', text: a}", "{}"] {
             let err = refused_v6("v6: {}", &format!("v6: {{interface_id: {id}}}"));
-            assert!(
-                err.contains("`interface_id`, `remote_id`) to be a string"),
-                "{err}"
-            );
+            assert!(err.contains("`subscriber_id`) to be a string"), "{err}");
         }
         let id = |id: &str| {
             let yaml = MINIMAL_V6.replace("v6: {}", &format!("v6: {{interface_id: {id}}}"));
@@ -1929,6 +2002,99 @@ client_interfaces:
             "{err}"
         );
         assert!(err.contains("same as that of \"eth1\""), "{err}");
+    }
+
+    #[test]
+    fn identity_options() {
+        let client = |v6: &str| {
+            let yaml = MINIMAL_V6.replace("v6: {}", &format!("v6: {{{v6}}}"));
+            parse(&yaml)
+                .unwrap()
+                .v6
+                .unwrap()
+                .client_interfaces
+                .remove(0)
+        };
+        let default = client("");
+        assert_eq!((&default.remote_id, &default.subscriber_id), (&None, &None));
+        assert!(default.client_link_layer_address);
+        assert_eq!(client("remote_id: null, subscriber_id: null"), default);
+        let all = client(
+            "remote_id: {enterprise: 32473, id: port 7}, subscriber_id: {hex: '00'}, \
+             client_link_layer_address: false",
+        );
+        let remote_id = [&[0, 0, 0x7e, 0xd9][..], b"port 7"].concat();
+        assert_eq!(all.remote_id, Some(remote_id));
+        assert_eq!(all.subscriber_id, Some(vec![0]));
+        assert!(!all.client_link_layer_address);
+        client("remote_id: {enterprise: 1, id: a}");
+        client("remote_id: {enterprise: 4294967294, id: a}");
+    }
+
+    #[test]
+    fn identity_options_refused() {
+        let long = "x".repeat(129);
+        let too_long = format!("remote_id: {{enterprise: 1, id: {long}}}");
+        for (v6, key) in [
+            ("remote_id: {enterprise: 0, id: a}", "remote_id.enterprise"),
+            (
+                "remote_id: {enterprise: 4294967295, id: a}",
+                "remote_id.enterprise",
+            ),
+            ("remote_id: {enterprise: 1, id: ''}", "remote_id.id"),
+            ("remote_id: {enterprise: 1, id: {hex: abc}}", "remote_id.id"),
+            (&too_long, "remote_id.id"),
+            ("subscriber_id: ''", "subscriber_id"),
+            ("subscriber_id: {hex: ''}", "subscriber_id"),
+        ] {
+            let err = refused_v6("v6: {}", &format!("v6: {{{v6}}}"));
+            let start = format!("client_interfaces[0].v6.{key}: ");
+            assert!(err.starts_with(&start), "{err}");
+        }
+        for v6 in [
+            "remote_id: a",
+            "remote_id: {id: a}",
+            "remote_id: {enterprise: 1}",
+            "remote_id: {enterprise: 4294967296, id: a}",
+            "remote_id: {enterprise: -1, id: a}",
+            "subscriber_id: 7",
+            "client_link_layer_address: null",
+        ] {
+            refused_v6("v6: {}", &format!("v6: {{{v6}}}"));
+        }
+        // Remote-IDs have to be unique. A subscriber can be on two links.
+        let two = |second: &str| {
+            format!(
+                "v6: {{remote_id: {{enterprise: 9, id: a}}, subscriber_id: s}}\n  - name: eth2\n    \
+                 v6: {{link_address: 'fd00:2::1', subscriber_id: s, remote_id: {second}}}"
+            )
+        };
+        let err = refused_v6("v6: {}", &two("{enterprise: 9, id: {hex: '61'}}"));
+        assert!(
+            err.starts_with("client_interfaces[1].v6.remote_id: "),
+            "{err}"
+        );
+        assert!(err.contains("same as that of \"eth1\""), "{err}");
+        for other in ["{enterprise: 8, id: a}", "{enterprise: 9, id: b}", "null"] {
+            parse(&MINIMAL_V6.replace("v6: {}", &two(other))).unwrap();
+        }
+    }
+
+    /// Only Ethernet has the addresses that are sent.
+    #[test]
+    fn link_layer_warning() {
+        let mut host = host();
+        for iface in &mut host {
+            iface.ethernet = iface.name != "eth1";
+        }
+        let found = parse(MINIMAL_V6).unwrap().warnings(&host);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("client_link_layer_address on eth1: "),
+            "{found:?}"
+        );
+        let off = MINIMAL_V6.replace("v6: {}", "v6: {client_link_layer_address: false}");
+        assert_eq!(parse(&off).unwrap().warnings(&host), Vec::<String>::new());
     }
 
     #[test]

@@ -76,6 +76,18 @@ client_interfaces:
       # their config. A string, or bytes as `{hex: "0102ff"}`. By default the name of the
       # interface.
       interface_id: eth1
+      # Remote-ID option (37): who is at the other end of this link. `enterprise` is the
+      # number that IANA assigned to your organization, `id` a string or bytes. Together
+      # they must be globally unique. Not sent by default.
+      remote_id:
+        enterprise: 32473
+        id: relay-7.example.com/eth1
+      # Subscriber-ID option (38): a string or bytes that mean something to your servers.
+      # Not sent by default.
+      subscriber_id: customer-1024
+      # true: tell the servers the Ethernet address of the client (option 79). That needs
+      # CAP_NET_RAW; without it, `true` is an error at the start.
+      client_link_layer_address: true
   - name: eth2
     v4: {}
     v6: {}

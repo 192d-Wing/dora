@@ -445,9 +445,7 @@ Deviations:
 
 ### DHCPv6 relay
 
-RFC 9915 replaces RFC 8415, which the sections about the servers still name. Of the
-options that describe the client's port or the client, the relay agent adds only
-Interface-Id.
+RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 
 | RFC, section | Level | Requirement | Status | Notes |
 | --- | --- | --- | --- | --- |
@@ -467,20 +465,29 @@ Interface-Id.
 | 9915 §19.1, §19.4 | MUST NOT | Change the message that is relayed | ✅ | It is copied as it came, also if it is malformed |
 | 9915 §19.1.1 | — | `hop-count` 0, `peer-address` the source, `link-address` a global or unique local address of the link | ✅ | |
 | 9915 §19.1.1 | MUST | Interface-Id if `link-address` doesn't identify the interface | ✅ | Always sent |
-| 9915 §19.1.1 | SHOULD | Client Link-Layer Address option (79, RFC 6939) | ❌ | Not yet, see below |
+| 9915 §19.1.1 | SHOULD | Client Link-Layer Address option (79, RFC 6939) | 🟡 | By default, unless `client_link_layer_address: false`. Not in every case, see below. The IPsec that RFC 6939 §9 strongly recommends is left to the host |
+| 6939 §4 | MUST | A hardware type assigned by IANA | ✅ | Always 1, Ethernet, with the 6 bytes of the source address. No option on other links |
+| 6939 §5 | MAY | Only for messages from clients | ✅ | None of the options 37, 38 and 79 for Relay-forward, Leasequery and Reconfigure-Request. Unknown types get them |
+| 9686 §4.2.1 | MUST | Option 79 for ADDR-REG-INFORM as for other messages of clients | ✅ | The same conditions, although it comes from the address to be registered |
 | 9915 §21.18 | SHOULD | Interface-Id is the same after a restart | ✅ | As configured, or the name of the interface |
 | 9915 §19.1.2 | — | Relay-forward: discard at a `hop-count` of 8 or more, else add 1; `link-address` 0 if the source is a global or unique local address | 🟡 | Only with `downstream_relays: true`, see below |
 | 9915 §19.2 | MUST | Process each Relay-reply, whatever message is in it | 🟡 | Only valid ones from the servers, see below |
 | 9915 §19.2 | —; MUST NOT | Send the message in it to `peer-address`, on the link that the Interface-Id names, or without one the link of `link-address`; don't change it | 🟡 | On no other link, whatever the routes are. Fails if this host has no route to `peer-address` on that link, see below |
 | 8357 §5.2 | MUST, if implemented | Relay Source Port option (135) | ❌ | Not implemented: downstream relay agents have to send from port 547 |
 | 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
-| 4649, 4580 | may | Remote-ID and Subscriber-ID (options 37 and 38) | ❌ | |
+| 4649 §3, §4 | may | Remote-ID (option 37) | ✅ | `remote_id`, off by default. That it is globally unique is the operator's responsibility; two interfaces can't have the same |
+| 4580 §2, §3 | may | Subscriber-ID (option 38), at least 1 byte | ✅ | `subscriber_id`, off by default |
 | 8987 | MUST | Requirements for relay agents where prefixes are delegated | ❌ | See below |
 
 Deviations:
 
-- **Option 79** isn't sent for now, although §19.1.1 says SHOULD. The server isn't told
-  the hardware address of a client (`TODO(gap)` in `crates/libs/relay-agent/src/v6.rs`).
+- **Option 79 is missing** if the relay agent can't be sure of the address: on links that
+  aren't Ethernet, for messages in fragments or with IPv6 extension headers, for unicast
+  messages to some addresses of this host, if different addresses claim the same message, for
+  a second after a packet socket was opened again, and if frames were lost on the link or there
+  were too many, which any host there can cause. Also for unicast messages from an address
+  that isn't link-local, which can have come through a router. The message is relayed without the option. See
+  [When it is missing](./relay.md#when-it-is-missing).
 - **Delegated prefixes:** IA_PD messages are relayed like all others, but nothing keeps
   track of the prefixes, or installs routes or filters for them. The requirements of RFC
   8987 are not met. Something else has to route delegated prefixes to the clients.

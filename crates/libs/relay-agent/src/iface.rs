@@ -302,19 +302,31 @@ pub fn read_mtu(interfaces: &mut [Interface], names: &[String]) -> std::io::Resu
 /// Read the interfaces and their IPv4 addresses from the kernel.
 #[cfg(target_os = "linux")]
 pub fn interfaces() -> std::io::Result<Vec<Interface>> {
-    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
+    use nix::{
+        ifaddrs::getifaddrs,
+        net::if_::{InterfaceFlags, if_nametoindex},
+    };
 
     let entries: Vec<_> = getifaddrs()?.collect();
-    // every interface has one link-layer entry, which also has its index
+    // Every interface has one entry of its own, with its link-layer address and its index. If
+    // it has no such address, as a tunnel, the entry has none at all.
     let mut interfaces: Vec<Interface> = entries
         .iter()
         .filter_map(|entry| {
-            let link = entry.address.as_ref()?.as_link_addr()?;
+            let link = match &entry.address {
+                Some(address) => Some(address.as_link_addr()?),
+                None => None,
+            };
+            let index = match link {
+                Some(link) => u32::try_from(link.ifindex()).ok()?,
+                // fails if it was removed just now
+                None => if_nametoindex(entry.interface_name.as_str()).ok()?,
+            };
             Some(Interface {
                 name: entry.interface_name.clone(),
-                index: u32::try_from(link.ifindex()).ok()?,
+                index,
                 loopback: entry.flags.contains(InterfaceFlags::IFF_LOOPBACK),
-                ethernet: link.hatype() == libc::ARPHRD_ETHER,
+                ethernet: link.is_some_and(|link| link.hatype() == libc::ARPHRD_ETHER),
                 v4: Vec::new(),
                 v6: Vec::new(),
                 mtu: None,
@@ -360,6 +372,17 @@ mod tests {
         ] {
             assert!(!is_unicast(addr.parse().unwrap()), "{addr}");
         }
+    }
+
+    /// The kernel's list has an entry for each address besides that of the interface.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_interface_once() {
+        let interfaces = interfaces().unwrap();
+        let names: HashSet<_> = interfaces.iter().map(|iface| &iface.name).collect();
+        assert_eq!(names.len(), interfaces.len(), "{interfaces:?}");
+        let lo = interfaces.iter().find(|iface| iface.name == "lo").unwrap();
+        assert!(lo.index > 0 && !lo.ethernet);
     }
 
     #[test]

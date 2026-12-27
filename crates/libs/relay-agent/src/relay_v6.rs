@@ -5,12 +5,13 @@ use std::{
     collections::HashSet, io, net::Ipv6Addr, sync::atomic::Ordering::Relaxed, time::Instant,
 };
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::{ClientV6, V6},
     counters::{DropReason, InterfaceCounters},
     iface::{AddressV6, HostAddressesV6, Interface},
+    link_layer::{Key, Mac, TapLink},
     relay::{Role, State},
     v6::{self, ALL_DHCP_SERVERS, RxMeta},
 };
@@ -42,6 +43,13 @@ pub trait Network {
     fn to_peer(&self, peer: Peer, message: &[u8]) -> io::Result<()>;
 }
 
+/// How the relay agent learns the link-layer address of a client.
+pub trait LinkLayer {
+    /// Where a message came from on the link of the client interface at this position.
+    /// `None` if that isn't certain; relaying never waits for it.
+    fn address(&mut self, client: usize, key: &Key, now: Instant) -> Option<Mac>;
+}
+
 /// What is true of a client interface only while it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
@@ -59,6 +67,17 @@ pub struct RelayV6 {
     /// Where every message from a client goes, and by which interface: 0 is that of the
     /// route, `None` one that is missing. As many as `State::warned_servers`.
     destinations: Vec<(Ipv6Addr, Option<u32>)>,
+    /// For each client interface, what is needed for option 79 if that is configured and
+    /// possible there.
+    link_layer: Vec<Option<TapLink>>,
+}
+
+/// Our link-local address on this interface: always the same one, whatever the order in the
+/// kernel is.
+fn link_local(iface: &Interface) -> Option<Ipv6Addr> {
+    let assigned = iface.v6.iter().filter(|v6| v6.is_assigned());
+    let addresses = assigned.map(AddressV6::addr);
+    addresses.filter(Ipv6Addr::is_unicast_link_local).min()
 }
 
 impl RelayV6 {
@@ -78,6 +97,7 @@ impl RelayV6 {
             config,
             host: HostAddressesV6::default(),
             destinations: Vec::new(),
+            link_layer: Vec::new(),
         };
         relay.update_interfaces(interfaces);
         relay
@@ -92,14 +112,9 @@ impl RelayV6 {
         self.state.update(
             interfaces,
             |i, iface| {
-                let assigned = iface.v6.iter().filter(|v6| v6.is_assigned());
                 iface.has_v6(clients.get(i)?.link_address).then(|| Link {
                     index: iface.index,
-                    // always the same one, whatever the order in the kernel is
-                    link_local: assigned
-                        .map(AddressV6::addr)
-                        .filter(Ipv6Addr::is_unicast_link_local)
-                        .min(),
+                    link_local: link_local(iface),
                 })
             },
             |i, served| {
@@ -118,6 +133,18 @@ impl RelayV6 {
                 }
             },
         );
+        self.link_layer = clients
+            .iter()
+            .map(|client| {
+                let mut ifaces = interfaces.iter();
+                let iface = ifaces.find(|iface| iface.name == client.name)?;
+                let wanted = client.client_link_layer_address && iface.ethernet;
+                wanted.then(|| TapLink {
+                    index: iface.index,
+                    addresses: [Some(client.link_address), link_local(iface)],
+                })
+            })
+            .collect();
         self.destinations = if self.config.servers.is_empty() {
             // The scope of the address is the site, so no route tells on which of the
             // upstream interfaces the servers are (RFC 9915 §7.1).
@@ -146,6 +173,14 @@ impl RelayV6 {
         links
     }
 
+    /// The names of the client interfaces, in the order of the config, with where to listen
+    /// if link-layer addresses are needed there.
+    pub fn link_layer_links(&self) -> Vec<(&str, Option<TapLink>)> {
+        let clients = self.config.client_interfaces.iter();
+        let names = clients.map(|client| client.name.as_str());
+        names.zip(self.link_layer.iter().copied()).collect()
+    }
+
     /// The indexes of the client interfaces that exist, whether they can be served or
     /// not.
     pub fn client_indexes(&self) -> HashSet<u32> {
@@ -154,9 +189,16 @@ impl RelayV6 {
     }
 
     /// Process `message`, and send what follows from it.
-    pub fn handle(&mut self, message: &[u8], meta: &RxMeta, now: Instant, network: &impl Network) {
+    pub fn handle(
+        &mut self,
+        message: &[u8],
+        meta: &RxMeta,
+        now: Instant,
+        network: &impl Network,
+        link_layer: &mut impl LinkLayer,
+    ) {
         let result = match self.state.roles.get(&meta.ifindex) {
-            Some(&Role::Client(i)) => self.request(i, message, meta, now, network),
+            Some(&Role::Client(i)) => self.request(i, message, meta, now, network, link_layer),
             Some(&Role::Upstream(_)) => self.reply(message, meta, network),
             None => Err(DropReason::UnknownInterface),
         };
@@ -172,6 +214,7 @@ impl RelayV6 {
         meta: &RxMeta,
         now: Instant,
         network: &impl Network,
+        link_layer: &mut impl LinkLayer,
     ) -> Result<(), DropReason> {
         let (Some(client), Some(config)) = (
             self.state.clients.get_mut(i),
@@ -188,7 +231,19 @@ impl RelayV6 {
         if client.link.is_none() {
             return Err(DropReason::InterfaceUnavailable);
         }
-        let relayed = v6::forward_request(message, meta, config, &self.host)?;
+        let mut omitted = false;
+        let relayed = v6::forward_request(message, meta, config, &self.host, || {
+            // The tap doesn't see such a message. What it has would be of another frame.
+            let key = Key::of_message(meta.source, meta.destination, message);
+            let key = key.filter(|_| !meta.extended);
+            let address = key.and_then(|key| link_layer.address(i, &key, now));
+            omitted = address.is_none();
+            address
+        })?;
+        if omitted {
+            debug!(interface = %config.name, "relaying a message without option 79");
+            client.counters.option_79_omitted.fetch_add(1, Relaxed);
+        }
 
         let mut sent = false;
         let warned = &mut self.state.warned_servers;
