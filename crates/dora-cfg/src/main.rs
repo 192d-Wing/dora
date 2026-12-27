@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -27,8 +27,21 @@ pub enum Format {
     Internal,
 }
 
+/// Print the warnings that the server logs for a config. They go to stderr, apart
+/// from the config on stdout.
+fn show_warnings() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_target(false)
+        .without_time()
+        .init();
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    show_warnings();
     println!("found config at path = {}", args.path.display());
 
     parse_schema(&args)?;
