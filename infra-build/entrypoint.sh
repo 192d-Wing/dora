@@ -50,14 +50,14 @@ case "${DORA_SERVICE:-}" in
         caps="-all"
         kept=0
         for cap in 10:net_bind_service 13:net_raw; do
-            if [ $(( permitted >> ${cap%%:*} & 1 )) -eq 1 ]; then
+            if [[ $(( permitted >> ${cap%%:*} & 1 )) -eq 1 ]]; then
                 caps="$caps,+${cap#*:}"
                 kept=$(( kept | 1 << ${cap%%:*} ))
             fi
         done
         kept=$(printf '%016x' "$kept")
         drop=(setpriv --no-new-privs --inh-caps="$caps" --ambient-caps="$caps")
-        if [ "$EUID" -eq 0 ]; then
+        if [[ "$EUID" -eq 0 ]]; then
             drop+=(--reuid=dhcpd --regid=dhcpd --clear-groups --bounding-set="$caps")
         fi
         # Look at the result: without SETPCAP, setpriv may leave the bounding set as it
@@ -85,7 +85,7 @@ esac
 
 # All of the rest is for the servers, and can run them as root. The relay agent gets here
 # only if something failed above.
-if [ "${DORA_SERVICE:-}" = relay ]; then
+if [[ "${DORA_SERVICE:-}" = relay ]]; then
     echo "The entrypoint failed, so dora-relay is not started." >&2
     exit 1
 fi
