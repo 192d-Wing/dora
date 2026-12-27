@@ -20,13 +20,19 @@ v4:
       # anycast address may.
       reply_from: [192.0.2.10/32]
     - address: 192.0.2.11
+  # Address of this host that the servers answer to, instead of the one on the client's
+  # link. Only for interfaces with `link_selection`, see eth3 below; leave it out if there
+  # are none.
+  upstream_address: 192.0.2.2
   # Drop requests that passed through more relay agents than this. 1 to 16.
   max_hops: 4
   # How to send replies to clients that don't ask for a broadcast: `unicast`, which
   # needs CAP_NET_RAW, or `broadcast`, which doesn't.
   client_reply: unicast
   # Accept client messages of less than 300 bytes, the minimum in RFC 1542. Some
-  # small clients send them. Replies of the servers may always be shorter.
+  # small clients send them, mostly to renew or release, so set this to true with
+  # `server_id_override`, as eth3 below has it. Replies of the servers may always be
+  # shorter.
   accept_short_messages: false
 
 v6:
@@ -73,3 +79,29 @@ client_interfaces:
   - name: eth2
     v4: {}
     v6: {}
+  # An interface that uses everything about option 82, which is off by default.
+  - name: eth3
+    v4:
+      # Tell the servers where a request comes from. The option is removed from their
+      # replies. `option_82: {}` has the defaults below. In all it can have 255 bytes.
+      option_82:
+        # Identifies this interface, and has to be different for each one. A string, bytes
+        # as `{hex: "0102ff"}`, or `false` for none. By default the name of the interface.
+        circuit_id: eth3
+        # The same kinds of values; none by default. Must be globally unique.
+        remote_id: relay-7.example.com/eth3
+        # Whether the client sent the message by unicast or by broadcast.
+        relay_flags: true
+        # If a request would be larger than this with option 82, it is relayed without. So
+        # a request without the option deserves no trust. In bytes, with 28 for the IP and
+        # UDP headers, 328 to 65535. By default the smallest MTU of the upstream interfaces.
+        max_packet_size: 1500
+      # true: tell the servers the client's network in option 82, so that they can answer
+      # to `v4.upstream_address`. Every server has to support that (RFC 3527). Off by
+      # default.
+      link_selection: true
+      # true: clients renew and release their addresses through the relay agent, not at the
+      # server directly. Every server has to support that (RFC 5107), and several servers
+      # have to share their leases. Set `v4.accept_short_messages: true` with it: some
+      # clients send renewals and releases of less than 300 bytes. Off by default.
+      server_id_override: true

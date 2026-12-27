@@ -77,6 +77,10 @@ pub fn main() -> Result<()> {
         warn!("{warning}");
     }
 
+    let interfaces = match &config.v4 {
+        Some(v4) => read_mtu(v4, interfaces).context("can't read the MTU of an interface")?,
+        None => interfaces,
+    };
     // One task for each protocol, so messages wait nowhere but in the receive buffer of
     // its socket.
     tokio::runtime::Builder::new_current_thread()
@@ -91,6 +95,14 @@ fn read_interfaces(v6: bool) -> io::Result<Vec<Interface>> {
     let mut interfaces = iface::interfaces()?;
     if v6 {
         iface::read_v6(&mut interfaces)?;
+    }
+    Ok(interfaces)
+}
+
+/// Add the MTU of the upstream interfaces, only if it is needed too.
+fn read_mtu(config: &V4, mut interfaces: Vec<Interface>) -> io::Result<Vec<Interface>> {
+    if config.needs_mtu() {
+        iface::read_mtu(&mut interfaces, &config.upstream_interfaces)?;
     }
     Ok(interfaces)
 }
@@ -157,8 +169,9 @@ fn is_fatal(err: &io::Error) -> bool {
 /// One protocol: its relay agent and its sockets.
 trait Service: Send + 'static {
     const NAME: &str;
-    const V6: bool;
 
+    /// What [`Self::update_interfaces`] needs.
+    fn read_interfaces(&self) -> io::Result<Vec<Interface>>;
     /// Close the sockets.
     fn close(&mut self);
     /// If the sockets are closed, open them again.
@@ -189,7 +202,10 @@ impl ServiceV4 {
 
 impl Service for ServiceV4 {
     const NAME: &str = "DHCPv4";
-    const V6: bool = false;
+
+    fn read_interfaces(&self) -> io::Result<Vec<Interface>> {
+        read_mtu(&self.config, read_interfaces(false)?)
+    }
 
     fn close(&mut self) {
         self.sockets = None;
@@ -250,7 +266,10 @@ impl ServiceV6 {
 
 impl Service for ServiceV6 {
     const NAME: &str = "DHCPv6";
-    const V6: bool = true;
+
+    fn read_interfaces(&self) -> io::Result<Vec<Interface>> {
+        read_interfaces(true)
+    }
 
     fn close(&mut self) {
         self.sockets = None;
@@ -319,7 +338,7 @@ async fn serve<S: Service>(
         tokio::select! {
             _ = stop.changed() => break Ok(()),
             _ = interface_timer.tick() => {
-                let updated = match read_interfaces(S::V6) {
+                let updated = match service.read_interfaces() {
                     Ok(interfaces) => service.update_interfaces(&interfaces),
                     Err(err) => {
                         warn!(
@@ -431,7 +450,10 @@ mod tests {
 
     impl Service for Broken {
         const NAME: &str = "test";
-        const V6: bool = false;
+
+        fn read_interfaces(&self) -> io::Result<Vec<Interface>> {
+            Ok(vec![])
+        }
 
         fn close(&mut self) {
             self.0.lock().unwrap().push("close");

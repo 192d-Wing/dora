@@ -86,6 +86,7 @@ fn relay() -> Relay {
         ethernet: true,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
+        mtu: Some(1500),
     })
     .collect();
     let yaml = "
@@ -203,6 +204,7 @@ fn logged_once_v6(log: &Log) {
             net: net.parse().unwrap(),
             flags: 0x80,
         }],
+        mtu: Some(1500),
     });
     let yaml = "
 upstream_interfaces: [eth0]

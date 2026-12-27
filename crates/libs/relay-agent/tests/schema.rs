@@ -38,6 +38,7 @@ fn interface(name: &str, index: u32, net: &str, v6: &str) -> Interface {
             net: v6.parse().unwrap(),
             flags: 0x80,
         }],
+        mtu: Some(1500),
     }
 }
 
@@ -55,6 +56,7 @@ fn example_is_valid() {
         interface("eth0", 2, "192.0.2.2/24", "2001:db8::2/64"),
         interface("eth1", 3, "198.51.100.1/24", "2001:db8:1::1/64"),
         interface("eth2", 4, "203.0.113.1/24", "2001:db8:2::1/64"),
+        interface("eth3", 5, "10.0.3.1/24", "2001:db8:3::1/64"),
     ];
     Config::new(&yaml, &interfaces).unwrap();
 }
@@ -79,10 +81,21 @@ fn example_shows_the_defaults() {
         minimal,
         wire::V4 {
             servers: vec![],
+            // has no default
+            upstream_address: None,
             ..full.v4.unwrap()
         }
     );
+    // off by default, so an interface of its own shows it
+    let off = full.client_interfaces[1].v4.as_ref().unwrap();
+    assert!(off.option_82.is_none() && !off.link_selection && !off.server_id_override);
+    let example = full.client_interfaces[2].v4.as_ref().unwrap();
+    let relay_flags = example.option_82.as_ref().unwrap().relay_flags;
+    let defaults: wire::Option82 = yaml_serde::from_str("{}").unwrap();
+    assert_eq!(relay_flags, defaults.relay_flags);
 }
+
+const OPTION_82: &str = "/client_interfaces/2/v4/option_82";
 
 /// Whether schema and types agree about documents that differ from a valid one in
 /// one place.
@@ -118,7 +131,8 @@ fn schema_and_types_agree() {
         ("/v6/servers/0", "reply_from", "[\"192.0.2.10/32\"]", false),
         ("/v6/servers/0", "reply_from", "null", true),
         ("", "prefix_delegation", "null", false),
-        ("/v4", "upstream_address", "null", false),
+        ("/v4", "upstream_address", "null", true),
+        ("/v4", "upstream_address", "\"2001:db8::1\"", false),
         ("/v4", "max_hops", "16", true),
         ("/v4", "max_hops", "300", false),
         ("/v4", "client_reply", "\"broadcast\"", true),
@@ -168,7 +182,23 @@ fn schema_and_types_agree() {
         ("/client_interfaces/0", "rate_limit", "-1", false),
         ("/client_interfaces/0/v4", "giaddr", "null", true),
         ("/client_interfaces/0/v4", "option_82", "null", false),
-        ("/client_interfaces/0/v4", "link_selection", "false", false),
+        ("/client_interfaces/0/v4", "option_82", "{}", true),
+        ("/client_interfaces/0/v4", "link_selection", "false", true),
+        ("/client_interfaces/0/v4", "link_selection", "null", false),
+        ("/client_interfaces/0/v4", "server_id_override", "1", false),
+        (OPTION_82, "circuit_id", "null", true),
+        (OPTION_82, "circuit_id", "true", true),
+        (OPTION_82, "circuit_id", "false", true),
+        (OPTION_82, "circuit_id", "{\"hex\": \"00fF\"}", true),
+        (OPTION_82, "circuit_id", "7", false),
+        (OPTION_82, "circuit_id", "{}", false),
+        (OPTION_82, "remote_id", "null", true),
+        (OPTION_82, "remote_id", "false", false),
+        (OPTION_82, "relay_flags", "null", false),
+        (OPTION_82, "max_packet_size", "null", true),
+        (OPTION_82, "max_packet_size", "65535", true),
+        (OPTION_82, "max_packet_size", "65536", false),
+        (OPTION_82, "vss", "null", false),
     ] {
         let mut doc = valid.clone();
         let parent = doc.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
@@ -224,6 +254,18 @@ fn schema_and_validation_agree() {
         (v6.into(), "v6: {interface_id: ''}", false),
         (v6.into(), "v6: {interface_id: {hex: ''}}", false),
         (v6.into(), "v6: {interface_id: {hex: abc}}", false),
+        (v4.into(), "v4: {option_82: {}}", true),
+        (v4.into(), "v4: {server_id_override: true}", false),
+        (v4.into(), "v4: {link_selection: true}", false),
+        (
+            v4.into(),
+            "v4: {option_82: {}, server_id_override: true}",
+            true,
+        ),
+        (v4.into(), "v4: {option_82: {circuit_id: ''}}", false),
+        (v4.into(), "v4: {option_82: {remote_id: {hex: abc}}}", false),
+        (v4.into(), "v4: {option_82: {max_packet_size: 327}}", false),
+        (v4.into(), "v4: {option_82: {max_packet_size: 328}}", true),
     ] {
         let yaml = format!(
             "upstream_interfaces: [eth0]\n{sections}\nclient_interfaces: [{{name: eth1, {client}}}]"

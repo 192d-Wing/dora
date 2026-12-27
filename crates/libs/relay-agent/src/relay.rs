@@ -3,7 +3,8 @@
 //! is in [`crate::relay_v6`]; `State` serves both.
 
 use std::{
-    collections::HashMap, io, net::Ipv4Addr, sync::atomic::Ordering::Relaxed, time::Instant,
+    borrow::Cow, collections::HashMap, io, net::Ipv4Addr, sync::atomic::Ordering::Relaxed,
+    time::Instant,
 };
 
 use tracing::{debug, info, warn};
@@ -14,7 +15,8 @@ use crate::{
     iface::{HostAddresses, Interface},
     l2,
     limit::TokenBucket,
-    v4::{self, Delivery, RxMeta},
+    option82::{self, Context},
+    v4::{self, Delivery, Origin, RxMeta},
 };
 
 /// How the relay agent sends. Nothing is queued: what the kernel doesn't take at
@@ -190,11 +192,14 @@ impl<L> State<L> {
             if total == *logged {
                 continue;
             }
+            let omitted = counters.option_82_omitted.load(Relaxed);
             info!(
                 interface = %counters.name(),
                 requests = counters.requests.load(Relaxed),
                 replies = counters.replies.load(Relaxed),
                 send_errors = counters.send_errors.load(Relaxed),
+                // left out of the line if it is 0, as without option 82
+                option_82_omitted = Some(omitted).filter(|&count| count > 0),
                 dropped = %counters.drops(),
                 "{} counters",
                 self.protocol
@@ -210,6 +215,28 @@ impl<L> State<L> {
 struct Link {
     index: u32,
     ethernet: bool,
+    /// the address of the subnet that our `giaddr` is in
+    subnet: Ipv4Addr,
+}
+
+/// A request with option 82, if that is configured and possible, and the address to send it
+/// from: the one in `giaddr`, unless that is a downstream relay agent's.
+fn for_servers<'a>(
+    request: &'a [u8],
+    origin: Origin,
+    config: &ClientV4,
+    context: &Context,
+    counters: &InterfaceCounters,
+) -> (Cow<'a, [u8]>, Ipv4Addr) {
+    if origin == Origin::Client && config.option_82.is_some() {
+        if let Some(message) = option82::add(request, config, context) {
+            let source = config.link_selection().unwrap_or(config.giaddr);
+            return (Cow::Owned(message), source);
+        }
+        debug!(interface = %config.name, "relaying a message without option 82");
+        counters.option_82_omitted.fetch_add(1, Relaxed);
+    }
+    (Cow::Borrowed(request), config.giaddr)
 }
 
 /// The DHCPv4 relay agent.
@@ -218,6 +245,9 @@ pub struct Relay {
     config: V4,
     state: State<Link>,
     host: HostAddresses,
+    /// The smallest MTU of the upstream interfaces, since the route decides which of them
+    /// a message leaves by. `None` if one isn't known.
+    mtu: Option<usize>,
 }
 
 impl Relay {
@@ -237,36 +267,58 @@ impl Relay {
             ),
             config,
             host: HostAddresses::default(),
+            mtu: None,
         };
         relay.update_interfaces(interfaces);
         relay
     }
 
     /// Take over the current interfaces and addresses. An interface that is gone,
-    /// or that lost the address the relay uses, isn't served until that is back.
+    /// or that lost the address the relay uses, isn't served until that is back. With
+    /// link selection it needs `upstream_address` too.
     /// Another address is never used instead (RFC 1542 §4.1.1: "use it
     /// consistently").
     pub fn update_interfaces(&mut self, interfaces: &[Interface]) {
         self.host = HostAddresses::new(interfaces);
+        let upstream = interfaces
+            .iter()
+            .filter(|iface| self.config.upstream_interfaces.contains(&iface.name))
+            .map(|iface| usize::try_from(iface.mtu?).ok());
+        let mtu: Option<Vec<_>> = upstream.collect();
+        self.mtu = mtu.and_then(|mtu| mtu.into_iter().min());
+
+        let host = &self.host;
         let clients = &self.config.client_interfaces;
         self.state.update(
             interfaces,
             |i, iface| {
-                iface.has_v4(clients.get(i)?.giaddr).then_some(Link {
+                let client = clients.get(i)?;
+                let net = iface.v4.iter().find(|net| net.addr() == client.giaddr)?;
+                if client
+                    .link_selection()
+                    .is_some_and(|addr| !host.is_local(addr))
+                {
+                    return None;
+                }
+                Some(Link {
                     index: iface.index,
                     ethernet: iface.ethernet,
+                    subnet: net.network(),
                 })
             },
             |i, served| {
-                let Some(ClientV4 { name, giaddr, .. }) = clients.get(i) else {
+                let Some(client @ ClientV4 { name, giaddr, .. }) = clients.get(i) else {
                     return;
                 };
+                // left out without link selection
+                let upstream_address = client.link_selection().map(tracing::field::display);
                 if served {
-                    info!(interface = %name, %giaddr, "relaying DHCPv4");
+                    info!(interface = %name, %giaddr, upstream_address, "relaying DHCPv4");
                 } else {
                     warn!(
                         interface = %name,
                         %giaddr,
+                        upstream_address,
                         "not relaying: the interface or its address is gone"
                     );
                 }
@@ -306,10 +358,16 @@ impl Relay {
         if meta.truncated {
             return Err(DropReason::Truncated);
         }
-        if client.link.is_none() {
+        let Some(link) = client.link else {
             return Err(DropReason::InterfaceUnavailable);
-        }
-        v4::forward_request(buf, meta, config, &self.config, &self.host)?;
+        };
+        let origin = v4::forward_request(buf, meta, config, &self.config, &self.host)?;
+        let context = Context {
+            subnet: link.subnet,
+            unicast: !self.host.is_broadcast(meta.destination),
+            mtu: self.mtu,
+        };
+        let (message, source) = for_servers(buf, origin, config, &context, &client.counters);
 
         // "MUST use the same destination (or set of destinations) for all
         // BOOTREQUEST messages it relays from a given client" (RFC 1542 §4.1.1)
@@ -321,7 +379,7 @@ impl Relay {
             .zip(&mut self.state.warned_servers)
         {
             // not `?`: the others get it anyway
-            match network.to_server(config.giaddr, server, buf) {
+            match network.to_server(source, server, &message) {
                 Ok(()) => sent = true,
                 Err(err) => {
                     client.counters.send_errors.fetch_add(1, Relaxed);
@@ -356,6 +414,7 @@ impl Relay {
         let Some(link) = client.link else {
             return Err(DropReason::InterfaceUnavailable);
         };
+        let buf = &*option82::remove(buf, config)?;
 
         let broadcast = || network.broadcast(link.index, config.giaddr, buf);
         let sent = match reply.delivery {

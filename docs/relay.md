@@ -15,7 +15,7 @@ What this version doesn't do:
   RFC 9915 §19.1.1 says that a relay agent SHOULD, so this is a deviation. It doesn't add
   Remote-ID and Subscriber-ID (options 37 and 38) either: Interface-Id is the only
   information it adds about the client's port.
-- It adds no option 82 to DHCPv4.
+- [Option 82](#option-82) for DHCPv4 is off by default, and isn't authenticated (RFC 4030).
 - It has no Helm chart, and no ready-made binary, deb or rpm. There is a
   [container image](#as-a-container), and an example of a
   [systemd service](#as-a-systemd-service) for a binary that you build.
@@ -28,6 +28,7 @@ Contents:
 - [Privileges](#privileges)
 - [Config](#config)
 - [DHCPv4 in detail](#dhcpv4-in-detail)
+- [Option 82](#option-82)
 - [DHCPv6 in detail](#dhcpv6-in-detail)
 - [What is trusted](#what-is-trusted)
 - [Setting up the servers](#setting-up-the-servers)
@@ -151,8 +152,8 @@ A `.env` file is not read.
 | From | To | Why |
 | --- | --- | --- |
 | this host | each server, through an upstream interface | requests, and the replies are accepted only there |
-| DHCPv4 server | `giaddr`, this host's address on the client link | replies are sent there. Requests come from this address too |
-| DHCPv4 clients | the servers, and back | clients renew with the server directly, not through the relay agent. This host has to forward IP for that, or another router has to |
+| DHCPv4 server | `giaddr`, this host's address on the client link | replies are sent there. Requests come from this address too. With [link selection](#link-selection) both are `v4.upstream_address`; requests that are too large for option 82 still need the other one |
+| DHCPv4 clients | the servers, and back | clients renew with the server directly, not through the relay agent. This host has to forward IP for that, or another router has to. With [`server_id_override`](#server-identifier-override) it is needed only for answers to DHCPINFORM, with servers that send them directly |
 | DHCPv6 server | the address this host sends from: `v6.source_address`, or else the one the kernel chooses | replies are sent there |
 | this host | each prefix from which DHCPv6 clients or relay agents send, **through the client interface** | a reply leaves on the client's link or not at all, see below |
 | other routers | delegated prefixes, to the client they were delegated to | nothing here does it |
@@ -169,8 +170,8 @@ This also concerns clients that register an address with the server (RFC 9686).
 | Interface | DHCPv4 | DHCPv6 |
 | --- | --- | --- |
 | client | UDP port 67, broadcast | UDP port 547 to ff02::1:2 |
-| client, for downstream relay agents that use unicast | UDP port 67 to an address of this host | UDP port 547 to `link_address` or the link-local address |
-| upstream | UDP port 67 to `giaddr` | UDP port 547 to the address this host sends from |
+| client, for `server_id_override`, and for downstream relay agents that use unicast | UDP port 67 to an address of this host | UDP port 547 to `link_address` or the link-local address |
+| upstream | UDP port 67 to `giaddr`, or to `v4.upstream_address` | UDP port 547 to the address this host sends from |
 
 ## What is dropped by default
 
@@ -229,7 +230,9 @@ so on. So all interfaces and their addresses have to be there before the start.
 | `reply_from` | 1 to 16 networks for each server: DHCPv4 /24 or longer, DHCPv6 /48 or longer |
 | `rate_limit` | 1 to 100000 |
 | `v4.max_hops` | 1 to 16 |
-| `interface_id` | 1 to 128 bytes |
+| `interface_id`, `circuit_id`, `remote_id` | 1 to 128 bytes each |
+| option 82 in all | 1 to 255 bytes, with 2 for the head of each part |
+| `max_packet_size` | 328 to 65535 bytes |
 
 **The address of a client interface** tells the server which network the client is in. It
 is found if there is only one that can be used, and has to be chosen if there are more. No
@@ -268,7 +271,8 @@ works only if a more specific route leads to the server through an upstream inte
 
 A request is sent to **every** server, from the relay agent's address on the client's
 link. `hops` goes up by one, and a `giaddr` of 0 is replaced by that address; all other
-bytes stay as the client sent them. Dropped are:
+bytes stay as the client sent them, unless [option 82](#option-82) is configured. Dropped
+are:
 
 - messages of less than 300 bytes, the minimum in RFC 1542. If small clients send
   shorter ones, set `accept_short_messages: true`. The 236 bytes of the fixed fields are
@@ -286,7 +290,8 @@ With `downstream_relays: true`, a `giaddr` that another relay agent has set is k
 server then answers that relay agent directly, not through this one, and needs a route to
 it.
 
-A reply goes to the interface whose address is in `giaddr`, unchanged. It may be shorter
+A reply goes to the interface whose address is in `giaddr`, unchanged except for
+[option 82](#option-82) if that is configured. It may be shorter
 than 300 bytes, whatever `accept_short_messages` is, because servers such as Kea don't
 pad their messages. A client that insists on 300 bytes ignores such a reply. Dropped are
 replies that can't be for a client: with a client address that is one of this host, a
@@ -305,6 +310,202 @@ that moved here and still uses its address from another network; it then gets no
 Set `net.ipv4.conf.<interface>.rp_filter` to 0 or 2 on client interfaces if that matters.
 The higher of this value and that of `conf.all` counts. Without strict filtering, the
 host needs another protection against forged source addresses, such as a firewall rule.
+
+## Option 82
+
+With option 82, the relay agent information option of RFC 3046, the relay agent adds
+information of its own to DHCPv4 requests. It removes the option from the replies. There are
+three features. All are off by default, and set for each client interface:
+
+| You want | Use | The servers have to |
+| --- | --- | --- |
+| the servers to choose addresses by the interface a request came from, or to log it | [`option_82`](#tell-the-servers-the-interface) | evaluate the option |
+| servers that can't reach the relay agent's address on the client's link to answer to another one | [`link_selection`](#link-selection) | support RFC 3527, and return option 82 |
+| clients to renew and release through the relay agent, because they can't reach the servers, or so that the servers always see option 82 | [`server_id_override`](#server-identifier-override) | support RFC 5107, and share their leases if there are several |
+
+The second and third need the first. If the servers have no route to the client networks at
+all, you usually need all three. dora's servers support them; for others see
+[Which servers support it](#which-servers-support-it).
+
+To introduce one of them:
+
+1. Look up whether every server in `v4.servers` supports it. The relay agent can't find out,
+   so it warns about link selection and the override at the start and with `--check`, also
+   if all is well.
+2. Change the config for one client interface, check it with `--check`, and restart the
+   relay agent.
+3. Have a client on that link get an address, renew and release it.
+4. Look at `unknown_circuit_id`, `option_82_omitted` and `too_short` in the
+   [counters](#option-82-in-the-counters).
+
+### Tell the servers the interface
+
+```yaml
+upstream_interfaces: [eth0]
+v4:
+  servers:
+    - address: 192.0.2.10
+client_interfaces:
+  - name: eth1
+    v4:
+      option_82:
+        circuit_id: eth1
+        remote_id: relay-7.example.com
+```
+
+`option_82: {}` is enough for the defaults:
+
+| Key in `option_82` | Sub-option | Default |
+| --- | --- | --- |
+| `circuit_id` | 1, identifies the interface; different for each one. `false` leaves it out | the interface's name |
+| `remote_id` | 2, must be globally unique. The relay agent only checks that no two of its interfaces have the same | none |
+| `relay_flags` | 10 (RFC 5010), whether the client sent the message by unicast or broadcast | `true` |
+| `max_packet_size` | none; the largest packet that may go to the servers with the option, IP and UDP headers included | the smallest MTU of the upstream interfaces |
+
+In dora, a client class can compare them: `relay4[1].text == 'eth1'` is true for the circuit
+ID `eth1`, and `relay4[2]` is the remote ID. See `client_classes` in
+[example.yaml](../example.yaml).
+
+**A missing option 82 means nothing, so give no rights to requests without it.** Some
+requests go to the servers without the option, as RFC 3046 says:
+
+- those that would be larger than `max_packet_size` with it. **A client can cause that with a
+  large message**;
+- plain BOOTP messages, which have no options;
+- renewals and releases that clients send directly to the server, without
+  `server_id_override`.
+
+If the option has to be there, use a server that can refuse requests without it.
+
+**With `downstream_relays: true`** a message that has an option 82 already, or that another
+relay agent has forwarded, gets no second one, so neither link selection nor the override
+applies to it. In a reply, the relay agent takes the option for its own by the circuit ID. So
+a `circuit_id` is needed then, and no other device on that link may use the same.
+
+**What changes in the messages:** the option is the last one before the End option. It takes
+the place of the padding there, so most messages don't get longer. All other options stay as
+they are. In the reply it is removed wherever in the options it is, but as RFC 3046 says, it
+isn't looked for in `sname` and `file`. A reply gets shorter by it, but not below 300 bytes
+if it had as many. A reply whose options are cut off is dropped on such an interface, since
+the option could be in it.
+
+**Clients that authenticate their messages** (RFC 3118, option 90) can fail with option 82:
+the server can't restore the padding that the option replaced, and then has to reject the
+message. Such clients are very rare. Don't use option 82 on links that have some.
+
+### Link selection
+
+Normally the servers answer to the relay agent's address on the client's link, and take the
+client's network from it. If they can't reach that address, use link selection (RFC 3527):
+
+```yaml
+upstream_interfaces: [eth0]
+v4:
+  servers:
+    - address: 192.0.2.10
+  upstream_address: 192.0.2.2
+client_interfaces:
+  - name: eth1
+    v4:
+      option_82: {}
+      link_selection: true
+```
+
+`giaddr` is `upstream_address` then, and messages are sent from it. It can be any address of
+this host that isn't the `giaddr` of a client interface. The client's network is in
+sub-option 5 of option 82.
+
+- **Every server has to support this, and return option 82 as it got it.** One that doesn't
+  know it takes the clients for ones on the network of `upstream_address`, and gives them
+  addresses of the wrong network, or none.
+- **The circuit ID in the reply decides which link it goes to.** Without one of ours the
+  reply is dropped, and counted as `unknown_circuit_id`.
+- **A request without option 82**, or with one of another device, has the address on the
+  client's link as `giaddr`, as without link selection. If the servers can't reach that, the
+  client gets no answer.
+- **Renewals still go to the server directly.** If clients can't reach it, they only get
+  through later, when they ask any server by broadcast. Add `server_id_override` to avoid
+  that.
+- If `upstream_address` is gone, nothing is relayed for these interfaces until it is back.
+
+### Server identifier override
+
+Normally clients renew and release their addresses with the server directly, so the relay
+agent doesn't see these messages and can't add option 82. With `server_id_override` (RFC
+5107) the servers name the relay agent's address on the client's link as theirs, and clients
+send these messages to the relay agent:
+
+```yaml
+upstream_interfaces: [eth0]
+v4:
+  servers:
+    - address: 192.0.2.10
+  accept_short_messages: true
+client_interfaces:
+  - name: eth1
+    v4:
+      option_82: {}
+      server_id_override: true
+```
+
+For all three features, add `upstream_address` and `link_selection: true` as above.
+
+- **Set `v4.accept_short_messages: true` too.** Some clients don't fill their messages up to
+  300 bytes, and renewals and releases are shorter than the messages for a new lease. So a
+  client can get an address and then fail to renew it, with `too_short` in the counters.
+  Without this setting there is a warning at the start and with `--check`.
+- **Every server has to support the override.** With one that doesn't, clients go on
+  renewing with the server directly, and need a route to it.
+- **Several servers have to share their leases**, as several `dora-v4` with one database do.
+  Each of them takes every request for its own, because the client no longer says which one
+  it chose. With separate leases, use only one server.
+- **Answers to DHCPINFORM can still need a route** from the servers to the clients. RFC 2131
+  has the server send them to the client directly, and Kea and ISC dhcpd do that by their
+  source. dora answers through the relay agent. No counter of the relay agent shows an answer
+  that got lost this way.
+- **If the relay agent is down, clients can't renew.** They ask any server by broadcast
+  later, but that goes through the relay agent too.
+- **After you switch it off**, clients have the relay agent's address as their server until
+  they get a new answer. Renewals still work. A release before that is ignored by the
+  servers, and the lease ends by its lifetime.
+- A request to take an offer that is relayed without option 82, because it is too large, is
+  ignored by the servers: they don't know the address in it.
+
+### Which servers support it
+
+Only dora was tried. The others were **read in their source, not tried**; try them before you
+rely on them. dnsmasq was read in a copy whose version wasn't checked.
+
+| Server | Returns option 82 | Link selection | Override |
+| --- | --- | --- | --- |
+| dora | yes. Without it if the reply has no room | yes | yes |
+| Kea | yes, but not in direct answers to DHCPINFORM | yes, unless `ignore-rai-link-selection` is on | in part: it accepts requests that name the relay agent, but no code was found that puts this address into its replies. Clients then renew directly. Option 54 may have to be configured for each subnet |
+| ISC dhcpd | yes. Without it if the reply has no room | yes | no, clients renew directly |
+| dnsmasq | yes. The request needs an End option | yes | yes |
+
+Windows Server and Cisco devices weren't looked at.
+
+### Option 82 in the counters
+
+**`option_82_omitted`** counts requests that were relayed without the configured option. The
+line has it only if it isn't 0. At log level `debug` each one is logged with the interface.
+
+- A few are no reason to worry: BOOTP clients, or clients with large messages.
+- If there are many, compare the MTU of the upstream interfaces, and shorten `circuit_id` and
+  `remote_id`.
+- With a `max_packet_size` above the MTU, larger requests get the option too, but are sent in
+  fragments. Do this only if the network lets fragments through to the servers.
+
+**`unknown_circuit_id`**, a reason in `dropped`, counts replies to `v4.upstream_address` that
+were dropped because they don't have the circuit ID of exactly one of our interfaces with
+link selection. The client gets no answer. It is counted for the upstream interface.
+
+- If it is counted for every reply, the server doesn't return option 82, or changes it. It
+  can't be used with link selection.
+- If only some clients are affected, the reply probably had no room for option 82, because
+  the client accepts only small messages. dora counts these in
+  `dhcpv4_relay_info_omitted_count`. Shorten `circuit_id` and `remote_id`, or configure fewer
+  or shorter options for these clients on the server.
 
 ## DHCPv6 in detail
 
@@ -379,8 +580,18 @@ between relay agent and servers, or protect that traffic with IPsec (RFC 8213) o
 hosts. The relay agent does neither itself. Without IPsec, requests and replies cross the
 network in clear, with hardware addresses, client identifiers and host names.
 
+**Option 82 isn't authenticated** (RFC 4030 isn't implemented). A server can't tell whether
+it comes from the relay agent. Whoever can send to the servers directly can claim any circuit
+ID, and whoever can send with the address of a server can choose the link of a reply by it,
+as by `giaddr`. RFC 3046 §5 expects a network between relay agent and servers that is trusted.
+Clients can't send option 82 through the relay agent, unless `downstream_relays` is on. But
+they can [keep it off their requests](#tell-the-servers-the-interface), so a request without
+it deserves no trust.
+
 **`downstream_relays: true` trusts everybody on the link.** They can choose `giaddr`, the
-address the server answers to, and option 82. For DHCPv6 they can choose the inner
+address the server answers to, and option 82, also with the circuit ID of another of our
+interfaces. A server that goes by the circuit ID alone then takes them for clients of that
+interface. For DHCPv6 they can choose the inner
 `link-address`, by which the server selects the network, and every option of a relay agent,
 and they can ask the servers about other clients with Leasequery. Set it only on links
 where no client can send such messages.
@@ -397,7 +608,10 @@ DHCPv4, `link_address` for DHCPv6.
 - **dora:** if `v4.interfaces` or `v6.interfaces` is set, the interface on which the relayed
   requests arrive has to be in it. `v4.allowed_relays` can restrict which `giaddr` are
   answered. That is a filter too: whoever can send to the server can write any `giaddr`.
-  There is no such setting for DHCPv6.
+  There is no such setting for DHCPv6. dora supports option 82 with link selection and
+  server identifier override. With link selection, `v4.allowed_relays` has to
+  contain `v4.upstream_address`, and also the addresses on the client links for requests that
+  come without option 82.
 - **Source address:** if this host has several addresses towards the DHCPv6 servers, set
   `v6.source_address`, so that they always see the same one.
 - **Servers with several addresses:** if a server answers from another address than the one
@@ -426,6 +640,8 @@ the kernel took it for at least one. It doesn't show that a server got it.
 `send_errors` counts what the kernel refused to send. The first failure of each server,
 and of each client interface, is logged as a warning with the error, then again at most
 once in 5 minutes.
+`option_82_omitted` is only there if it isn't 0, see
+[Option 82 in the counters](#option-82-in-the-counters).
 `dropped` lists the reasons:
 
 | Reason | Protocol | Meaning |
@@ -443,6 +659,7 @@ once in 5 minutes.
 | `unknown_server` | both | the source address is in no `reply_from` |
 | `bad_source_port` | DHCPv4 | a reply that wasn't sent from port 67 |
 | `unknown_giaddr`, `unknown_link` | DHCPv4, DHCPv6 | a reply for none of our interfaces: by its `giaddr`; by its Interface-Id, or without one its `link-address` |
+| `unknown_circuit_id` | DHCPv4 | a reply to `v4.upstream_address` without the circuit ID of one of our interfaces, see [Option 82 in the counters](#option-82-in-the-counters) |
 | `bad_client_address`, `bad_peer_address` | DHCPv4, DHCPv6 | a reply for an address that no client can have |
 | `bad_message_type`, `no_relay_message`, `repeated_option` | DHCPv6 | from an upstream interface, but not a Relay-reply; one without a message in it; one with two messages or two Interface-Ids |
 | `interface_unavailable` | both | the interface or its address is gone, or the address isn't usable yet |
@@ -566,6 +783,12 @@ start fails; later this counts as a socket that becomes unusable.
 The tests ran on Linux on aarch64 and x86_64, with virtual Ethernet links in network
 namespaces, and with dora's own servers and test programs as servers. A test program also
 stood in for a lightweight relay agent.
+
+Option 82 was tested on aarch64 only. With all three features on, clients on two links got,
+renewed and released addresses from dora, with both kinds of storage, although the server had
+no route to the client links. A test program played servers that return the option changed,
+twice, or not at all. Not tried with option 82: other DHCP servers, switches that add the
+option themselves, clients that use RFC 3118, and x86_64.
 
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you

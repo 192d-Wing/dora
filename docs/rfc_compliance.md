@@ -375,7 +375,7 @@ separate program: see [relay.md](./relay.md).
 
 ### DHCPv4 relay
 
-It doesn't add relay agent information (option 82) yet.
+Option 82 is added only where it is configured.
 
 | RFC, section | Level | Requirement | Status | Notes |
 | --- | --- | --- | --- | --- |
@@ -385,25 +385,47 @@ It doesn't add relay agent information (option 82) yet.
 | 1542 §2.1, §4.1 | SHOULD | Check for 300 bytes and a valid `op` | 🟡 | Requests: ✅; `accept_short_messages: true` lowers the minimum to the 236 bytes of the fixed fields. Replies: always 236 bytes, see below |
 | 1542 §4.1.1 | MAY | Consider `secs` | ❌ | |
 | 1542 §4.1.1 | MUST; SHOULD | Discard requests with `hops` above 16; configurable, 4 by default | ✅ | `max_hops` |
-| 1542 §4.1.1 | MUST | Fill in a `giaddr` of 0 with the address of the receiving interface, never with a broadcast address | ✅ | |
+| 1542 §4.1.1 | MUST | Fill in a `giaddr` of 0 with the address of the receiving interface, never with a broadcast address | ✅ | With link selection another address of this host, as RFC 3527 allows |
 | 1542 §4.1.1 | SHOULD | Use one address consistently if there are several | ✅ | It has to be configured then |
 | 1542 §4.1.1 | MUST | Increment `hops`; keep a `giaddr` that isn't 0, and all other fields | ✅ | The message is patched in place |
 | 1542 §4.1.1 | MUST | Configurable destination, the same for all requests of a client | ✅ | Every request goes to all servers |
 | 1542 §4.1.2 | MUST | Discard replies whose `giaddr` isn't ours | ✅ | |
 | 1542 §4.1.2, 2131 §4.1 | SHOULD | Broadcast flag set: broadcast; clear: unicast to `yiaddr` and `chaddr` | ✅ | Broadcast if unicast is impossible. `client_reply: broadcast` always broadcasts |
-| 1542 §4.1.2 | MUST | Send replies to port 68 with no field changed | ✅ | |
+| 1542 §4.1.2 | MUST | Send replies to port 68 with no field changed | ✅ | Option 82 isn't a field of BOOTP; it is removed, see below |
 | 1542 §4.1.1, §4.1.2 | must | Recalculate the UDP checksum | ✅ | |
 | 1542 §4.1.1 | may | TTL: the default, or that of the request minus 1 | ✅ | The default; `hops` limits loops |
 | 3046 §2.1 | SHALL | Discard and count option 82 from an untrusted circuit if `giaddr` is 0 | ✅ | Also if it is hidden in `sname` or `file`: in those that option 52 names, or in both if its value isn't 1, 2 or 3 or servers could read it differently. `downstream_relays: true` marks a circuit as trusted |
 | 3046 §2.1.1 | SHALL | Discard a request whose `giaddr` is one of ours | ✅ | |
 | 3046 §2.1.1 | SHALL | Forward a request with another valid `giaddr` | 🟡 | Only with `downstream_relays: true`, see below |
-| 3046 §2.1 | — | Add option 82 to requests and remove it from replies | ❌ | An option 82 in a reply isn't ours, so it stays |
+| 3046 §2.1 | SHOULD | Option 82 is off by default, with a setting for each sub-option | ✅ | `option_82` |
+| 3046 §2.1 | SHALL | Add it as the last option, before End | ✅ | In the main options field. If a message has no End, the option comes after its last option, and no End is added. Plain BOOTP messages without the magic cookie have no options field and are relayed without it. It replaces padding, so a server can't verify a padded message that the client authenticated (RFC 3118) |
+| 3046 §2.1 | — | Trusted circuit: no second option 82 | ✅ | |
+| 3046 §2.1 | MAY; SHALL | Maximum size: forward without the option what would be larger, and count it | ✅ | `max_packet_size`, with IP and UDP headers; `option_82_omitted` |
+| 3046 §2.1 | SHALL NOT | Without that setting: exceed the MTU of the outgoing interface | ✅ | The smallest MTU of the upstream interfaces, whichever the route takes. Routes through others aren't considered |
+| 3046 §2.1 | MUST | Remove the option from the reply | ✅ | With `downstream_relays: true` only if it has our circuit ID; otherwise it is another device's and stays |
+| 3046 §2.1 | SHALL NOT | Add option 52, use `sname` or `file`, or look for option 82 there in replies | ✅ | |
+| 3046 §2.1 | MUST NOT | Modify packets that use IPsec AH or ESP | ✅ | By construction, not tested: the relay agent only gets UDP messages that the kernel has unpacked, so it can't change a packet protected between client and server. IPsec between relay agent and servers is applied after the option is added, and doesn't conflict |
+| 3046 §2.1.1 | SHALL | Add no option 82 to a request with a `giaddr` | ✅ | |
+| 3046 §3.2 | MUST | The remote ID is globally unique | 🟡 | The operator's responsibility; two interfaces can't have the same |
+| 3527 §3 | — | Link selection: the address of the client's subnet, host bits 0, in every message for which `giaddr` is another address | ✅ | `link_selection`. A message without room for option 82 has the `giaddr` of the client's link |
+| 3527 §3 | MUST; MUST NOT | Assume that the server supports it; act differently if it is missing in the reply | ✅ | The circuit ID decides where the reply goes; it is needed |
+| 5010 §3, §4 | MUST | Relay agent flags in every option 82 that is added, other bits 0 | ✅ | Unless `relay_flags: false` |
+| 5107 §4 | — | Server identifier override with an address of the relay agent | ✅ | `server_id_override`: the address on the client's link |
+| 5107 §4 | SHOULD | Forward all messages to all servers, renewals too; send the relay agent flags | ✅ | Unless `relay_flags: false`. Renewals and releases below 300 bytes are dropped without `accept_short_messages: true`; there is a warning |
+| 5107 §5, 5010 §6 | SHOULD | Authenticate option 82 (RFC 4030) | ❌ | |
 
 Deviations:
 
 - **Requests that were relayed before** are dropped by default. The server answers to
   `giaddr`, so any client could direct replies to an address of its choice.
   `downstream_relays: true` on an interface conforms, apart from the checks below.
+- **Option 82 isn't authenticated:** RFC 4030 isn't implemented. The network between relay
+  agent and servers has to be trusted, or protected by IPsec, see
+  [What is trusted](./relay.md#what-is-trusted).
+- **Replies that can't be assigned** with link selection are dropped: without option 82, or
+  with a circuit ID that isn't one of ours or that is there twice.
+- **Malformed replies** are dropped on interfaces with option 82: if their options go past
+  the end, it isn't known whether ours is among them.
 - **Malformed messages** are dropped, also with `downstream_relays: true`: requests
   whose options go past the end of the message or of their field, and all messages with
   `hlen` above 16.
