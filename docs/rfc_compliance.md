@@ -36,7 +36,7 @@ Upgrading from 0.9.0 changes what some clients see:
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again (§4.3.1), if a range it can use still has it, it is not reserved for another client, and no other address is reserved for this one. An offer never replaces or shortens a lease the client has, also when its REQUEST is handled at the same time; in that case the client can be offered another address, and the lease stays until it requests that one. If the lease of the offered address would end within 60 seconds, it is extended to 60 seconds from the offer. Exception with `ping_check`: if an address is leased while the probe for an offer of it runs, and the probe is answered, it goes on probation. A client holds one address per network: taking another releases the previous one. A reserved address is claimed in storage before it is offered, see [Reservations](#reservations) |
+| DHCPDISCOVER → DHCPOFFER | ✅ | `plugins/message-type`, `plugins/leases`. A client with a lease is offered the same address again (§4.3.1), if a range it can use still has it, it is not reserved for another client, and no other address is reserved for this one. An offer never replaces or shortens a lease the client has, also when its REQUEST is handled at the same time; in that case the client can be offered another address, and the lease stays until it requests that one. If the lease of the offered address would end within 60 seconds, it is extended to 60 seconds from the offer. Exception with `ping_check`: if an address is leased while the probe for an offer of it runs, and the probe is answered, it goes on probation. A client without a lease that asks for no address, or for one it can't have, is offered an address from the first range that has one to give: the expired one it had there, if it is still free, else a released one, else the one that expired first, and only then one that was never used. A client holds one address per network: taking another releases the previous one. A reserved address is claimed in storage before it is offered, see [Reservations](#reservations) |
 | DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases`. If storage fails, there is no reply. Exceptions: [Known deviations](#known-deviations) |
 | DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period`, reserved addresses included; for those a warning is logged |
 | DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse`. Works for reserved addresses too |
@@ -159,8 +159,12 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 - A client that has moved to another directly attached network and broadcasts a
   renewal (REBINDING) of its old address is not told that it is wrong. Behind a
   relay agent it gets a NAK, if the network is `authoritative`.
-- A returning client whose lease has expired is not given preference for its
-  previous address unless it asks for it.
+- A returning client whose lease has expired gets its previous address again only in
+  some cases (§4.3.1). It has to use the same client identifier, and the address must
+  not have gone to another client. Ranges are tried in order, so an earlier range that
+  has any address to give comes first. An address the client asks for (option 50) comes
+  before its previous one, if it is available. A released address is not remembered as
+  the client's.
 - A client that has a lease and sends a DISCOVER without a lease time (option 51) is
   offered the configured lease time, not what is left of its lease (§4.3.1). The lease
   gets that time when the client requests the address.
@@ -273,7 +277,7 @@ See [ddns.md](./ddns.md) for configuration and details.
 | Client DUID length (§11.1) | ✅ | Longer than 130 bytes: dropped, for every type of message |
 | ORO (option request) handling, client-id echo | ✅ | `MsgContext::<v6>::populate_opts` |
 | Solicit → Advertise → Request → Reply | ✅ | `plugins/leases-v6`. A Solicit with a Server Identifier is dropped (§16.2). An offer never replaces or shortens a lease the client has, also when its Request is handled at the same time. Exception with `ping_check`: if an address is leased while the probe for an offer of it runs, and the probe is answered, it goes on probation. The Request, or Rapid Commit, releases an address on the same link that a reserved one replaces, and leases that have been reserved for another client since. If storage fails, there is no reply to this or any other stateful message |
-| IA_NA address assignment | ✅ | `plugins/leases-v6`; pools in v6 `ranges`. A client with leases on several links gets the one on its current link again |
+| IA_NA address assignment | ✅ | `plugins/leases-v6`; pools in v6 `ranges`. A client with leases on several links gets the one on its current link again. A client without a lease gets an address from the first range that has one to give, chosen as in [DHCPv4](#dhcpv4-core--rfc-2131): its own expired one, a released one, the one that expired first, then one that was never used |
 | IA_PD prefix delegation | ✅ | `plugins/leases-v6`; pools in v6 `pd_pools`. A prefix that overlaps one in `except`, whichever is longer, is neither delegated nor extended, unless it is reserved for the client. A client with several delegations gets the one of its current link again. A client with neither a reservation nor a current delegation on the link gets one of the first 65,536 prefixes of a pool that are not excluded. If all of those are taken or reserved, the pool counts as full, even if it is larger; if no other pool of the link has a free prefix, the client gets NoPrefixAvail |
 | Renew / Rebind | ✅ | Extend only. A lease that doesn't belong on the client's link by the config is returned with lifetimes of 0: an address outside every subnet of the link, or a prefix outside every `pd_pool` of it (in a Rebind only if dora delegated it). An unknown lease on the link gets NoBinding in Renew. All IAs of a Reply have the same T1 and T2 |
 | Confirm | ✅ | on-link check against all networks of the link → Success / NotOnLink. No answer for a link that isn't served |
@@ -347,9 +351,10 @@ could get addresses of that network.
 
 #### Addresses and transport
 
-- Addresses are assigned in ascending order, and reserved interface identifiers are
-  not skipped. Don't start a range at the first address of a subnet, which is the
-  subnet-router anycast address.
+- Addresses that were never used are assigned in ascending order, and reserved interface
+  identifiers are not skipped. Released and expired addresses are used again first.
+  Don't start a range at the first address of a subnet, which is the subnet-router
+  anycast address.
 - A Relay-reply goes to the port the relay agent sent from, not always to 547.
 - The source address and interface of replies are left to the routing table.
 - Neighbor Solicitations have no source link-layer address option, so a slow host
@@ -537,11 +542,15 @@ Back up the database first. For `dora-embedded` see also
   converted at the next renewal. Machines cloned from one image can have the same
   DUID; if they also use the same host name, they now take the DNS name from each
   other. See [ddns.md](./ddns.md#names-and-clients).
+- **Choice of address.** 0.9.0 gave a client the lowest address of a range that had
+  expired or was its own. Now a client whose lease has expired gets its own address
+  again, if it is still free, and others get released addresses first, then the one that
+  expired first. This applies to DHCPv4 and to DHCPv6 addresses. It came after 0.14.0.
 
 ### While 0.9.0 and the new version run side by side
 
-`dora-migrate` adds one column, and running 0.9.0 servers go on working. Keep this
-time short:
+`dora-migrate` adds one column and replaces two indexes, and running 0.9.0 servers go on
+working. Keep this time short:
 
 - **Replace every 0.9.0 DHCPv4 server.** 0.9.0 answers clients with a reservation
   without looking at the leases, so that only one client has a reserved address is

@@ -44,9 +44,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     need none.
   - Relay agents on a client link have to send from port 547.
 
+### Changed
+
+- **Clients whose lease has expired usually get the same address again**, in DHCPv4 and
+  DHCPv6. If dora has no running lease for a client, and the client doesn't ask for an
+  address that it can have, dora now looks in a range for:
+
+  1. the address the client had, if no other client has taken it since
+  2. a released address, the lowest one first
+  3. the address whose lease or offer expired first
+  4. an address that was never used
+
+  It used to take the lowest address that was expired, released or the client's own. The
+  client has to send the same client identifier as before, and it loses its claim to an
+  address when it releases it. Delegated prefixes are chosen as before.
+- **The file of `dora-embedded` is upgraded to schema version 3** at the first start.
+  Earlier versions can't open it afterwards. See "Upgrading from 0.14.0" below.
+
+### Fixed
+
+- Finding an address for a new client no longer slows down with the number of running
+  leases in the range. dora used to read all of them if none had expired, which limited
+  how many new clients a large range could serve. This affected DHCPv4 and DHCPv6, on
+  PostgreSQL and in `dora-embedded`.
+
 ### Upgrading from 0.14.0
 
-- Nothing changes in the servers, the management API, their config or the database.
+- **`dora-embedded`:** stop it and copy its database file before you start the new
+  version. Going back to 0.14.0 or earlier is possible only with that copy, and leases
+  given out since then are lost. See [docs/embedded.md](docs/embedded.md).
+- **PostgreSQL:** back up the database. The migration `20261227120000` replaces two
+  indexes and changes no leases. While it runs, dora can't read or write leases. That
+  took less than a second in a test with 200,000 addresses for each protocol; clients
+  that get no answer in that time ask again.
+- Servers of 0.14.0 that are already running go on working after the migration. Until
+  they are replaced, they choose addresses as before.
+- **Rollback:** new pods of an earlier version don't start on the upgraded database. Undo
+  the migration first, as described in
+  [deploy/README.md](deploy/README.md#rolling-back).
+- Nothing changes in the management API or the servers' config.
 - `dora-relay` accepts the same DHCPv4 configs as before, and relays DHCPv4 as before.
   Without `v6` in the config it needs neither port 547 nor IPv6.
 - If you evaluate the log of `dora-relay`: the lines with the counters now begin with

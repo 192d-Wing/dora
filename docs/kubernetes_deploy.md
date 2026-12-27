@@ -262,11 +262,13 @@ Read [Upgrading from 0.9.0](./rfc_compliance.md#upgrading-from-090) first and ba
 the database. Then make sure that all pods have been replaced
 (`kubectl -n dora rollout status deploy/usg-dora-v4-server`, the same for
 `usg-dora-v6-server` and `usg-dora-api`): once the schema is migrated, new pods of the
-old version can't start. [deploy/README.md](../deploy/README.md#rolling-back-to-090)
+old version can't start. [deploy/README.md](../deploy/README.md#rolling-back)
 describes how to go back.
 
 New pods run the embedded migrations on startup, so schema changes apply
-automatically. Config changes: edit `deploy/chart/sites/<site>/config.yaml`,
+automatically. The migration that follows 0.14.0 replaces an index on each lease table.
+Servers can't read or write leases while it runs, which takes longer the more leases
+are stored. Config changes: edit `deploy/chart/sites/<site>/config.yaml`,
 then run the `helm upgrade` command above. The upgrade rolls out new pods that
 pick up the updated config.
 

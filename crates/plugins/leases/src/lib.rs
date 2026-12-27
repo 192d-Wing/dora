@@ -1657,6 +1657,40 @@ v4:
         Ok(())
     }
 
+    /// A client that comes back after its lease expired is offered its address again,
+    /// whatever else has expired. New clients get those that expired first.
+    #[tokio::test]
+    #[traced_test]
+    async fn offer_of_expired_addresses() -> Result<()> {
+        let cfg = DhcpConfig::parse_str(SAMPLE_YAML).unwrap();
+        let store = new_test_store().await?;
+        let mgr = Arc::new(IpManager::new(store.clone())?);
+        let leases = Leases::new(Arc::new(cfg), mgr);
+        for (ip, id, ago) in [
+            ("192.168.0.110", 8, 200),
+            ("192.168.0.120", 1, 10),
+            ("192.168.0.130", 9, 300),
+        ] {
+            let expired = SystemTime::now() - Duration::from_secs(ago);
+            let (ip, net) = (ip.parse()?, "192.168.0.0".parse()?);
+            let id = [2, 0, 0, 0, 0, id];
+            store
+                .insert(ip, net, &id, expired, Some(IpState::Lease))
+                .await?;
+        }
+        // twice, as a client that got no answer would
+        for (id, expected) in [
+            (1, "192.168.0.120"),
+            (1, "192.168.0.120"),
+            (2, "192.168.0.130"),
+            (3, "192.168.0.110"),
+        ] {
+            let offer = send(&leases, id, v4::MessageType::Discover, None, vec![]).await?;
+            assert_eq!(offer.yiaddr(), expected.parse::<Ipv4Addr>()?, "{id}");
+        }
+        Ok(())
+    }
+
     /// One client id can't collect addresses by asking for one after another.
     #[tokio::test]
     #[traced_test]

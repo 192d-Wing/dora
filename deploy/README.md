@@ -101,13 +101,51 @@ DHCP config, dora generates one and keeps it in the database, which is the simpl
 choice here. If you do set `server_id`, give every field of it: what you leave out is
 generated and kept in a file, and each pod has its own, which is lost with the pod.
 
-### Rolling back to 0.9.0
+### Rolling back
 
-A pod of an earlier version doesn't start on a database with a newer migration:
-its `migrate` init container fails with `was previously applied but is missing`. To
-go back from a later version to 0.9.0, undo the migration that came after it, then
-roll back at once. If a pod of the newer version starts in between, it applies the
-migration again; then repeat the second command.
+A pod of an earlier version doesn't start on a database with a newer migration: its
+`migrate` init container fails with `was previously applied but is missing`. Pods that
+are already running go on working. To go back, undo the migrations that the earlier
+version doesn't know, then roll back at once:
+
+| Back to | Undo |
+| --- | --- |
+| 0.10.0 to 0.14.0 | `20261227120000` (expiry index) |
+| 0.9.0 | `20261227120000`, if it was applied, and then `20261223120000` (server identifier), see [below](#rolling-back-to-090) |
+
+This lists the migrations that were applied:
+
+```sh
+kubectl -n <namespace> exec usg-dora-db-0 -c postgres -- \
+  psql -U dora -d dora -c "SELECT version, description FROM _sqlx_migrations ORDER BY version;"
+```
+
+Use your `db.user` and `db.name` in all commands if you changed them. If a pod of the
+newer version starts before the rollback, it applies its migrations again, and you have
+to undo them again.
+
+To go back to 0.10.0 to 0.14.0:
+
+```sh
+kubectl -n <namespace> delete job usg-dora-migrate --ignore-not-found
+kubectl -n <namespace> exec usg-dora-db-0 -c postgres -- \
+  psql -U dora -d dora -v ON_ERROR_STOP=1 -c "BEGIN;
+    DROP INDEX idx_expires_ip, idx_v6_expires_addr;
+    CREATE INDEX idx_ip_expires ON leases (ip, expires_at);
+    CREATE INDEX idx_v6_addr_expires ON leases_v6 (addr, expires_at);
+    DELETE FROM _sqlx_migrations WHERE version = 20261227120000;
+    COMMIT;"
+helm rollback dora
+```
+
+Leases and reservations are not affected. dora can't read or write leases while the
+indexes are built, which is short. `helm rollback dora` goes back to the previous
+revision; for another one, add its number from `helm history dora`.
+
+#### Rolling back to 0.9.0
+
+If `20261227120000` was applied, first run the `kubectl exec` command above, without the
+`helm rollback`. Then:
 
 ```sh
 kubectl -n <namespace> delete job usg-dora-migrate --ignore-not-found
@@ -116,13 +154,12 @@ kubectl -n <namespace> exec usg-dora-db-0 -c postgres -- \
     ALTER TABLE server_state DROP COLUMN server_duid;
     DELETE FROM _sqlx_migrations WHERE version = 20261223120000;
     COMMIT;"
-helm rollback dora
+helm rollback dora <revision of 0.9.0>
 ```
 
-Use your `db.user` and `db.name` if you changed them. Leases and reservations are
-not affected. DHCPv6 servers of 0.9.0 generate a new identifier at every start unless
-`server_id` is set, and 0.9.0 can't update or remove DNS names that a newer version
-has converted.
+Leases and reservations are not affected. DHCPv6 servers of 0.9.0 generate a new
+identifier at every start unless `server_id` is set, and 0.9.0 can't update or remove
+DNS names that a newer version has converted.
 
 ## Uninstalling
 
