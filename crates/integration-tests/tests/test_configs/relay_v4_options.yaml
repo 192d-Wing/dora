@@ -1,0 +1,14 @@
+# For tests/relay.rs: every setting of the relay agent that has a default, with
+# another value. `relayc2` isn't listed, so nothing may be relayed from it.
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.10
+    client_reply: broadcast
+    accept_short_messages: true
+    max_hops: 2
+client_interfaces:
+    - name: relayc1
+      downstream_relays: true
+      rate_limit: 5
+      v4: { giaddr: 198.51.100.1 }

@@ -1777,6 +1777,7 @@ dependencies = [
  "dora-core",
  "ip-manager",
  "mac_address",
+ "nix",
  "rand 0.10.5",
  "socket2 0.6.7",
  "tokio",
@@ -3148,6 +3149,37 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "relay"
+version = "0.13.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "relay-agent",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "relay-agent"
+version = "0.13.2"
+dependencies = [
+ "ipnet",
+ "jsonschema",
+ "libc",
+ "nix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "usg-dhcproto",
+ "yaml_serde",
 ]
 
 [[package]]

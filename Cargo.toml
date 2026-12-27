@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    # per-service binaries (dora-v4, dora-v6, dora-api, dora-migrate)
+    # per-service binaries (dora-v4, dora-v6, dora-api, dora-migrate, dora-relay)
     "crates/bins/*",
     # shared service bootstrap
     "crates/dora-runtime",
@@ -44,6 +44,7 @@ base64 = "0.23.1"
 dhcproto = { package = "usg-dhcproto", version = "0.19.1" }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 ipnet = { features = ["serde"], version = "2.12.2" }
+nix = { version = "0.32", features = ["net", "socket", "uio"] }
 pnet = { features = ["serde", "std"], version = "0.35.0" }
 prometheus = "0.14.0"
 prometheus-static-metric = "0.5"

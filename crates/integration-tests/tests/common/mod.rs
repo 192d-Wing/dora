@@ -6,6 +6,8 @@ pub mod env;
 pub mod builder;
 #[allow(unused)]
 pub mod client;
+#[allow(dead_code)]
+pub mod relay;
 
 pub mod utils {
     use std::net::Ipv4Addr;

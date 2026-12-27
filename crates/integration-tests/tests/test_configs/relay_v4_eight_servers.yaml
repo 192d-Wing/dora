@@ -1,0 +1,15 @@
+# For tests/relay.rs: as many servers as there can be
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.10
+        - address: 192.0.2.11
+        - address: 192.0.2.12
+        - address: 192.0.2.13
+        - address: 192.0.2.14
+        - address: 192.0.2.15
+        - address: 192.0.2.16
+        - address: 192.0.2.17
+client_interfaces:
+    - name: relayc1
+      v4: {}

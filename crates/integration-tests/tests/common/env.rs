@@ -78,6 +78,33 @@ impl DhcpServerEnv {
         veth_srv: &str,
         srv_ip: &str,
     ) -> Self {
+        Self::with_postgres(v4_addrs, config, db, netns, veth_cli).serve(veth_srv, srv_ip, || {})
+    }
+
+    /// The servers on port 67, with links and routes that `prepare` adds to the
+    /// namespace before they start: they read the interfaces only then.
+    pub(crate) fn start_with_links(
+        embedded: bool,
+        config: &str,
+        name: &str,
+        prepare: impl FnOnce(),
+    ) -> Self {
+        let (addr, netns, veth_cli) = ("0.0.0.0:67", "dora_test", "dhcpcli");
+        let server = if embedded {
+            Self::with_redb(addr, config, name, netns, veth_cli)
+        } else {
+            Self::with_postgres(&[addr], config, name, netns, veth_cli)
+        };
+        server.serve("dhcpsrv", "192.168.2.1", prepare)
+    }
+
+    fn with_postgres(
+        v4_addrs: &[&str],
+        config: &str,
+        db: &str,
+        netns: &str,
+        veth_cli: &str,
+    ) -> Self {
         // Clean up any leftover resources from previous failed tests
         // This is necessary because if start() panics before returning Self,
         // Drop won't run and resources won't be cleaned up
@@ -93,15 +120,8 @@ impl DhcpServerEnv {
         let db_name = pg_db_name(db);
         block_on(ip_manager::postgres::create_test_database(&db_name))
             .expect("failed to create test database");
-        let db_url = pg_url_for(&db_name);
 
-        // Build the env NOW — before creating the netns/veth, migrating, spawning
-        // the services, or waiting for readiness — so it owns every resource from
-        // the earliest point. If any step below panics (a service dies at startup,
-        // readiness times out, migrate fails), unwinding drops `env` and its Drop
-        // tears down the netns/veth/DB and kills the daemons. Constructing Self
-        // only after readiness would leak all of that on the failure path.
-        let mut server = Self {
+        Self {
             daemons: Vec::new(),
             backend: Backend::Postgres { db_name },
             config: config.to_owned(),
@@ -110,15 +130,27 @@ impl DhcpServerEnv {
             veth_cli: veth_cli.to_owned(),
             // veth_srv: veth_srv.to_owned(),
             // srv_ip: srv_ip.to_owned(),
-        };
+        }
+    }
 
-        create_test_net_namespace(netns);
-        create_test_veth_nics(netns, srv_ip, veth_cli, veth_srv);
-        // schema first — the services assume it exists.
-        run_migrate(netns, &db_url);
-        server.daemons = server.spawn_daemons();
-        wait_ready(netns, &server.v4_addrs, &mut server.daemons);
-        server
+    /// Create the namespace and its links, and start the services in it.
+    ///
+    /// `self` exists before any of that, so that it owns every resource from the
+    /// earliest point. If any step below panics (a service dies at startup,
+    /// readiness times out, migrate fails), unwinding drops it and its Drop
+    /// tears down the netns/veth/DB and kills the daemons. Constructing Self
+    /// only after readiness would leak all of that on the failure path.
+    fn serve(mut self, veth_srv: &str, srv_ip: &str, prepare: impl FnOnce()) -> Self {
+        create_test_net_namespace(&self.netns);
+        create_test_veth_nics(&self.netns, srv_ip, &self.veth_cli, veth_srv);
+        prepare();
+        if let Backend::Postgres { db_name } = &self.backend {
+            // schema first — the services assume it exists.
+            run_migrate(&self.netns, &pg_url_for(db_name));
+        }
+        self.daemons = self.spawn_daemons();
+        wait_ready(&self.netns, &self.v4_addrs, &mut self.daemons);
+        self
     }
 
     /// Like [`start`](Self::start), but runs the single-process `dora-embedded`
@@ -154,6 +186,10 @@ impl DhcpServerEnv {
         veth_srv: &str,
         srv_ip: &str,
     ) -> Self {
+        Self::with_redb(v4_addr, config, name, netns, veth_cli).serve(veth_srv, srv_ip, || {})
+    }
+
+    fn with_redb(v4_addr: &str, config: &str, name: &str, netns: &str, veth_cli: &str) -> Self {
         remove_test_veth_nics(veth_cli);
         remove_test_net_namespace(netns);
 
@@ -161,20 +197,14 @@ impl DhcpServerEnv {
         // leftover from a failed run: the daemon ran as root, so remove as root
         remove_redb_file(&path);
 
-        let mut server = Self {
+        Self {
             daemons: Vec::new(),
             backend: Backend::Redb { path },
             config: config.to_owned(),
             v4_addrs: vec![v4_addr.to_owned()],
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
-        };
-
-        create_test_net_namespace(netns);
-        create_test_veth_nics(netns, srv_ip, veth_cli, veth_srv);
-        server.daemons = server.spawn_daemons();
-        wait_ready(netns, &server.v4_addrs, &mut server.daemons);
-        server
+        }
     }
 
     /// Stop the dora processes with `signal` (`TERM` or `KILL`), leave the
@@ -563,7 +593,7 @@ pub(crate) fn run_cmd(cmd: &str) -> String {
     String::from_utf8(output.stdout).expect("Failed to convert file command output to String")
 }
 
-fn run_cmd_ignore_failure(cmd: &str) -> String {
+pub(crate) fn run_cmd_ignore_failure(cmd: &str) -> String {
     let cmds: Vec<&str> = cmd.split(' ').collect();
     match Command::new(cmds[0]).args(&cmds[1..]).output() {
         Ok(o) => String::from_utf8(o.stdout).unwrap_or_default(),
