@@ -8,8 +8,8 @@ use dhcproto::{
 use super::{
     BOOTREPLY, BOOTREQUEST, CHADDR, CLIENT_PORT, ClientReply, Delivery, DropReason, END, FILE,
     FLAG_BROADCAST, FLAGS, GIADDR, HEADER, HLEN, HOPS, HTYPE, HostAddresses, MAGIC_COOKIE,
-    MIN_MESSAGE, OP, OVERLOAD, PAD, RELAY_INFO, Reply, RxMeta, SERVER_PORT, SNAME, V4, YIADDR,
-    forward_reply, forward_request,
+    MIN_MESSAGE, OP, OVERLOAD, Origin, PAD, RELAY_INFO, Reply, RxMeta, SERVER_PORT, SNAME, V4,
+    YIADDR, forward_reply, forward_request,
 };
 use crate::{Config, iface::Interface};
 
@@ -34,6 +34,7 @@ pub(crate) fn interfaces() -> Vec<Interface> {
         ethernet: true,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
+        mtu: Some(1500),
     })
     .collect()
 }
@@ -73,7 +74,7 @@ pub(crate) fn options(options: &[u8]) -> Vec<u8> {
     [&MAGIC_COOKIE, options].concat()
 }
 
-fn discover() -> Vec<u8> {
+pub(crate) fn discover() -> Vec<u8> {
     message(BOOTREQUEST, &options(&[53, 1, 1, END]))
 }
 
@@ -121,7 +122,7 @@ fn request_with(
         &host,
     );
     match result {
-        Ok(()) => Ok(buf),
+        Ok(_) => Ok(buf),
         Err(reason) => {
             assert_eq!(buf, msg, "a dropped message was changed");
             Err(reason)
@@ -654,10 +655,10 @@ fn overloaded_fields_end_at_their_border() {
 
 /// Small and reproducible; the quality of the numbers doesn't matter here
 /// (splitmix64).
-struct Random(u64);
+pub(crate) struct Random(pub u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -665,7 +666,7 @@ impl Random {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, end: usize) -> usize {
+    pub(crate) fn below(&mut self, end: usize) -> usize {
         (self.next() % end as u64) as usize
     }
 }
@@ -673,7 +674,7 @@ impl Random {
 /// The options that some server may see: all up to the first one that is cut off,
 /// and those in the fields that an option 52 names. A server may take any of several,
 /// any byte of one, also one in another field, or both fields if it isn't 1 to 3.
-fn visible_codes(msg: &[u8]) -> Vec<u8> {
+pub(crate) fn visible_codes(msg: &[u8]) -> Vec<u8> {
     // also returns what the options 52 name
     fn codes(field: &[u8]) -> (Vec<u8>, u8) {
         let (mut codes, mut named, mut at) = (Vec::new(), 0, 0);
@@ -753,8 +754,13 @@ fn random_mutations() {
         let changed = |i: &usize| buf[*i] != msg[*i];
         match result {
             Err(_) => assert_eq!(buf, msg),
-            Ok(()) => {
+            Ok(origin) => {
                 requests += 1;
+                // no option 82 of ours beside that of a client or a device on its link
+                let codes = visible_codes(&buf);
+                if origin == Origin::Client {
+                    assert!(!codes.contains(&RELAY_INFO), "{buf:?}");
+                }
                 assert_eq!(buf[HOPS], msg[HOPS] + 1);
                 assert_ne!(buf[GIADDR..GIADDR + 4], [0; 4]);
                 let fields = [HOPS, GIADDR, GIADDR + 1, GIADDR + 2, GIADDR + 3];

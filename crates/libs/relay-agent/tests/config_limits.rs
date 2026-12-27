@@ -14,6 +14,7 @@ fn interfaces(clients: usize) -> Vec<Interface> {
         ethernet: true,
         v4: vec![net.parse().unwrap()],
         v6: vec![],
+        mtu: Some(1500),
     };
     let mut all = vec![interface("eth0".into(), 2, "192.0.2.2/24".into())];
     all.extend((0..clients).map(|i| {

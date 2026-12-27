@@ -60,6 +60,9 @@ drop_reasons! {
     BadSourcePort => "bad_source_port",
     /// a reply whose `giaddr` is that of no client interface
     UnknownGiaddr => "unknown_giaddr",
+    /// a reply to `upstream_address` whose circuit ID in option 82 is that of no client
+    /// interface, or that has none
+    UnknownCircuitId => "unknown_circuit_id",
     /// `yiaddr` or `chaddr` in a reply can't be that of a client
     BadClientAddress => "bad_client_address",
     /// DHCPv6: a request whose source address can't be answered
@@ -93,6 +96,9 @@ pub struct InterfaceCounters {
     pub replies: AtomicU64,
     /// messages the kernel didn't accept, for each destination
     pub send_errors: AtomicU64,
+    /// requests that were relayed without the configured option 82, because they would
+    /// have been too large or are plain BOOTP
+    pub option_82_omitted: AtomicU64,
     dropped: [AtomicU64; DropReason::ALL.len()],
 }
 
@@ -103,6 +109,7 @@ impl InterfaceCounters {
             requests: AtomicU64::new(0),
             replies: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            option_82_omitted: AtomicU64::new(0),
             dropped: [const { AtomicU64::new(0) }; DropReason::ALL.len()],
         }
     }
@@ -137,10 +144,15 @@ impl InterfaceCounters {
 
     /// The number of events counted so far.
     pub fn total(&self) -> u64 {
-        [&self.requests, &self.replies, &self.send_errors]
-            .into_iter()
-            .chain(&self.dropped)
-            .fold(0, |sum, counter| sum.wrapping_add(counter.load(Relaxed)))
+        [
+            &self.requests,
+            &self.replies,
+            &self.send_errors,
+            &self.option_82_omitted,
+        ]
+        .into_iter()
+        .chain(&self.dropped)
+        .fold(0, |sum, counter| sum.wrapping_add(counter.load(Relaxed)))
     }
 }
 

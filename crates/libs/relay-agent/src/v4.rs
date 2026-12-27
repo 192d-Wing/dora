@@ -2,7 +2,8 @@
 //!
 //! Both functions work on the bytes of the UDP datagram. A request is patched in
 //! place; a reply is only read, since "the relay agent MUST NOT modify any BOOTP
-//! field of the BOOTREPLY message" (RFC 1542 §4.1.2).
+//! field of the BOOTREPLY message" (RFC 1542 §4.1.2). Option 82 is added and removed
+//! in [`crate::option82`].
 
 use std::net::Ipv4Addr;
 
@@ -10,6 +11,7 @@ use crate::{
     config::{ClientReply, ClientV4, V4},
     counters::DropReason,
     iface::{HostAddresses, is_unicast},
+    option82,
 };
 
 /// BOOTPS, where servers and relay agents listen
@@ -18,11 +20,11 @@ pub const SERVER_PORT: u16 = 67;
 pub const CLIENT_PORT: u16 = 68;
 
 /// The fixed fields, up to and including `file`.
-const HEADER: usize = 236;
+pub(crate) const HEADER: usize = 236;
 /// "the minimal BOOTP header of 300 octets" (RFC 1542 §2.1). For requests only,
 /// see [`forward_reply`].
-const MIN_MESSAGE: usize = 300;
-const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
+pub(crate) const MIN_MESSAGE: usize = 300;
+pub(crate) const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 // offsets of the fields
 const OP: usize = 0;
@@ -31,7 +33,7 @@ const HLEN: usize = 2;
 const HOPS: usize = 3;
 const FLAGS: usize = 10;
 const YIADDR: usize = 16;
-const GIADDR: usize = 24;
+pub(crate) const GIADDR: usize = 24;
 const CHADDR: usize = 28;
 const SNAME: usize = 44;
 const FILE: usize = 108;
@@ -44,10 +46,10 @@ const HTYPE_ETHERNET: u8 = 1;
 /// the first byte of `flags`
 const FLAG_BROADCAST: u8 = 0x80;
 
-const PAD: u8 = 0;
+pub(crate) const PAD: u8 = 0;
 const OVERLOAD: u8 = 52;
-const RELAY_INFO: u8 = 82;
-const END: u8 = 255;
+pub(crate) const RELAY_INFO: u8 = 82;
+pub(crate) const END: u8 = 255;
 
 /// How a message arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,16 @@ pub struct RxMeta {
     pub destination: Ipv4Addr,
     /// the message didn't fit into the buffer
     pub truncated: bool,
+}
+
+/// Whether another relay agent, or a device on the client link, has already described
+/// where a request comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Neither: it had no `giaddr` and has no option 82.
+    Client,
+    /// It had one of them, so no option 82 may be added (RFC 3046 §2.1, §2.1.1).
+    Downstream,
 }
 
 /// Where a reply goes.
@@ -116,7 +128,7 @@ pub fn forward_request(
     client: &ClientV4,
     v4: &V4,
     host: &HostAddresses,
-) -> Result<(), DropReason> {
+) -> Result<Origin, DropReason> {
     if buf.len() < MIN_MESSAGE && !v4.accept_short_messages {
         return Err(DropReason::TooShort);
     }
@@ -137,7 +149,7 @@ pub fn forward_request(
     let hops = hops.checked_add(1).ok_or(DropReason::TooManyHops)?;
 
     let giaddr = addr::<GIADDR>(header);
-    if giaddr.is_unspecified() {
+    let origin = if giaddr.is_unspecified() {
         // "Relay agents receiving a DHCP packet from an untrusted circuit with
         // giaddr set to zero […] but with a Relay Agent Information option
         // already present in the packet SHALL discard the packet" (RFC 3046 §2.1)
@@ -145,6 +157,11 @@ pub fn forward_request(
             return Err(DropReason::UntrustedRelayInfo);
         }
         write(buf, GIADDR, &client.giaddr.octets())?;
+        if has_relay_info {
+            Origin::Downstream
+        } else {
+            Origin::Client
+        }
     } else {
         // "SHALL discard the packet if the giaddr spoofs a giaddr address
         // implemented by the local agent itself" (RFC 3046 §2.1.1)
@@ -160,11 +177,13 @@ pub fn forward_request(
             return Err(DropReason::BadGiaddr);
         }
         // otherwise giaddr MUST NOT be modified (RFC 1542 §4.1.1)
-    }
-    write(buf, HOPS, &[hops])
+        Origin::Downstream
+    };
+    write(buf, HOPS, &[hops])?;
+    Ok(origin)
 }
 
-fn write(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), DropReason> {
+pub(crate) fn write(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), DropReason> {
     buf.get_mut(at..)
         .and_then(|rest| rest.get_mut(..bytes.len()))
         .ok_or(DropReason::TooShort)?
@@ -172,7 +191,26 @@ fn write(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), DropReason> {
     Ok(())
 }
 
-/// Decide about a message from an upstream interface. It is forwarded unchanged.
+/// The interface that a reply with this `giaddr` is for.
+///
+/// "If the content of the 'giaddr' field does not match one of the relay agent's
+/// directly-connected logical interfaces, the BOOTREPLY messsage MUST be silently
+/// discarded" (RFC 1542 §4.1.2). Validation made sure that no two interfaces have the
+/// same, and that the address for link selection is none of them.
+fn find_client(buf: &[u8], giaddr: Ipv4Addr, v4: &V4) -> Result<usize, DropReason> {
+    let clients = &v4.client_interfaces;
+    if let Some(client) = clients.iter().position(|client| client.giaddr == giaddr) {
+        return Ok(client);
+    }
+    let mut link_selection = clients.iter().filter_map(ClientV4::link_selection);
+    if link_selection.any(|address| address == giaddr) {
+        return option82::find_client(buf, clients);
+    }
+    Err(DropReason::UnknownGiaddr)
+}
+
+/// Decide about a message from an upstream interface. It is forwarded unchanged, except
+/// for [`option82::remove`].
 ///
 /// Replies are accepted from the fixed fields on, whatever `accept_short_messages`
 /// is. RFC 1542 §2.1 recommends to check for 300 bytes here too, but RFC 2131 has
@@ -194,16 +232,7 @@ pub fn forward_reply(
     let header = check_header(buf, BOOTREPLY)?;
     check_destination(meta, host)?;
 
-    // "If the content of the 'giaddr' field does not match one of the relay
-    // agent's directly-connected logical interfaces, the BOOTREPLY messsage MUST
-    // be silently discarded" (RFC 1542 §4.1.2). Validation made sure that no two
-    // interfaces have the same.
-    let giaddr = addr::<GIADDR>(header);
-    let client = v4
-        .client_interfaces
-        .iter()
-        .position(|client| client.giaddr == giaddr)
-        .ok_or(DropReason::UnknownGiaddr)?;
+    let client = find_client(buf, addr::<GIADDR>(header), v4)?;
 
     let yiaddr = addr::<YIADDR>(header);
     // no address in a NAK or in the answer to an INFORM
@@ -232,13 +261,13 @@ pub fn forward_reply(
 
 /// The options of one field. Ends at the End option or at the end of the field;
 /// an option that goes past it is an error, and the last item.
-struct OptionWalker<'a> {
-    rest: &'a [u8],
+pub(crate) struct OptionWalker<'a> {
+    pub rest: &'a [u8],
 }
 
 /// Code of an option that doesn't fit into its field.
 #[derive(Debug, PartialEq, Eq)]
-struct Overrun(u8);
+pub(crate) struct Overrun(u8);
 
 impl<'a> Iterator for OptionWalker<'a> {
     type Item = Result<(u8, &'a [u8]), Overrun>;

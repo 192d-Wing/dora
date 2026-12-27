@@ -1,0 +1,12 @@
+# For tests/relay_option82.rs: an option 82 so long that not every answer has room for it.
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.1
+    upstream_address: 192.0.2.2
+client_interfaces:
+    - name: relayc1
+      v4:
+          option_82: { remote_id: "relay-7.example.com/relay-7.example.com/relay-7.example.com/relay-7.example.com/relay-7.example.com/relay-7.example.com/", max_packet_size: 700 }
+          link_selection: true
+          server_id_override: true

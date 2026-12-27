@@ -1,0 +1,18 @@
+# For tests/relay_option82.rs: the server answers to the upstream address, and clients
+# renew through the relay agent.
+upstream_interfaces: [relayup]
+v4:
+    servers:
+        - address: 192.0.2.1
+    upstream_address: 192.0.2.2
+client_interfaces:
+    - name: relayc1
+      v4:
+          option_82: { remote_id: relay-7 }
+          link_selection: true
+          server_id_override: true
+    - name: relayc2
+      v4:
+          option_82: { circuit_id: { hex: "0002" } }
+          link_selection: true
+          server_id_override: true

@@ -3,8 +3,9 @@
 //! §19).
 //!
 //! Messages are forwarded as they came, byte for byte, except for the header fields
-//! that a DHCPv4 relay agent has to change, and for the envelope around DHCPv6. They are never decoded and encoded
-//! again, which would lose what the codec doesn't model.
+//! that a DHCPv4 relay agent has to change, for option 82 if it is configured, and for the
+//! envelope around DHCPv6. They are never decoded and encoded again, which would lose what
+//! the codec doesn't model.
 //!
 //! What is trusted follows from the config: the role of the interface a message
 //! arrives on, and the servers' source addresses. Nothing in a packet decides it.
@@ -18,6 +19,7 @@ pub mod counters;
 pub mod iface;
 pub mod l2;
 pub mod limit;
+pub(crate) mod option82;
 pub mod relay;
 pub mod relay_v6;
 #[cfg(target_os = "linux")]

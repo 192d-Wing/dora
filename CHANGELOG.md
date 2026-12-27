@@ -43,6 +43,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a route to it through the interface. Clients with a link-local address, as is usual,
     need none.
   - Relay agents on a client link have to send from port 547.
+- `dora-relay` can add option 82 to DHCPv4 requests, and has two features that build on it.
+  All are off by default and set for each client interface; the other two need
+  `option_82`. Try them with your servers first. dora's support all three. See
+  [docs/relay.md](docs/relay.md#option-82).
+  - `option_82` tells the servers where a request comes from: a circuit ID, by default the
+    name of the interface, and if you like a remote ID. The relay agent removes the option
+    from the replies.
+  - `link_selection` is for servers that can't reach the relay agent's address on the
+    client's link. They answer to `v4.upstream_address` instead. Every server has to
+    support RFC 3527 and return option 82 as it got it, or clients get no address or one
+    of the wrong network.
+  - `server_id_override` has clients renew and release through the relay agent, so that
+    these messages get option 82 too. Every server has to support RFC 5107.
+
+  Before you use them:
+  - A request that would be too large with option 82 is relayed without it, and counted in
+    `option_82_omitted`. A client can cause that, so don't give a request more rights
+    because the option is missing.
+  - With `server_id_override`, set `v4.accept_short_messages: true`. Some clients send
+    renewals and releases of less than 300 bytes, which are dropped otherwise.
+  - With `server_id_override`, several servers have to share their leases, as dora's do with
+    one database. Clients can't renew while the relay agent is down.
 - A container image for `dora-relay`, `ghcr.io/192d-wing/usg-dora-relay`, for amd64 and
   arm64, and an example of a systemd service, `deploy/examples/dora-relay.service`.
   Started as documented, the relay agent runs without root and with no other capabilities

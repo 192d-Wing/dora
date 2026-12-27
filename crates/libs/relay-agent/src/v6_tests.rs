@@ -46,6 +46,7 @@ pub(crate) fn interfaces() -> Vec<Interface> {
                 flags: 0x80,
             })
             .collect(),
+        mtu: Some(1500),
     })
     .collect()
 }

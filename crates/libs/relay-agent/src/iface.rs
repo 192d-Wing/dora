@@ -18,6 +18,8 @@ pub struct Interface {
     pub v4: Vec<Ipv4Net>,
     /// the same for IPv6; read only if it is relayed, see `read_v6`
     pub v6: Vec<AddressV6>,
+    /// size of the largest IP packet; read only if it is needed, see `read_mtu`
+    pub mtu: Option<u32>,
 }
 
 /// An IPv6 address of an interface.
@@ -253,6 +255,50 @@ pub(crate) fn members_v6(group: Ipv6Addr) -> std::io::Result<HashSet<u32>> {
     parse_igmp6(&text, group).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
+/// Read the MTU of those `interfaces` that `names` has. One that disappeared in the
+/// meantime keeps `None`.
+#[cfg(target_os = "linux")]
+pub fn read_mtu(interfaces: &mut [Interface], names: &[String]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+
+    // any socket will do (netdevice(7))
+    let flags = SockFlag::SOCK_CLOEXEC;
+    let fd = socket(AddressFamily::Inet, SockType::Datagram, flags, None)?;
+    let wanted = interfaces
+        .iter_mut()
+        .filter(|iface| names.contains(&iface.name));
+    for iface in wanted {
+        let mut request = libc::ifreq {
+            ifr_name: [0; libc::IFNAMSIZ],
+            ifr_ifru: libc::__c_anonymous_ifr_ifru { ifru_mtu: 0 },
+        };
+        // The last byte stays 0. The kernel has no longer names.
+        let to = request.ifr_name.iter_mut().take(libc::IFNAMSIZ - 1);
+        for (to, from) in to.zip(iface.name.bytes()) {
+            *to = libc::c_char::from_ne_bytes([from]);
+        }
+        // SAFETY: the descriptor is open. The pointer is to an `ifreq`, the size that the
+        // kernel copies in and out before the call returns. For this request it uses only the
+        // name, which is initialized and ends with a 0.
+        let result =
+            unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFMTU as _, &raw mut request) };
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENODEV) {
+                continue;
+            }
+            return Err(err);
+        }
+        // SAFETY: this member was written above, and by the kernel if the call succeeded.
+        // Every value is a valid integer.
+        let mtu = unsafe { request.ifr_ifru.ifru_mtu };
+        iface.mtu = u32::try_from(mtu).ok();
+    }
+    Ok(())
+}
+
 /// Read the interfaces and their IPv4 addresses from the kernel.
 #[cfg(target_os = "linux")]
 pub fn interfaces() -> std::io::Result<Vec<Interface>> {
@@ -271,6 +317,7 @@ pub fn interfaces() -> std::io::Result<Vec<Interface>> {
                 ethernet: link.hatype() == libc::ARPHRD_ETHER,
                 v4: Vec::new(),
                 v6: Vec::new(),
+                mtu: None,
             })
         })
         .collect();
@@ -327,6 +374,7 @@ mod tests {
                 .map(|net| net.parse().unwrap())
                 .collect(),
             v6: Vec::new(),
+            mtu: Some(1500),
         };
         let host = HostAddresses::new(&[iface]);
         assert!(host.is_broadcast(Ipv4Addr::BROADCAST));
@@ -453,6 +501,7 @@ fe800000000000000000000000000001 0a 40 20 c8 eth1.100
                     flags: 0x80,
                 })
                 .into(),
+            mtu: Some(1500),
         };
         let host = HostAddressesV6::new(&[
             iface("eth0", ["2001:db8::1/64", "fe80::2/64"]),

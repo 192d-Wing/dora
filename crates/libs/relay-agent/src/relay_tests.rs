@@ -7,7 +7,10 @@ use std::{
 };
 
 use super::{DropReason, InterfaceCounters, Network, Relay, RxMeta, V4};
-use crate::v4::tests::{config, from_client, from_server, interfaces, message, options, reply};
+use crate::{
+    config::Option82,
+    v4::tests::{Random, config, from_client, from_server, interfaces, message, options, reply},
+};
 
 const ETH1: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const YIADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
@@ -440,4 +443,287 @@ fn logging_counters_keeps_them() {
     assert_eq!(test.counters("eth1").requests.load(Relaxed), 1);
     assert_eq!(test.relay.state.logged.len(), test.relay.counters().count());
     assert_eq!(test.relay.state.logged[0], 1);
+}
+
+const UPSTREAM: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+/// Both links with link selection and server identifier override
+fn with_option_82() -> Test {
+    Test::new(|config| {
+        for client in &mut config.client_interfaces {
+            client.option_82 = Some(Option82 {
+                circuit_id: Some(client.name.clone().into_bytes()),
+                remote_id: None,
+                relay_flags: true,
+                link_selection: Some(UPSTREAM),
+                server_id_override: true,
+                max_packet_size: None,
+            });
+        }
+        config.upstream_address = Some(UPSTREAM);
+        config.servers.truncate(1);
+    })
+}
+
+/// The option 82 of a request from the link with this index, name and address
+fn info(name: &str, giaddr: Ipv4Addr, flags: u8) -> Vec<u8> {
+    let [a, b, c, d] = giaddr.octets();
+    [
+        &[82, 21, 1, 4][..],
+        name.as_bytes(),
+        &[5, 4, a, b, c, 0, 10, 1, flags, 11, 4, a, b, c, d],
+    ]
+    .concat()
+}
+
+/// T-82, T-5107: from both links, by broadcast and by unicast to the relay agent, and
+/// back. The circuit ID leads each reply to its link.
+#[test]
+fn link_selection_and_override() {
+    let mut test = with_option_82();
+    let eth2 = Ipv4Addr::new(203, 0, 113, 1);
+    for (ifindex, name, giaddr) in [(3, "eth1", ETH1), (4, "eth2", eth2)] {
+        // the broadcast address of the link isn't unicast either
+        let [a, b, c, _] = giaddr.octets();
+        let directed = Ipv4Addr::new(a, b, c, 255);
+        for (destination, flags) in [
+            (Ipv4Addr::BROADCAST, 0),
+            (directed, 0),
+            (giaddr, 0x80),
+            (UPSTREAM, 0x80),
+        ] {
+            let meta = RxMeta {
+                ifindex,
+                destination,
+                ..from_client()
+            };
+            let sent = test.handle(&discover(), meta);
+            let [Sent::Server(UPSTREAM, _, request)] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(request[24..28], UPSTREAM.octets());
+            let expected = [&[53, 1, 1][..], &info(name, giaddr, flags), &[255]].concat();
+            assert_eq!(request[240..240 + expected.len()], expected);
+
+            let mut answer = request.clone();
+            answer[0] = 2;
+            answer[16..20].copy_from_slice(&YIADDR.octets());
+            let sent = test.handle(&answer, from_server());
+            let [Sent::Frame(to, _, packet)] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(*to, ifindex);
+            // the client sees the address on its own link as the sender
+            assert_eq!(packet[12..16], giaddr.octets());
+            // the rest of the answer, with `giaddr` (RFC 1542 §4.1.2)
+            let mut left = answer.clone();
+            left[243..].fill(0);
+            left[243] = 255;
+            assert_eq!(packet[28..], left);
+        }
+        assert_eq!(test.counters(name).replies.load(Relaxed), 4);
+        assert_eq!(test.counters(name).option_82_omitted.load(Relaxed), 0);
+    }
+}
+
+/// A reply to the address for link selection that can't be assigned reaches nobody. One
+/// to the address of a link does, as for a message that was too large for the option.
+#[test]
+fn replies_with_link_selection() {
+    let mut test = with_option_82();
+    let unknown = |test: &Test| test.counters("eth0").dropped(DropReason::UnknownCircuitId);
+    let mut msg = reply(UPSTREAM, YIADDR);
+    assert_eq!(test.handle(&msg, from_server()), []);
+    msg[243..250].copy_from_slice(&[82, 4, 1, 2, b'e', b't', 255]);
+    assert_eq!(test.handle(&msg, from_server()), []);
+    assert_eq!(unknown(&test), 2);
+
+    // our circuit ID doesn't help with an address that no request had
+    for giaddr in [[192, 0, 2, 3], [198, 51, 100, 77], [0; 4]] {
+        let mut msg = reply(giaddr.into(), YIADDR);
+        msg[243..252].copy_from_slice(&[82, 6, 1, 4, b'e', b't', b'h', b'1', 255]);
+        assert_eq!(test.handle(&msg, from_server()), [], "{giaddr:?}");
+    }
+    assert_eq!(test.counters("eth0").dropped(DropReason::UnknownGiaddr), 3);
+
+    // it is the `giaddr` of the link that decides then, not the circuit ID
+    let mut msg = reply(ETH1, YIADDR);
+    msg[243..252].copy_from_slice(&[82, 6, 1, 4, b'e', b't', b'h', b'2', 255]);
+    let sent = test.handle(&msg, from_server());
+    let [Sent::Frame(3, _, packet)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(packet[28 + 240..28 + 244], [53, 1, 2, 255]);
+    // malformed, so ours may still be in there
+    let mut msg = reply(ETH1, YIADDR);
+    msg[243..245].copy_from_slice(&[82, 255]);
+    assert_eq!(test.handle(&msg, from_server()), []);
+    assert_eq!(test.counters("eth0").dropped(DropReason::BadOptions), 1);
+}
+
+/// T-82: without room for the option the message goes on without it, and with the
+/// `giaddr` of its link even with link selection.
+#[test]
+fn option_82_omitted() {
+    let mut test = with_option_82();
+    let mut full = discover();
+    full.pop();
+    full.push(255);
+    full[243] = 224;
+    full[244] = (300 - 245 - 1) as u8;
+    let mut mtu = |mtus: [Option<u32>; 2]| {
+        let mut interfaces = interfaces();
+        // that of a client link doesn't matter
+        (interfaces[0].mtu, interfaces[1].mtu) = (mtus[0], mtus[1]);
+        test.relay.update_interfaces(&interfaces);
+        let sent = test.handle(&full, from_client());
+        let omitted = test.counters("eth1").option_82_omitted.load(Relaxed);
+        let [Sent::Server(source, _, msg)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(msg[24..28], source.octets());
+        (*source, msg.len(), omitted)
+    };
+    assert_eq!(mtu([Some(300 + 23 + 28), Some(68)]), (UPSTREAM, 323, 0));
+    assert_eq!(mtu([Some(300 + 23 + 27), Some(1500)]), (ETH1, 300, 1));
+    // not known: it might be too large
+    assert_eq!(mtu([None, Some(1500)]), (ETH1, 300, 2));
+
+    // plain BOOTP
+    let sent = test.handle(&message(1, &[]), from_client());
+    assert!(matches!(&sent[..], [Sent::Server(ETH1, ..)]), "{sent:?}");
+    let counters = test.counters("eth1");
+    assert_eq!(counters.option_82_omitted.load(Relaxed), 3);
+    assert_eq!(counters.requests.load(Relaxed), 4);
+}
+
+/// From a link with other devices: their option 82 stays alone, in both directions, and
+/// what was relayed before gets none.
+#[test]
+fn no_second_option_82() {
+    let mut test = with_option_82();
+    let mut client = test.relay.config.client_interfaces.remove(0);
+    client.downstream_relays = true;
+    test.relay.config.client_interfaces.insert(0, client);
+    let theirs = options(&[53, 1, 1, 82, 3, 1, 1, 7, 255]);
+    for giaddr in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(198, 51, 100, 77)] {
+        let mut msg = message(1, &theirs);
+        msg[24..28].copy_from_slice(&giaddr.octets());
+        let sent = test.handle(&msg, from_client());
+        msg[3] = 1;
+        if giaddr.is_unspecified() {
+            msg[24..28].copy_from_slice(&ETH1.octets());
+        }
+        let server = test.relay.config.servers[0];
+        assert_eq!(sent, [Sent::Server(ETH1, server, msg)]);
+    }
+    assert_eq!(test.counters("eth1").option_82_omitted.load(Relaxed), 0);
+    let mut answer = reply(ETH1, YIADDR);
+    answer[236..236 + theirs.len()].copy_from_slice(&theirs);
+    let sent = test.handle(&answer, from_server());
+    let [Sent::Frame(3, _, packet)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(packet[28..], answer);
+    // from any other link it is still refused, or it could be taken for ours
+    let meta = RxMeta {
+        ifindex: 4,
+        ..from_client()
+    };
+    assert_eq!(test.handle(&message(1, &theirs), meta), []);
+    let dropped = test
+        .counters("eth2")
+        .dropped(DropReason::UntrustedRelayInfo);
+    assert_eq!(dropped, 1);
+}
+
+/// Without the address the servers answer to, nothing is relayed. The subnet is always
+/// the current one.
+#[test]
+fn changes_with_link_selection() {
+    let mut test = with_option_82();
+    let mut changed = interfaces();
+    changed[0].v4 = vec!["192.0.2.3/24".parse().unwrap()];
+    test.relay.update_interfaces(&changed);
+    assert_eq!(test.handle(&discover(), from_client()), []);
+    // it can be on any interface
+    changed[2].v4.push("192.0.2.2/32".parse().unwrap());
+    changed[1].v4 = vec!["198.51.100.1/16".parse().unwrap()];
+    test.relay.update_interfaces(&changed);
+    let sent = test.handle(&discover(), from_client());
+    let [Sent::Server(UPSTREAM, _, msg)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(msg[251..257], [5, 4, 198, 51, 0, 0]);
+}
+
+/// Without the settings for option 82, everything is as before they existed: requests
+/// differ from what came in only in `hops` and `giaddr`, and replies in nothing.
+#[test]
+fn nothing_changes_without_option_82() {
+    let mut test = Test::new(|config| config.servers.truncate(1));
+    test.relay.config.client_interfaces[0].rate_limit = u32::MAX;
+    let mut interfaces = interfaces();
+    // what isn't read then
+    interfaces.iter_mut().for_each(|iface| iface.mtu = None);
+    test.relay.update_interfaces(&interfaces);
+    let server = test.relay.config.servers[0];
+    let mut random = Random(82);
+    let (mut requests, mut replies) = (0, 0);
+    for _ in 0..50_000 {
+        let mut msg = [discover(), reply(ETH1, YIADDR)][random.below(2)].clone();
+        for _ in 0..random.below(5) {
+            let at = 236 + random.below(msg.len() - 236);
+            msg[at] = [random.next() as u8, 82, 52, 255, 0][random.below(5)];
+        }
+        msg.resize(300 + random.below(2000), random.next() as u8);
+        test.now += Duration::from_secs(1);
+        if msg[0] == 1 {
+            let sent = test.handle(&msg, from_client());
+            msg[3] = 1;
+            msg[24..28].copy_from_slice(&ETH1.octets());
+            if !sent.is_empty() {
+                assert_eq!(sent, [Sent::Server(ETH1, server, msg)]);
+                requests += 1;
+            }
+        } else {
+            let sent = test.handle(&msg, from_server());
+            let [Sent::Frame(3, _, packet)] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(packet[28..], msg);
+            replies += 1;
+        }
+    }
+    assert!(requests > 5_000 && replies > 5_000, "{requests} {replies}");
+    assert_eq!(test.counters("eth1").option_82_omitted.load(Relaxed), 0);
+}
+
+/// The route decides which upstream interface a message leaves by, so the smallest MTU
+/// counts. One that isn't known counts too, but not that of an interface that is gone.
+#[test]
+fn mtu_of_several_upstream_interfaces() {
+    let mut test = with_option_82();
+    test.relay.config.upstream_interfaces.push("eth9".into());
+    let mut mtu = |eth0: Option<u32>, eth9: Option<Option<u32>>| {
+        let mut interfaces = interfaces();
+        interfaces[0].mtu = eth0;
+        if let Some(mtu) = eth9 {
+            let mut other = interfaces[0].clone();
+            (other.name, other.index, other.mtu) = ("eth9".into(), 9, mtu);
+            other.v4.clear();
+            interfaces.push(other);
+        }
+        test.relay.update_interfaces(&interfaces);
+        let sent = test.handle(&discover(), from_client());
+        let [Sent::Server(source, ..)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        *source == UPSTREAM
+    };
+    assert!(mtu(Some(1500), Some(Some(328))));
+    assert!(!mtu(Some(1500), Some(Some(327))));
+    assert!(!mtu(Some(327), Some(Some(1500))));
+    assert!(!mtu(Some(1500), Some(None)));
+    assert!(mtu(Some(1500), None));
 }

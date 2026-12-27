@@ -50,6 +50,11 @@
                         }
                     }
                 },
+                "upstream_address": {
+                    "description": "address of this host that servers answer to instead of `giaddr` of the client interface, for interfaces with `link_selection`; needed then, and refused if there are none",
+                    "type": ["string", "null"],
+                    "format": "ipv4"
+                },
                 "max_hops": {
                     "description": "requests with a higher `hops` are dropped",
                     "type": "integer",
@@ -157,8 +162,54 @@
                                 "description": "address of this interface to relay with (default: its only IPv4 address)",
                                 "type": ["string", "null"],
                                 "format": "ipv4"
+                            },
+                            "option_82": {
+                                "description": "tell the servers with option 82 (RFC 3046) where a request comes from; `{}` for the defaults, off if left out. At most 255 bytes in all",
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "circuit_id": {
+                                        "description": "identifies the interface, 1 to 128 bytes, different for each one (default: `name`; `false`: not sent)",
+                                        "oneOf": [
+                                            { "type": "boolean" },
+                                            { "$ref": "#/definitions/identifier" }
+                                        ]
+                                    },
+                                    "remote_id": {
+                                        "description": "1 to 128 bytes, globally unique (default: not sent)",
+                                        "$ref": "#/definitions/identifier"
+                                    },
+                                    "relay_flags": {
+                                        "description": "tell the servers whether the client sent the message by unicast (RFC 5010)",
+                                        "type": "boolean",
+                                        "default": true
+                                    },
+                                    "max_packet_size": {
+                                        "description": "relay a request without option 82 if it would be larger, in bytes with IP and UDP header (default: the smallest MTU of the upstream interfaces)",
+                                        "type": ["integer", "null"],
+                                        "minimum": 328,
+                                        "maximum": 65535
+                                    }
+                                }
+                            },
+                            "link_selection": {
+                                "description": "tell the servers the network of the client in option 82, and have them answer to `v4.upstream_address` (RFC 3527); every server has to support it",
+                                "type": "boolean",
+                                "default": false
+                            },
+                            "server_id_override": {
+                                "description": "have clients renew and release through the relay agent (RFC 5107); every server has to support it, and several have to share their leases",
+                                "type": "boolean",
+                                "default": false
                             }
-                        }
+                        },
+                        "if": {
+                            "anyOf": [
+                                { "required": ["link_selection"], "properties": { "link_selection": { "const": true } } },
+                                { "required": ["server_id_override"], "properties": { "server_id_override": { "const": true } } }
+                            ]
+                        },
+                        "then": { "required": ["option_82"] }
                     },
                     "v6": {
                         "description": "relay DHCPv6 from this interface; `{}` for the defaults",
@@ -172,21 +223,7 @@
                             },
                             "interface_id": {
                                 "description": "Interface-Id option, 1 to 128 bytes, different for each interface (default: `name`)",
-                                "oneOf": [
-                                    { "type": "null" },
-                                    { "type": "string", "minLength": 1, "maxLength": 128 },
-                                    {
-                                        "type": "object",
-                                        "required": ["hex"],
-                                        "additionalProperties": false,
-                                        "properties": {
-                                            "hex": {
-                                                "type": "string",
-                                                "pattern": "^([0-9A-Fa-f]{2}){1,128}$"
-                                            }
-                                        }
-                                    }
-                                ]
+                                "$ref": "#/definitions/identifier"
                             }
                         }
                     }
@@ -199,6 +236,23 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 15
+        },
+        "identifier": {
+            "oneOf": [
+                { "type": "null" },
+                { "type": "string", "minLength": 1, "maxLength": 128 },
+                {
+                    "type": "object",
+                    "required": ["hex"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "hex": {
+                            "type": "string",
+                            "pattern": "^([0-9A-Fa-f]{2}){1,128}$"
+                        }
+                    }
+                }
+            ]
         },
         "ipv6_network": {
             "description": "IPv6 network, /48 or longer",

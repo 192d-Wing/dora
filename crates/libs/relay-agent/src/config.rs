@@ -10,8 +10,11 @@ use std::{
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
-use crate::iface::{
-    AddressV6, HostAddresses, Interface, addresses_v6, is_global_v6, is_unicast, is_unicast_v6,
+use crate::{
+    iface::{
+        AddressV6, HostAddresses, Interface, addresses_v6, is_global_v6, is_unicast, is_unicast_v6,
+    },
+    option82,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +50,7 @@ pub mod wire {
         match Option::deserialize(deserializer)? {
             Some(section) => Ok(Some(section)),
             None => Err(D::Error::custom(
-                "`v4` or `v6` is empty; leave it out, or write `{}` for the defaults",
+                "`v4`, `v6` or `option_82` is empty; leave it out, or write `{}` for the defaults",
             )),
         }
     }
@@ -70,6 +73,9 @@ pub mod wire {
     pub struct V4 {
         /// Every request goes to each of them.
         pub servers: Vec<Server>,
+        /// Address of this host that servers answer to, instead of that on the client link,
+        /// for interfaces with `link_selection`.
+        pub upstream_address: Option<Ipv4Addr>,
         /// Requests with a higher `hops` are dropped.
         #[serde(default = "default_max_hops")]
         pub max_hops: u8,
@@ -145,6 +151,43 @@ pub mod wire {
     pub struct ClientV4 {
         /// Default: the interface's only IPv4 address.
         pub giaddr: Option<Ipv4Addr>,
+        /// Tell the servers with option 82 where a request comes from (RFC 3046).
+        #[serde(default, deserialize_with = "section")]
+        pub option_82: Option<Option82>,
+        /// Tell them the client's subnet in option 82, so that `giaddr` can be
+        /// `upstream_address` (RFC 3527).
+        #[serde(default)]
+        pub link_selection: bool,
+        /// Have clients renew through the relay agent (RFC 5107).
+        #[serde(default)]
+        pub server_id_override: bool,
+    }
+
+    /// What option 82 has in it.
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Option82 {
+        /// Identifies the interface. Default: its name.
+        pub circuit_id: Option<CircuitId>,
+        /// Default: none.
+        pub remote_id: Option<Identifier>,
+        /// Whether the client sent the message by unicast (RFC 5010).
+        #[serde(default = "default_relay_flags")]
+        pub relay_flags: bool,
+        /// Larger packets are relayed without the option. In bytes, with the IP and UDP
+        /// headers. Default: the smallest MTU of the upstream interfaces.
+        pub max_packet_size: Option<u16>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "expected `circuit_id` to be a string, {hex: \"0102\"}, or false for none"
+    )]
+    pub enum CircuitId {
+        /// `true` is the default
+        Enabled(bool),
+        Identifier(Identifier),
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -160,7 +203,7 @@ pub mod wire {
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(
         untagged,
-        expecting = "expected `interface_id` to be a string, or {hex: \"0102\"}"
+        expecting = "expected an identifier (`interface_id`, `remote_id`) to be a string, or {hex: \"0102\"}"
     )]
     pub enum Identifier {
         Text(String),
@@ -181,6 +224,10 @@ pub mod wire {
     fn default_rate_limit() -> u32 {
         1000
     }
+
+    fn default_relay_flags() -> bool {
+        true
+    }
 }
 
 pub use wire::ClientReply;
@@ -199,6 +246,8 @@ pub struct V4 {
     pub servers: Vec<Ipv4Addr>,
     /// `reply_from` of all servers
     pub reply_from: Vec<Ipv4Net>,
+    /// `giaddr` for link selection. No client interface has it as its own.
+    pub upstream_address: Option<Ipv4Addr>,
     pub max_hops: u8,
     pub client_reply: ClientReply,
     pub accept_short_messages: bool,
@@ -214,6 +263,27 @@ pub struct ClientV4 {
     /// Our address on this link, and on no other. It identifies the link to the
     /// server, and to us in the server's reply.
     pub giaddr: Ipv4Addr,
+    pub option_82: Option<Option82>,
+}
+
+impl ClientV4 {
+    /// The `giaddr` of requests with link selection, if that is used.
+    pub fn link_selection(&self) -> Option<Ipv4Addr> {
+        self.option_82.as_ref()?.link_selection
+    }
+}
+
+/// What option 82 has in it: 1 to 255 bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Option82 {
+    /// No other interface has the same.
+    pub circuit_id: Option<Vec<u8>>,
+    pub remote_id: Option<Vec<u8>>,
+    pub relay_flags: bool,
+    /// [`V4::upstream_address`], if link selection is used. There is a circuit ID then.
+    pub link_selection: Option<Ipv4Addr>,
+    pub server_id_override: bool,
+    pub max_packet_size: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +324,19 @@ const MIN_REPLY_FROM_V6: u8 = 48;
 /// upstream.
 const MAX_REPLY_FROM: usize = 16;
 const MAX_IDENTIFIER: usize = 128;
+/// 300 bytes of DHCP with the IP and UDP headers
+const MIN_PACKET_SIZE: u16 = 328;
+
+impl V4 {
+    /// Whether the MTU of the upstream interfaces limits a message.
+    pub fn needs_mtu(&self) -> bool {
+        let mut options = self
+            .client_interfaces
+            .iter()
+            .filter_map(|c| c.option_82.as_ref());
+        options.any(|option_82| option_82.max_packet_size.is_none())
+    }
+}
 
 impl Config {
     /// Parse a config file and validate it against the interfaces of this host.
@@ -263,8 +346,9 @@ impl Config {
 
     /// What probably won't work, though it could: servers that are on a link where
     /// no replies are accepted. A more specific route may lead to them through an
-    /// upstream interface, which the addresses of this host don't tell. And DHCPv6
-    /// servers that are told a source address they can't reach.
+    /// upstream interface, which the addresses of this host don't tell. DHCPv6
+    /// servers that are told a source address they can't reach. And what works only with
+    /// servers that support it, which the relay agent can't find out.
     pub fn warnings(&self, interfaces: &[Interface]) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(v4) = &self.v4 {
@@ -276,6 +360,7 @@ impl Config {
                 &v4.upstream_interfaces,
                 interfaces,
             );
+            warn_server_support(&mut warnings, v4);
         }
         if let Some(v6) = &self.v6 {
             let key = if v6.servers.is_empty() {
@@ -354,6 +439,47 @@ fn warn_elsewhere(
                 "{key}: {kind} {value} is on the link of {name:?}, which is not an upstream \
                  interface; replies from there are dropped, unless a more specific route goes \
                  through an upstream interface"
+            ));
+        }
+    }
+}
+
+/// The names of the client interfaces for whose option 82 this is true.
+fn names_with(v4: &V4, has: impl Fn(&Option82) -> bool) -> Option<String> {
+    let clients = v4.client_interfaces.iter();
+    let clients = clients.filter(|client| client.option_82.as_ref().is_some_and(&has));
+    let names: Vec<_> = clients.map(|client| client.name.as_str()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// The part of [`Config::warnings`] about option 82.
+fn warn_server_support(warnings: &mut Vec<String>, v4: &V4) {
+    // "It is important to ensure, using administrative techniques, that any relay agent
+    // employing this sub-option is directed to only send packets to a server that supports
+    // this sub-option" (RFC 3527 §3); RFC 5107 §4 is similar
+    if let Some(names) = names_with(v4, |option_82| option_82.link_selection.is_some()) {
+        warnings.push(format!(
+            "link_selection on {names}: every DHCPv4 server has to support it (RFC 3527) and to \
+             return option 82; others give clients addresses of the wrong network, or none"
+        ));
+    }
+    if let Some(names) = names_with(v4, |option_82| option_82.server_id_override) {
+        warnings.push(format!(
+            "server_id_override on {names}: every DHCPv4 server has to support it (RFC 5107)"
+        ));
+        if v4.servers.len() > 1 {
+            warnings.push(format!(
+                "server_id_override on {names}: the {} servers have to share their leases, since \
+                 none can tell any more which of them a client chose",
+                v4.servers.len()
+            ));
+        }
+        // Without the override, these go to the server directly.
+        if !v4.accept_short_messages {
+            warnings.push(format!(
+                "v4.accept_short_messages: is `false`, so with server_id_override on {names}, \
+                 renewals and releases of clients that send less than 300 bytes are dropped; `true` \
+                 relays them"
             ));
         }
     }
@@ -438,6 +564,9 @@ impl wire::Config {
         {
             return invalid("v4", "no client interface has `v4`");
         }
+        if let Some(v4) = &v4 {
+            v4.check_upstream_address(&host)?;
+        }
         if v6
             .as_ref()
             .is_some_and(|v6| v6.client_interfaces.is_empty())
@@ -475,8 +604,10 @@ impl wire::ClientInterface {
             let Some(v4) = v4 else {
                 return invalid(format!("{key}.v4"), "needs `v4` with the servers");
             };
+            let key = format!("{key}.v4");
             v4.client_interfaces.push(ClientV4 {
-                giaddr: v4.giaddr(&format!("{key}.v4.giaddr"), wire.giaddr, iface, host)?,
+                giaddr: v4.giaddr(&format!("{key}.giaddr"), wire.giaddr, iface, host)?,
+                option_82: wire.option_82(&key, &self.name, self.downstream_relays, v4)?,
                 name: self.name.clone(),
                 downstream_relays: self.downstream_relays,
                 rate_limit: self.rate_limit,
@@ -514,6 +645,133 @@ impl V4 {
             return invalid(key, format!("{giaddr} is used by another interface"));
         }
         Ok(giaddr)
+    }
+}
+
+impl V4 {
+    /// Whether servers can answer to it, it is used, and it can't be taken for the `giaddr`
+    /// of a client interface.
+    fn check_upstream_address(&self, host: &HostAddresses) -> Result<(), ConfigError> {
+        let Some(address) = self.upstream_address else {
+            return Ok(());
+        };
+        let key = "v4.upstream_address";
+        if !can_be_giaddr(address, host) {
+            return invalid(key, format!("{address} can't be used as giaddr"));
+        }
+        if !host.is_local(address) {
+            return invalid(key, format!("{address} is not an address of this host"));
+        }
+        let clients = &self.client_interfaces;
+        if clients.iter().all(|c| c.link_selection().is_none()) {
+            return invalid(key, "no client interface has `link_selection`");
+        }
+        // which link a reply to it is for would not be clear
+        if let Some(client) = clients.iter().find(|c| c.giaddr == address) {
+            let name = &client.name;
+            return invalid(key, format!("{address} is the `giaddr` of {name:?}"));
+        }
+        Ok(())
+    }
+
+    /// An error if one of the interfaces before has the same circuit ID or remote ID: a
+    /// reply could not be assigned to one of them, or an identifier would not be unique.
+    fn check_unique(&self, key: &str, option_82: &Option82) -> Result<(), ConfigError> {
+        for client in &self.client_interfaces {
+            let Some(other) = &client.option_82 else {
+                continue;
+            };
+            for (name, ours, theirs) in [
+                ("circuit_id", &option_82.circuit_id, &other.circuit_id),
+                ("remote_id", &option_82.remote_id, &other.remote_id),
+            ] {
+                if ours.is_some() && ours == theirs {
+                    let reason = format!("is the same as that of {:?}", client.name);
+                    return invalid(format!("{key}.{name}"), reason);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl wire::ClientV4 {
+    /// An error if a setting is on without another one that it needs.
+    fn check_needs(&self, key: &str, v4: &V4) -> Result<(), ConfigError> {
+        for (name, set) in [
+            ("link_selection", self.link_selection),
+            ("server_id_override", self.server_id_override),
+        ] {
+            if set && self.option_82.is_none() {
+                let reason = "needs `option_82`, which it is a part of";
+                return invalid(format!("{key}.{name}"), reason);
+            }
+        }
+        if self.link_selection && v4.upstream_address.is_none() {
+            return invalid(
+                format!("{key}.link_selection"),
+                "needs `v4.upstream_address`",
+            );
+        }
+        Ok(())
+    }
+
+    /// What option 82 has in it on the interface `name`, `None` if it isn't added. `v4`
+    /// has the interfaces before.
+    fn option_82(
+        self,
+        key: &str,
+        name: &str,
+        downstream_relays: bool,
+        v4: &V4,
+    ) -> Result<Option<Option82>, ConfigError> {
+        self.check_needs(key, v4)?;
+        let link_selection_key = format!("{key}.link_selection");
+        let Some(wire) = self.option_82 else {
+            return Ok(None);
+        };
+        let key = format!("{key}.option_82");
+        let circuit_id = match wire.circuit_id {
+            None | Some(wire::CircuitId::Enabled(true)) => Some(name.as_bytes().to_vec()),
+            Some(wire::CircuitId::Enabled(false)) => None,
+            Some(wire::CircuitId::Identifier(id)) => Some(id.bytes(&format!("{key}.circuit_id"))?),
+        };
+        let remote_id = wire
+            .remote_id
+            .map(|id| id.bytes(&format!("{key}.remote_id")));
+        if wire
+            .max_packet_size
+            .is_some_and(|size| size < MIN_PACKET_SIZE)
+        {
+            let reason = format!("must be {MIN_PACKET_SIZE} to {}", u16::MAX);
+            return invalid(format!("{key}.max_packet_size"), reason);
+        }
+        // the reply is assigned to the interface by it
+        if self.link_selection && circuit_id.is_none() {
+            return invalid(link_selection_key, "needs a `circuit_id` in `option_82`");
+        }
+        if downstream_relays && circuit_id.is_none() {
+            return invalid(
+                format!("{key}.circuit_id"),
+                "is needed with `downstream_relays`, to tell our option 82 in a reply from that \
+                 of another device",
+            );
+        }
+        let option_82 = Option82 {
+            circuit_id,
+            remote_id: remote_id.transpose()?,
+            relay_flags: wire.relay_flags,
+            link_selection: v4.upstream_address.filter(|_| self.link_selection),
+            server_id_override: self.server_id_override,
+            max_packet_size: wire.max_packet_size,
+        };
+        match option82::encoded_len(&option_82) {
+            0 => return invalid(key, "has nothing in it"),
+            1..=255 => {}
+            len => return invalid(key, format!("would have {len} bytes, more than 255")),
+        }
+        v4.check_unique(&key, &option_82)?;
+        Ok(Some(option_82))
     }
 }
 
@@ -629,6 +887,7 @@ impl wire::V4 {
         }
         Ok(V4 {
             upstream_interfaces: upstream.to_vec(),
+            upstream_address: self.upstream_address,
             client_interfaces: Vec::new(),
             servers,
             reply_from: all_reply_from,
@@ -783,6 +1042,12 @@ fn link_address(
     }
 }
 
+/// Servers can't answer to a link-local address, and RFC 1542 §4.1.1 forbids a broadcast
+/// address.
+fn can_be_giaddr(addr: Ipv4Addr, host: &HostAddresses) -> bool {
+    is_unicast(addr) && !addr.is_link_local() && !host.is_broadcast(addr)
+}
+
 /// The address of `iface` to relay with: the configured one, or the only one.
 fn giaddr(
     key: &str,
@@ -790,10 +1055,7 @@ fn giaddr(
     iface: &Interface,
     host: &HostAddresses,
 ) -> Result<Ipv4Addr, ConfigError> {
-    // servers can't answer to a link-local address, and RFC 1542 §4.1.1 forbids
-    // a broadcast address
-    let usable =
-        |addr: Ipv4Addr| is_unicast(addr) && !addr.is_link_local() && !host.is_broadcast(addr);
+    let usable = |addr: Ipv4Addr| can_be_giaddr(addr, host);
     let name = &iface.name;
     if let Some(addr) = configured {
         if !usable(addr) {
@@ -830,6 +1092,7 @@ mod tests {
             ethernet: name != "lo",
             v4: v4.iter().map(|net| net.parse().unwrap()).collect(),
             v6: vec![],
+            mtu: Some(1500),
         }
     }
 
@@ -924,6 +1187,7 @@ client_interfaces:
                     upstream_interfaces: vec!["eth0".into()],
                     servers: vec![Ipv4Addr::new(192, 0, 2, 10)],
                     reply_from: vec!["192.0.2.10/32".parse().unwrap()],
+                    upstream_address: None,
                     max_hops: 4,
                     client_reply: ClientReply::Unicast,
                     accept_short_messages: false,
@@ -933,6 +1197,7 @@ client_interfaces:
                         rate_limit: 1000,
                         // the link-local address is no candidate
                         giaddr: Ipv4Addr::new(198, 51, 100, 1),
+                        option_82: None,
                     }],
                 }),
                 v6: None,
@@ -993,7 +1258,7 @@ client_interfaces:
         for empty in ["", " null"] {
             let err = refused("    v4: {}\n", &format!("    v4:{empty}\n"));
             assert!(
-                err.contains("client_interfaces[0]: `v4` or `v6` is empty"),
+                err.contains("client_interfaces[0]: `v4`, `v6` or `option_82` is empty"),
                 "{err}"
             );
             for key in ["v4", "v6"] {
@@ -1037,7 +1302,6 @@ client_interfaces:
         for (at, key) in [
             ("v4:\n", "foo: 1\n"),
             ("v4:\n", "prefix_delegation: null\n"),
-            ("  servers:", "  upstream_address: null\n"),
             ("      reply_from", "      port: 67\n"),
             ("    v4: {}", "    interface_id: eth1\n"),
         ] {
@@ -1050,10 +1314,254 @@ client_interfaces:
             let err = parse(&yaml).unwrap_err().to_string();
             assert!(err.contains("unknown field"), "{key}: {err}");
         }
-        for key in ["option_82", "link_selection", "server_id_override"] {
-            let err = refused("v4: {}", &format!("v4: {{{key}: null}}"));
-            assert!(err.contains("unknown field"), "{key}: {err}");
+    }
+
+    const OPTION_82: &str = "
+upstream_interfaces: [eth0]
+v4:
+  servers:
+    - address: 192.0.2.10
+  upstream_address: 192.0.2.2
+client_interfaces:
+  - name: eth1
+    v4:
+      option_82: {}
+      link_selection: true
+  - name: eth2
+    v4:
+      giaddr: 203.0.113.129
+      option_82:
+        circuit_id: {hex: '0102'}
+        remote_id: relay-7
+        relay_flags: false
+        max_packet_size: 576
+      server_id_override: true
+";
+
+    /// Off by default (RFC 3046 §2.1). Switched on, each part has its own setting.
+    #[test]
+    fn option_82() {
+        let upstream_address = Some(Ipv4Addr::new(192, 0, 2, 2));
+        let default = Option82 {
+            circuit_id: Some(b"eth1".to_vec()),
+            remote_id: None,
+            relay_flags: true,
+            link_selection: upstream_address,
+            server_id_override: false,
+            max_packet_size: None,
+        };
+        let v4 = parse(OPTION_82).unwrap().v4.unwrap();
+        assert_eq!(v4.upstream_address, upstream_address);
+        assert!(v4.needs_mtu());
+        assert_eq!(v4.client_interfaces[0].option_82, Some(default));
+        assert_eq!(
+            v4.client_interfaces[1].option_82,
+            Some(Option82 {
+                circuit_id: Some(vec![1, 2]),
+                remote_id: Some(b"relay-7".to_vec()),
+                relay_flags: false,
+                link_selection: None,
+                server_id_override: true,
+                max_packet_size: Some(576),
+            })
+        );
+        assert!(!parse(MINIMAL).unwrap().v4.unwrap().needs_mtu());
+        for (setting, expected) in [("null", true), ("true", true), ("false", false)] {
+            let to = format!("option_82: {{circuit_id: {setting}}}");
+            let yaml = MINIMAL.replace("v4: {}", &format!("v4: {{{to}}}"));
+            let v4 = parse(&yaml).unwrap().v4.unwrap();
+            let option_82 = v4.client_interfaces[0].option_82.clone().unwrap();
+            assert_eq!(option_82.circuit_id.is_some(), expected, "{setting}");
         }
+    }
+
+    #[test]
+    fn option_82_refused() {
+        let long = "x".repeat(128);
+        let too_long = format!("circuit_id: {long}\n        remote_id: {long}");
+        for (from, to, key, reason) in [
+            // a part without what it needs
+            (
+                "option_82: {}\n      link",
+                "link",
+                "[0].v4.link_selection",
+                "`option_82`",
+            ),
+            (
+                "option_82:\n        circuit_id: {hex: '0102'}\n        remote_id: relay-7\n        \
+                 relay_flags: false\n        max_packet_size: 576\n",
+                "\n",
+                "[1].v4.server_id_override",
+                "`option_82`",
+            ),
+            (
+                "  upstream_address: 192.0.2.2\n",
+                "",
+                "[0].v4.link_selection",
+                "upstream_address",
+            ),
+            (
+                "{}",
+                "{circuit_id: false}",
+                "[0].v4.link_selection",
+                "`circuit_id`",
+            ),
+            // identifiers
+            (
+                "{hex: '0102'}",
+                "eth1",
+                "[1].v4.option_82.circuit_id",
+                "same as that of",
+            ),
+            (
+                "{}",
+                "{remote_id: relay-7}",
+                "[1].v4.option_82.remote_id",
+                "same as that of",
+            ),
+            (
+                "{}",
+                "{circuit_id: ''}",
+                "[0].v4.option_82.circuit_id",
+                "1 to 128",
+            ),
+            (
+                "{}",
+                "{remote_id: {hex: 1x}}",
+                "[0].v4.option_82.remote_id",
+                "hexadecimal",
+            ),
+            (
+                "circuit_id: {hex: '0102'}\n        remote_id: relay-7",
+                &too_long,
+                "[1].v4.option_82",
+                "more than 255",
+            ),
+            (
+                "576",
+                "327",
+                "[1].v4.option_82.max_packet_size",
+                "328 to 65535",
+            ),
+        ] {
+            let err = refused_in(OPTION_82, from, to);
+            assert!(
+                err.starts_with(&format!("client_interfaces{key}: ")),
+                "{err}"
+            );
+            assert!(err.contains(reason), "{err}");
+        }
+        for (from, to, reason) in [
+            // of a client link, of no interface, and what no server can answer to
+            ("192.0.2.2", "198.51.100.1", "is the `giaddr` of \"eth1\""),
+            ("192.0.2.2", "203.0.113.129", "is the `giaddr` of \"eth2\""),
+            ("192.0.2.2", "192.0.2.3", "not an address of this host"),
+            ("192.0.2.2", "127.0.0.1", "can't be used"),
+            ("192.0.2.2", "169.254.7.7", "can't be used"),
+            ("192.0.2.2", "192.0.2.255", "can't be used"),
+            // useless
+            (
+                "link_selection: true",
+                "link_selection: false",
+                "no client interface has",
+            ),
+        ] {
+            let err = refused_in(OPTION_82, from, to);
+            assert!(err.starts_with("v4.upstream_address: "), "{err}");
+            assert!(err.contains(reason), "{err}");
+        }
+        let nothing = "option_82: {circuit_id: false, relay_flags: false}";
+        let err = refused("v4: {}", &format!("v4: {{{nothing}}}"));
+        assert_eq!(err, "client_interfaces[0].v4.option_82: has nothing in it");
+        // our option can't be told from that of a switch then
+        let err = refused(
+            "v4: {}",
+            "downstream_relays: true\n    v4: {option_82: {circuit_id: false}}",
+        );
+        assert!(
+            err.starts_with("client_interfaces[0].v4.option_82.circuit_id: "),
+            "{err}"
+        );
+        for (from, to) in [
+            ("option_82: {}", "option_82:"),
+            ("{}", "null"),
+            ("576", "65536"),
+            ("{}", "{circuit_id: 5}"),
+            ("{}", "{remote_id: false}"),
+            ("{}", "{relay_flags: null}"),
+            ("{}", "{subscriber_id: a}"),
+            ("link_selection: true", "link_selection: null"),
+            ("server_id_override: true", "server_id_override: 192.0.2.1"),
+        ] {
+            refused_in(OPTION_82, from, to);
+        }
+    }
+
+    /// All parts together, with the head of each: at the limit, and one byte above.
+    #[test]
+    fn option_82_length() {
+        // 2 + 128, 2 + 4 for link selection, 2 + 1 for the flags, 2 for the remote ID
+        for (len, ok) in [(114, true), (115, false)] {
+            let circuit_id = "x".repeat(128);
+            let remote_id = "y".repeat(len);
+            let to = format!("{{circuit_id: {circuit_id}, remote_id: {remote_id}}}");
+            let result = parse(&OPTION_82.replace("{}", &to));
+            assert_eq!(result.is_ok(), ok, "{len}: {result:?}");
+        }
+    }
+
+    /// Once in all, and only if the override brings such messages to the relay agent.
+    #[test]
+    fn short_messages_warning() {
+        let count = |accept: &str, overrides: [bool; 2]| {
+            let [eth1, eth2] = overrides;
+            let yaml = format!(
+                "upstream_interfaces: [eth0]\nv4: {{servers: [{{address: 192.0.2.10}}]{accept}}}\n\
+                 client_interfaces:\n  \
+                 - {{name: eth1, v4: {{option_82: {{}}, server_id_override: {eth1}}}}}\n  \
+                 - {{name: eth2, v4: {{giaddr: 203.0.113.129, option_82: {{}}, \
+                 server_id_override: {eth2}}}}}\n"
+            );
+            let mut found = parse(&yaml).unwrap().warnings(&host());
+            found.retain(|warning| warning.starts_with("v4.accept_short_messages: "));
+            found.len()
+        };
+        for off in ["", ", accept_short_messages: false"] {
+            assert_eq!(count(off, [true, true]), 1);
+            assert_eq!(count(off, [false, true]), 1);
+            assert_eq!(count(off, [false, false]), 0);
+        }
+        assert_eq!(count(", accept_short_messages: true", [true, true]), 0);
+    }
+
+    /// What needs servers that support it says so.
+    #[test]
+    fn option_82_warnings() {
+        let warnings = |yaml: &str| parse(yaml).unwrap().warnings(&host());
+        // the one about short messages has a test of its own
+        let padded = OPTION_82.replace(
+            "v4:\n  servers",
+            "v4:\n  accept_short_messages: true\n  servers",
+        );
+        let found = warnings(&padded);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with("link_selection on eth1: "),
+            "{found:?}"
+        );
+        assert!(
+            found[1].starts_with("server_id_override on eth2: "),
+            "{found:?}"
+        );
+        let two = "192.0.2.10\n    - address: 192.0.2.11\n";
+        let found = warnings(&padded.replacen("192.0.2.10\n", two, 1));
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(
+            found[2].contains("2 servers have to share their leases"),
+            "{found:?}"
+        );
+        let alone = MINIMAL.replace("v4: {}", "v4: {option_82: {remote_id: a}}");
+        assert_eq!(warnings(&alone), Vec::<String>::new());
     }
 
     #[test]
@@ -1400,7 +1908,7 @@ client_interfaces:
         for id in ["5", "[1]", "{hex: 12}", "{hex: '12', text: a}", "{}"] {
             let err = refused_v6("v6: {}", &format!("v6: {{interface_id: {id}}}"));
             assert!(
-                err.contains("expected `interface_id` to be a string"),
+                err.contains("`interface_id`, `remote_id`) to be a string"),
                 "{err}"
             );
         }
