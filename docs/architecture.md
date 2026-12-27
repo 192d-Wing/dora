@@ -25,7 +25,7 @@ processes to a Kubernetes deployment.
 | Management API | `dora-api` | `usg-dora-api` | health, metrics, mode, runtime reservations |
 | Schema migrator | `dora-migrate` | `usg-dora-migrate` | run-once DB migrations |
 | Embedded (all roles) | `dora-embedded` | `usg-dora-embedded` | v4 + v6 + API in one process on a redb file |
-| Relay agent | `dora-relay` | none yet | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere |
+| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere |
 
 The servers and the API are thin `main`s built on the shared
 [`dora-runtime`](../crates/dora-runtime) library; the DHCP datapath itself lives in
@@ -34,7 +34,8 @@ The servers and the API are thin `main`s built on the shared
 `dora-relay` stands apart. It runs where the clients are, with a config of its own and
 without the database, and shares no code with the servers. It can't run on the same host
 as a DHCP server of a protocol that it relays, since both need UDP port 67 (DHCPv4) or
-547 (DHCPv6), and it isn't packaged yet. Its logic is in
+547 (DHCPv6). It isn't part of the Helm chart, because it belongs on the router or the
+host's network. Its logic is in
 [`relay-agent`](../crates/libs/relay-agent). The two protocols are separate tasks with
 their own sockets, limits and counters. See [relay.md](./relay.md).
 
@@ -291,12 +292,14 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
   startup race where multiple services/replicas would try to migrate the shared DB
   at once.
 - **One binary per image.** The [`Containerfile`](../infra-build/Containerfile) is
-  parameterized by a `SERVICE` build-arg (`v4|v6|api|migrate|embedded`) and bakes
-  `DORA_BIN`; the entrypoint execs that binary and forwards flag args. It builds
-  with `-p <package>` so the embedded image resolves only the `redb` feature.
+  parameterized by a `SERVICE` build-arg (`v4|v6|api|migrate|embedded|relay`) and bakes
+  `DORA_BIN`; the entrypoint execs that binary and forwards flag args. For the relay
+  agent it gives up root first, or stops ([limits](./docker.md#the-relay-agent-image)). It
+  builds with `-p <package>` so the embedded image resolves only the `redb` feature.
 - **Tests spawn real binaries.** The [`integration-tests`](../crates/integration-tests)
   crate runs `dora-migrate` then spawns `dora-api` + `dora-v4` (and `dora-v6` for the
   relay test) as child processes, exercising the real split end-to-end. The
   `embedded` tests spawn `dora-embedded` instead and restart it (SIGTERM and
   SIGKILL) to prove leases persist. The `relay` and `relay_v6` tests put `dora-relay` into a
-  network namespace between client links and a server.
+  network namespace between client links and a server, and `relay_entrypoint` runs it under
+  the entrypoint of the images.

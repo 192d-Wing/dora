@@ -16,8 +16,9 @@ What this version doesn't do:
   Remote-ID and Subscriber-ID (options 37 and 38) either: Interface-Id is the only
   information it adds about the client's port.
 - It adds no option 82 to DHCPv4.
-- It isn't packaged: there is no container image, no Helm chart, no service file and no
-  ready-made binary, so it has to be built from source.
+- It has no Helm chart, and no ready-made binary, deb or rpm. There is a
+  [container image](#as-a-container), and an example of a
+  [systemd service](#as-a-systemd-service) for a binary that you build.
 
 Contents:
 
@@ -37,11 +38,20 @@ Contents:
 
 ## Quick start
 
-Build it on Linux. The binary is `target/release/dora-relay`:
+1. [Write the config](#write-the-config).
+2. Check and start it, either [as a container](#as-a-container) or
+   [as a systemd service](#as-a-systemd-service).
+3. Set up the [routes and the firewall](#what-has-to-be-routed) and
+   [the servers](#setting-up-the-servers).
 
-```sh
-cargo build --release -p relay
-```
+**No DHCP server on the same host.** The relay agent needs UDP port 67 for DHCPv4 and 547
+for DHCPv6 for itself, on all addresses. If a server on the same host has the port, even
+for one address only, the start fails; while the relay agent runs, a server can't open it.
+So it can't run beside a server for a protocol that it relays, except in a network
+namespace of its own. A protocol that isn't in the config needs nothing, neither its port
+nor addresses.
+
+### Write the config
 
 Write `/etc/dora-relay/relay.yaml`. In these examples `eth0` leads to the servers, and the
 clients are on `eth1`. For DHCPv4 alone:
@@ -84,13 +94,49 @@ client_interfaces:
     v6: {}
 ```
 
-Check the config on the host it is for, then start with the
-[capabilities it needs](#privileges):
+The file should be writable only by root, since it decides where DHCP goes, but readable by
+everybody, since the relay agent runs as another user. It holds no secrets:
 
 ```sh
-dora-relay --check -c /etc/dora-relay/relay.yaml
-dora-relay -c /etc/dora-relay/relay.yaml
+chown root:root /etc/dora-relay/relay.yaml
+chmod 644 /etc/dora-relay/relay.yaml
 ```
+
+If an interface or an address in the config is missing, the relay agent exits. Both ways
+below start it again then, until everything is there. They do the same if there is a
+mistake in the config, so check it first, on the host it is for.
+
+### As a container
+
+The commands to check and to start it are in
+[The relay agent image](./docker.md#the-relay-agent-image).
+
+### As a systemd service
+
+Build the binary on Linux, and install it:
+
+```sh
+cargo build --release -p relay
+install -m 0755 target/release/dora-relay /usr/local/bin/dora-relay
+dora-relay --check -c /etc/dora-relay/relay.yaml
+```
+
+Then install [`dora-relay.service`](../deploy/examples/dora-relay.service), and start it.
+Like the installation above, this needs root:
+
+```sh
+install -m 0644 deploy/examples/dora-relay.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now dora-relay
+journalctl -u dora-relay
+```
+
+The service has a user of its own, only the [capabilities](#privileges) for DHCPv4 and
+DHCPv6, and no access to most of the system. The comments in the file say what to take out
+if you relay only DHCPv6 or reply by broadcast. It is tried again every 5 seconds if it
+fails.
+
+### Options
 
 | Flag | Environment | Default |
 | --- | --- | --- |
@@ -99,13 +145,6 @@ dora-relay -c /etc/dora-relay/relay.yaml
 | `--check` | — | validate the config against the interfaces of this host, then exit with 0 or 1. It prints warnings too; they don't change the exit code. It needs no capability and opens no DHCP socket, so it works while the relay agent runs |
 
 A `.env` file is not read.
-
-**No DHCP server on the same host.** The relay agent needs UDP port 67 for DHCPv4 and 547
-for DHCPv6 for itself, on all addresses. If a server on the same host has the port, even
-for one address only, the start fails; while the relay agent runs, a server can't open it.
-So it can't run beside a server for a protocol that it relays, except in a network
-namespace of its own. A protocol that isn't in the config needs nothing, neither its port
-nor addresses.
 
 ## What has to be routed
 
@@ -167,8 +206,9 @@ names it.
 bind a socket to an interface. That is from the kernel's rules; no such kernel was tried.
 
 Run it as a user of its own: a process of the same user can get in the way of DHCPv6, see
-[Port 547](#port-547). The config decides where DHCP goes, so only root should be able to
-write it.
+[Port 547](#port-547). The systemd service does that. The container gives up root if it is
+started as documented; [docker.md](./docker.md#the-relay-agent-image) has the limits of that,
+and what to know about its user.
 
 ## Config
 
@@ -523,13 +563,24 @@ start fails; later this counts as a socket that becomes unusable.
 
 ## What was tested
 
-The tests ran on Linux on aarch64, with virtual Ethernet links in network namespaces, and
-with dora's own servers and test programs as servers. A test program also stood in for a
-lightweight relay agent.
+The tests ran on Linux on aarch64 and x86_64, with virtual Ethernet links in network
+namespaces, and with dora's own servers and test programs as servers. A test program also
+stood in for a lightweight relay agent.
 
-Not tried yet: x86_64, physical network cards, VLAN interfaces, multicast routing, real
+Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you
 rely on them.
+
+The two ways to run it were tried less, and only on aarch64:
+
+- **The service file** was started by systemd 257, in a container cut off from the host's
+  network. It relayed both protocols, also with 1024 client interfaces, and started again after
+  an interface was missing and after it was killed. Not tried: the boot of a host, and
+  x86_64.
+- **The container:** the entrypoint ran with Podman, in other base images than that of the
+  published image. The relay agent relayed both protocols under this entrypoint in network
+  namespaces, not in a container. Not tried: the published image itself, Docker,
+  `--net=host`, `--restart`, also at the boot of a host, and SELinux.
 
 The requirements of the RFCs, one by one, and all deviations are in
 [rfc_compliance.md](./rfc_compliance.md#relay-agent-dora-relay).

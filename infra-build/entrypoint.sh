@@ -3,8 +3,8 @@
 set -e
 
 # The image bakes DORA_BIN to the single service binary it ships (dora-v4 /
-# dora-v6 / dora-api / dora-migrate / dora-embedded); fall back to a sane
-# default if unset.
+# dora-v6 / dora-api / dora-migrate / dora-embedded / dora-relay); fall back to a
+# sane default if unset.
 : "${DORA_BIN:=/usr/local/bin/dora-service}"
 
 # Prefer `docker run --init` / `podman --init`, which obsoletes dumb-init. Only
@@ -24,6 +24,53 @@ case "${DORA_SERVICE:-}" in
     v4 | v6 | embedded | "")
         : # fall through
         ;;
+    relay)
+        # The same arguments as for api / migrate below, but the relay agent never
+        # runs as root: it becomes `dhcpd`, or stays the user the container was
+        # started as. It keeps two capabilities, if the container has them: ports
+        # below 1024, and raw sockets for DHCPv4 replies by unicast. If one is
+        # missing that the config needs, the relay agent says so.
+        #
+        # Anything unknown means stop. An error in an expansion makes bash leave the
+        # whole `case`; the check after it stops then.
+        relay_refuse() {
+            echo "Can't give up root privileges, so dora-relay is not started: $1" >&2
+            exit 1
+        }
+        case "${1--}" in
+            # its own name, with or without flags
+            "$DORA_BIN" | /usr/local/bin/dora-service | dora-service) shift ;;
+            -*) ;;
+            *) exec "$@" ;;
+        esac
+        permitted=$(sed -n 's/^CapPrm:[[:space:]]*//p' /proc/self/status) || permitted=
+        [[ "$permitted" =~ ^[0-9a-f]{16}$ ]] ||
+            relay_refuse "can't read the capabilities in /proc/self/status."
+        permitted=$((16#$permitted))
+        caps="-all"
+        kept=0
+        for cap in 10:net_bind_service 13:net_raw; do
+            if [ $(( permitted >> ${cap%%:*} & 1 )) -eq 1 ]; then
+                caps="$caps,+${cap#*:}"
+                kept=$(( kept | 1 << ${cap%%:*} ))
+            fi
+        done
+        kept=$(printf '%016x' "$kept")
+        drop=(setpriv --no-new-privs --inh-caps="$caps" --ambient-caps="$caps")
+        if [ "$EUID" -eq 0 ]; then
+            drop+=(--reuid=dhcpd --regid=dhcpd --clear-groups --bounding-set="$caps")
+        fi
+        # Look at the result: without SETPCAP, setpriv may leave the bounding set as it
+        # is, and say nothing.
+        result=$("${drop[@]}" cat /proc/self/status) || result=
+        if [[ "$result" != *$'\nCapPrm:\t'"$kept"* || "$result" = *$'\nUid:\t0\t'* ]] ||
+            [[ "$EUID" -eq 0 && "$result" != *$'\nCapBnd:\t'"$kept"* ]]; then
+            relay_refuse "it needs the user dhcpd and the capabilities SETUID, SETGID and SETPCAP."
+        fi
+        # `exec` also as PID 1 and without an init: the relay agent handles the
+        # signals itself and has no child processes
+        exec "${drop[@]}" "$DORA_BIN" "$@"
+        ;;
     *)
         # api / migrate: run the service for no args or flag args (`-c ...`,
         # `--dora-log ...`), but keep the passthrough escape hatch so an explicit
@@ -35,6 +82,13 @@ case "${DORA_SERVICE:-}" in
         fi
         ;;
 esac
+
+# All of the rest is for the servers, and can run them as root. The relay agent gets here
+# only if something failed above.
+if [ "${DORA_SERVICE:-}" = relay ]; then
+    echo "The entrypoint failed, so dora-relay is not started." >&2
+    exit 1
+fi
 
 # Flag-style args (a leading '-', e.g. `-c /etc/dora/config.yaml --v4-addr ...`)
 # are options for the service binary — the way the Kubernetes manifests invoke

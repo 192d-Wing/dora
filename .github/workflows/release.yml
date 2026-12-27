@@ -1,7 +1,7 @@
 # Publish the split dora service images to GitHub Container Registry (GHCR).
 #
-# dora is one image per service: usg-dora-v4, usg-dora-v6, usg-dora-api, and
-# usg-dora-migrate. Each is built and tagged identically:
+# dora is one image per service: usg-dora-v4, usg-dora-v6, usg-dora-api,
+# usg-dora-migrate, usg-dora-embedded, and usg-dora-relay. Each is built and tagged identically:
 #   * push a `v*` tag (e.g. v1.2.3) -> immutable :1.2.3, :1.2, and :latest
 #   * push to `main`                -> rolling :main and :sha-<short>
 #
@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         # one single-binary image per service, built for each architecture
-        service: [v4, v6, api, migrate, embedded]
+        service: [v4, v6, api, migrate, embedded, relay]
         platform: [linux/amd64, linux/arm64]
         # attach the arch label + native runner to each platform
         include:
@@ -134,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [v4, v6, api, migrate, embedded]
+        service: [v4, v6, api, migrate, embedded, relay]
     steps:
       # only this service's per-arch digests
       - name: Download digests
