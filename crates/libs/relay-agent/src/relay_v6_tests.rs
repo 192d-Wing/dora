@@ -3,14 +3,16 @@ use std::{
     io,
     net::Ipv6Addr,
     sync::atomic::Ordering::Relaxed,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::{
     DropReason, InterfaceCounters, Key, LinkLayer, Mac, Network, Peer, RelayV6, RxMeta, TapLink, V6,
 };
 use crate::{
+    config::{AllowedPrefix, ClientPrefixDelegation, NextHopChange, PrefixDelegation},
     iface::{AddressV6, Interface},
+    pd::snoop::tests as snoop,
     v6::{
         ALL_DHCP_RELAY_AGENTS_AND_SERVERS, ALL_DHCP_SERVERS,
         tests::{
@@ -138,6 +140,106 @@ fn each_server_gets_each_message() {
     let mut test = Test::new(|v6| v6.source_address = source);
     let sent = test.handle(&solicit(), from(4, CLIENT));
     assert_eq!(servers(&sent)[0], (0, source, ip(SERVERS[0])));
+}
+
+/// A client that has a prefix, with everything about it switched on.
+fn with_prefixes() -> Test {
+    Test::new(|v6| {
+        let allowed = AllowedPrefix {
+            prefix: "2001:db8:4000::/36".parse().unwrap(),
+            min_length: 48,
+            max_length: 64,
+        };
+        v6.client_interfaces[0].prefix_delegation = Some(ClientPrefixDelegation {
+            allowed: vec![allowed],
+            max_bindings: 2,
+            max_bindings_per_client: 2,
+        });
+        v6.prefix_delegation = Some(PrefixDelegation {
+            state_file: "/nowhere/bindings.json".into(),
+            control_socket: "/nowhere/control.sock".into(),
+            max_bindings: 2,
+            next_hop_change: NextHopChange::Follow,
+        });
+    })
+}
+
+fn bindings(test: &mut Test) -> usize {
+    let pd = test.relay.pd().unwrap();
+    pd.snapshot(Instant::now(), SystemTime::now())
+        .bindings
+        .len()
+}
+
+/// Messages are the same with and without prefix delegation, and are learned from only
+/// after they were sent.
+#[test]
+fn prefixes_are_learned_after_relaying() {
+    let mut test = with_prefixes();
+    let mut plain = Test::new(|_| {});
+    assert!(plain.relay.pd().is_none());
+    let mut both = |msg: &[u8], meta: RxMeta| {
+        let sent = test.handle(msg, meta);
+        assert_eq!(sent, plain.handle(msg, meta));
+        (sent.len(), bindings(&mut test))
+    };
+    let delegation = |kind| {
+        let prefix = snoop::prefix("2001:db8:4000::/56", 900);
+        snoop::message(kind, snoop::DUID, &[snoop::ia(1, &[prefix])])
+    };
+    let server = from(2, SERVERS[0]);
+    let mut broken = delegation(7);
+    broken.pop();
+    assert_eq!(both(&reply(&broken), server), (1, 0));
+    // more than the limits allow
+    let many: Vec<_> = (0..300)
+        .map(|i| snoop::prefix(&format!("2001:db8:4000:{i:x}::/64"), 900))
+        .collect();
+    let many = snoop::message(7, &[1, 2, 3], &[snoop::ia(1, &many)]);
+    assert_eq!(both(&reply(&many), server), (1, 2));
+    let mut release = many;
+    release[0] = 8;
+    assert_eq!(both(&release, from(3, CLIENT)), (2, 0));
+
+    assert_eq!(both(&reply(&delegation(7)), server), (1, 1));
+    // of somebody else, and malformed
+    assert_eq!(both(&delegation(8), from(3, "fe80::9")), (2, 1));
+    assert_eq!(both(&delegation(8)[..60], from(3, CLIENT)), (2, 1));
+    assert_eq!(both(&delegation(8), from(3, CLIENT)), (2, 0));
+
+    // the client didn't get it
+    test.network.unreachable = vec![ip(CLIENT)];
+    assert_eq!(test.handle(&reply(&delegation(7)), server), []);
+    assert_eq!(bindings(&mut test), 0);
+    test.relay.log_counters();
+    let refused = &test.counters("eth1").prefixes_refused;
+    // the broken one, and of the others what is over the limit
+    assert_eq!(refused.load(Relaxed), 1 + 256 - 2 + 1);
+}
+
+/// The link-layer address in a binding is that of the request. What a frame says that comes
+/// between it and the Reply doesn't matter.
+#[test]
+fn a_binding_has_the_address_of_the_request() {
+    let client = [2, 0, 0, 0, 0, 0xc1];
+    let request = snoop::message(3, snoop::DUID, &[snoop::ia(1, &[])]);
+    let prefix = snoop::prefix("2001:db8:4000::/56", 900);
+    let delegation = snoop::message(7, snoop::DUID, &[snoop::ia(1, &[prefix])]);
+    let key = Key::of_message(ip(CLIENT), ALL_DHCP_RELAY_AGENTS_AND_SERVERS, &request);
+    for (extended, expected) in [(false, Some(client)), (true, None)] {
+        let mut test = with_prefixes();
+        test.relay.config.client_interfaces[0].client_link_layer_address = true;
+        let mut meta = from(3, CLIENT);
+        meta.extended = extended;
+        test.link_layer.known = key.map(|key| (key, client));
+        test.handle(&request, meta);
+        test.link_layer.known = key.map(|key| (key, [2, 0, 0, 0, 0, 0xb]));
+        test.handle(&reply(&delegation), from(2, SERVERS[0]));
+        let pd = test.relay.pd().unwrap();
+        let snapshot = pd.snapshot(Instant::now(), SystemTime::now());
+        assert_eq!(snapshot.bindings.len(), 1);
+        assert_eq!(snapshot.bindings[0].link_layer, expected);
+    }
 }
 
 /// RFC 9915 §19: the default, on each upstream interface that is there

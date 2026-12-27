@@ -12,7 +12,8 @@
 //!
 //! [`v4`] and [`v6`] hold the packet logic. [`relay`] and [`relay_v6`] apply it to the
 //! state of the host. All that is without sockets or a clock; the sockets themselves
-//! are Linux only. The two protocols share code, but no state.
+//! are Linux only. The two protocols share code, but no state. [`pd`] keeps which prefixes
+//! were delegated through DHCPv6.
 
 pub mod config;
 pub mod counters;
@@ -21,6 +22,7 @@ pub mod l2;
 pub mod limit;
 pub mod link_layer;
 pub(crate) mod option82;
+pub mod pd;
 pub mod relay;
 pub mod relay_v6;
 #[cfg(target_os = "linux")]

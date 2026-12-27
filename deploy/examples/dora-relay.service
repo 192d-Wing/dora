@@ -27,26 +27,38 @@ RestartSec=5
 Environment=NO_COLOR=1
 # DHCPv6 needs two sockets for each client interface; there can be 1024.
 LimitNOFILE=4096
-# It has one thread, and no other processes.
+# It has one thread, or three with `prefix_delegation`, and no other processes.
 TasksMax=8
 # With 1024 client interfaces, the buffers of their sockets can hold about 230 MB in all,
 # at the usual net.core.wmem_default. Raise this together with that. Option 79 of DHCPv6 can
 # take about 270 MB more, if all these links are flooded. Together that is close to this
-# limit, and the kernel may count another 256 MiB. So with several hundred interfaces or
-# more, set 1G, unless option 79 is off.
+# limit, and the kernel may count another 256 MiB. `prefix_delegation` can take about 110 MB
+# more: 60 MB with the largest number of bindings (measured), and 50 MB for notes on requests
+# if 1024 links are flooded (calculated). So with several hundred interfaces or more, set 1G,
+# unless you use neither.
 MemoryMax=512M
 
 # A user that no other process has, so none can join UDP port 547.
 DynamicUser=yes
-# CAP_NET_RAW is for two defaults: `client_reply: unicast` for DHCPv4 and
-# `client_link_layer_address: true` for DHCPv6. Remove it from both lines if no protocol
-# that you relay uses its default (before Linux 5.7, DHCPv6 always needs it).
+# CAP_NET_RAW is for three defaults: `client_reply: unicast` for DHCPv4,
+# `client_link_layer_address: true` for DHCPv6, and `next_hop_change: probe` for
+# `prefix_delegation`. Remove it from both lines if you use none of these defaults (before
+# Linux 5.7, DHCPv6 always needs it).
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=yes
 
-# AF_PACKET is for the same two as CAP_NET_RAW, AF_NETLINK for reading the interfaces.
-RestrictAddressFamilies=AF_INET AF_INET6 AF_PACKET AF_NETLINK
+# /var/lib/dora-relay and /run/dora-relay, for `prefix_delegation`: its state file and its
+# control socket. They belong to the user of the service, whatever its number is. Root can
+# use the socket too: `dora-relay bindings list`.
+StateDirectory=dora-relay
+StateDirectoryMode=0700
+RuntimeDirectory=dora-relay
+RuntimeDirectoryMode=0700
+
+# AF_PACKET is for the first two uses of CAP_NET_RAW, AF_NETLINK for reading the interfaces,
+# AF_UNIX for the control socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_UNIX
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallArchitectures=native

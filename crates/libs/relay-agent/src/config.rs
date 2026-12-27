@@ -6,6 +6,7 @@
 use std::{
     collections::HashSet,
     net::{Ipv4Addr, Ipv6Addr},
+    path::{Component, Path, PathBuf},
 };
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -35,7 +36,10 @@ fn invalid<T>(key: impl Into<String>, reason: impl Into<String>) -> Result<T, Co
 /// The types of the config file. Unknown keys are refused, so that no setting is
 /// silently without effect.
 pub mod wire {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        path::PathBuf,
+    };
 
     use ipnet::{Ipv4Net, Ipv6Net};
     use serde::{Deserialize, Deserializer, de::Error};
@@ -50,7 +54,8 @@ pub mod wire {
         match Option::deserialize(deserializer)? {
             Some(section) => Ok(Some(section)),
             None => Err(D::Error::custom(
-                "`v4`, `v6` or `option_82` is empty; leave it out, or write `{}` for the defaults",
+                "`v4`, `v6`, `option_82` or `prefix_delegation` is empty; leave it out, or write `{}` for \
+                 the defaults",
             )),
         }
     }
@@ -66,6 +71,38 @@ pub mod wire {
         #[serde(default, deserialize_with = "section")]
         pub v6: Option<V6>,
         pub client_interfaces: Vec<ClientInterface>,
+        /// Needed if an interface has `prefix_delegation`, and refused if none has.
+        #[serde(default, deserialize_with = "section")]
+        pub prefix_delegation: Option<PrefixDelegation>,
+    }
+
+    /// Which prefix is delegated to whom: what is the same for all interfaces.
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PrefixDelegation {
+        /// The bindings, for the next start.
+        #[serde(default = "default_state_file")]
+        pub state_file: PathBuf,
+        /// Unix socket for `dora-relay bindings`.
+        #[serde(default = "default_control_socket")]
+        pub control_socket: PathBuf,
+        /// On all interfaces together.
+        #[serde(default = "default_max_bindings")]
+        pub max_bindings: usize,
+        #[serde(default)]
+        pub next_hop_change: NextHopChange,
+    }
+
+    /// What to do when a server confirms a prefix for another client address than the one that
+    /// has it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NextHopChange {
+        /// Move it if the old one doesn't answer; needs `CAP_NET_RAW`.
+        #[default]
+        Probe,
+        /// Move it.
+        Follow,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -205,6 +242,31 @@ pub mod wire {
         /// `CAP_NET_RAW`.
         #[serde(default = "default_client_link_layer_address")]
         pub client_link_layer_address: bool,
+        /// Learn which prefixes are delegated to clients on this link (RFC 8987).
+        #[serde(default, deserialize_with = "section")]
+        pub prefix_delegation: Option<ClientPrefixDelegation>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ClientPrefixDelegation {
+        /// Prefixes outside of these get no binding.
+        pub allowed: Vec<AllowedPrefix>,
+        /// On this interface.
+        #[serde(default = "default_interface_bindings")]
+        pub max_bindings: usize,
+        /// Of one client identifier on this interface.
+        #[serde(default = "default_client_bindings")]
+        pub max_bindings_per_client: usize,
+    }
+
+    /// Delegated prefixes have to be in `prefix`, with a length in this range.
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AllowedPrefix {
+        pub prefix: Ipv6Net,
+        pub min_length: u8,
+        pub max_length: u8,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -245,13 +307,35 @@ pub mod wire {
         true
     }
 
+    fn default_state_file() -> PathBuf {
+        "/var/lib/dora-relay/bindings.json".into()
+    }
+
+    fn default_control_socket() -> PathBuf {
+        "/run/dora-relay/control.sock".into()
+    }
+
+    fn default_max_bindings() -> usize {
+        4096
+    }
+
+    fn default_interface_bindings() -> usize {
+        64
+    }
+
+    // "RECOMMENDED that delegating relays support at least 8 active delegated leases per
+    // client device and use this as the default limit" (RFC 8987 §4.1, G-7)
+    fn default_client_bindings() -> usize {
+        8
+    }
+
     // "SHOULD" (RFC 9915 §19.1.1)
     fn default_client_link_layer_address() -> bool {
         true
     }
 }
 
-pub use wire::ClientReply;
+pub use wire::{AllowedPrefix, ClientReply, NextHopChange};
 
 /// A config that passed validation. Each protocol has a part of its own, complete in
 /// itself, and at least one is there.
@@ -317,6 +401,31 @@ pub struct V6 {
     pub source_address: Option<Ipv6Addr>,
     /// those with `v6`
     pub client_interfaces: Vec<ClientV6>,
+    /// there if a client interface has it
+    pub prefix_delegation: Option<PrefixDelegation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixDelegation {
+    pub state_file: PathBuf,
+    pub control_socket: PathBuf,
+    pub max_bindings: usize,
+    pub next_hop_change: NextHopChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPrefixDelegation {
+    /// None overlaps another one, on whatever interface.
+    pub allowed: Vec<AllowedPrefix>,
+    pub max_bindings: usize,
+    pub max_bindings_per_client: usize,
+}
+
+impl AllowedPrefix {
+    pub fn has(&self, prefix: Ipv6Net) -> bool {
+        self.prefix.contains(&prefix)
+            && (self.min_length..=self.max_length).contains(&prefix.prefix_len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +444,7 @@ pub struct ClientV6 {
     pub remote_id: Option<Vec<u8>>,
     pub subscriber_id: Option<Vec<u8>>,
     pub client_link_layer_address: bool,
+    pub prefix_delegation: Option<ClientPrefixDelegation>,
 }
 
 const MAX_UPSTREAM_INTERFACES: usize = 8;
@@ -350,6 +460,15 @@ const MIN_REPLY_FROM_V6: u8 = 48;
 /// upstream.
 const MAX_REPLY_FROM: usize = 16;
 const MAX_IDENTIFIER: usize = 128;
+/// For each interface. The list is searched for every delegated prefix.
+const MAX_ALLOWED: usize = 16;
+/// Of delegated prefixes, on all interfaces.
+pub const MAX_BINDINGS: usize = 16_384;
+/// Of a delegated prefix: a longer one can't have a network for hosts.
+const MAX_DELEGATED_LENGTH: u8 = 64;
+const MAX_BINDINGS_PER_CLIENT: usize = 256;
+/// What fits into `sun_path`, with a 0 at the end
+const MAX_SOCKET_PATH: usize = 107;
 /// 300 bytes of DHCP with the IP and UDP headers
 const MIN_PACKET_SIZE: u16 = 328;
 
@@ -403,6 +522,7 @@ impl Config {
                 interfaces,
             );
             warn_link_layer(&mut warnings, v6, interfaces);
+            warn_bindings(&mut warnings, v6);
             // "must have an address of sufficient scope to be reachable by the servers"
             // (RFC 9915 §7.1). The kernel takes one of the outgoing interface.
             let upstream = v6.upstream_interfaces.iter();
@@ -483,6 +603,24 @@ fn warn_link_layer(warnings: &mut Vec<String>, v6: &V6, interfaces: &[Interface]
                 client.name
             ));
         }
+    }
+}
+
+/// The part of [`Config::warnings`] about the limits of delegated prefixes.
+fn warn_bindings(warnings: &mut Vec<String>, v6: &V6) {
+    let Some(general) = &v6.prefix_delegation else {
+        return;
+    };
+    let clients = v6.client_interfaces.iter();
+    let limits = clients.filter_map(|client| client.prefix_delegation.as_ref());
+    // at most 1024 interfaces with MAX_BINDINGS each
+    let sum: usize = limits.map(|limits| limits.max_bindings).sum();
+    if sum > general.max_bindings {
+        warnings.push(format!(
+            "prefix_delegation.max_bindings is {}, but those of the interfaces add up to {sum}: \
+             clients on some interfaces can use up the room of others",
+            general.max_bindings
+        ));
     }
 }
 
@@ -615,6 +753,7 @@ impl wire::Config {
         {
             return invalid("v6", "no client interface has `v6`");
         }
+        check_prefix_delegation(self.prefix_delegation, v6.as_mut())?;
         Ok(Config { v4, v6 })
     }
 }
@@ -668,6 +807,7 @@ impl wire::ClientInterface {
                 remote_id: v6.remote_id(&key, wire.remote_id)?,
                 subscriber_id: subscriber_id.transpose()?,
                 client_link_layer_address: wire.client_link_layer_address,
+                prefix_delegation: v6.client_prefixes(&key, wire.prefix_delegation, interfaces)?,
                 name: self.name,
                 downstream_relays: self.downstream_relays,
                 rate_limit: self.rate_limit,
@@ -885,6 +1025,152 @@ impl V6 {
     }
 }
 
+impl V6 {
+    /// The limits for delegated prefixes on one interface. No prefix may be possible that is
+    /// in use already: by this host, by a server, or for clients of an interface before.
+    fn client_prefixes(
+        &self,
+        key: &str,
+        wire: Option<wire::ClientPrefixDelegation>,
+        interfaces: &[Interface],
+    ) -> Result<Option<ClientPrefixDelegation>, ConfigError> {
+        let Some(wire) = wire else {
+            return Ok(None);
+        };
+        let key = format!("{key}.prefix_delegation");
+        check_count(&format!("{key}.allowed"), wire.allowed.len(), MAX_ALLOWED)?;
+        check_limit(&key, wire.max_bindings, MAX_BINDINGS)?;
+        let per_client = wire.max_bindings_per_client;
+        if !(1..=MAX_BINDINGS_PER_CLIENT).contains(&per_client) {
+            return invalid(
+                format!("{key}.max_bindings_per_client"),
+                format!("must be 1 to {MAX_BINDINGS_PER_CLIENT}"),
+            );
+        }
+        let others = self.client_interfaces.iter();
+        let others = others.filter_map(|client| client.prefix_delegation.as_ref());
+        let others: Vec<_> = others.flat_map(|pd| &pd.allowed).collect();
+        for (i, allowed) in wire.allowed.iter().enumerate() {
+            let key = format!("{key}.allowed[{i}]");
+            allowed.check(&key)?;
+            let prefix = allowed.prefix;
+            let before = wire.allowed.iter().take(i);
+            let mut before = before.chain(others.iter().copied());
+            if let Some(other) = before
+                .find(|other| other.prefix.contains(&prefix) || prefix.contains(&other.prefix))
+            {
+                return invalid(key, format!("{prefix} overlaps {}", other.prefix));
+            }
+            if let Some(server) = self.servers.iter().find(|server| prefix.contains(*server)) {
+                return invalid(key, format!("{prefix} contains the server {server}"));
+            }
+            let mut on_link = interfaces
+                .iter()
+                .flat_map(|iface| iface.v6.iter().map(move |v6| (&iface.name, v6.net)));
+            if let Some((name, net)) = on_link.find(|(_, net)| prefix.contains(&net.addr())) {
+                return invalid(key, format!("{prefix} contains {net} of {name:?}"));
+            }
+        }
+        Ok(Some(ClientPrefixDelegation {
+            allowed: wire.allowed,
+            max_bindings: wire.max_bindings,
+            max_bindings_per_client: per_client,
+        }))
+    }
+}
+
+impl AllowedPrefix {
+    fn check(&self, key: &str) -> Result<(), ConfigError> {
+        let Self {
+            prefix,
+            min_length,
+            max_length,
+        } = *self;
+        if prefix != prefix.trunc() {
+            let reason = format!("{prefix} has host bits; did you mean {}?", prefix.trunc());
+            return invalid(format!("{key}.prefix"), reason);
+        }
+        if !is_global_v6(prefix.addr()) {
+            let reason = format!("{prefix} is not global or unique local");
+            return invalid(format!("{key}.prefix"), reason);
+        }
+        if min_length < prefix.prefix_len() {
+            let reason = format!("is shorter than {prefix}");
+            return invalid(format!("{key}.min_length"), reason);
+        }
+        if min_length > max_length {
+            return invalid(format!("{key}.min_length"), "is above `max_length`");
+        }
+        if max_length > MAX_DELEGATED_LENGTH {
+            let reason = format!("must be {MAX_DELEGATED_LENGTH} at most");
+            return invalid(format!("{key}.max_length"), reason);
+        }
+        Ok(())
+    }
+}
+
+fn check_limit(key: &str, value: usize, max: usize) -> Result<(), ConfigError> {
+    if (1..=max).contains(&value) {
+        Ok(())
+    } else {
+        invalid(format!("{key}.max_bindings"), format!("must be 1 to {max}"))
+    }
+}
+
+/// Add the general part of prefix delegation to `v6`, if an interface needs it.
+fn check_prefix_delegation(
+    wire: Option<wire::PrefixDelegation>,
+    v6: Option<&mut V6>,
+) -> Result<(), ConfigError> {
+    let key = "prefix_delegation";
+    let needed = v6.filter(|v6| {
+        let mut clients = v6.client_interfaces.iter();
+        clients.any(|client| client.prefix_delegation.is_some())
+    });
+    let (wire, v6) = match (wire, needed) {
+        (None, None) => return Ok(()),
+        (Some(_), None) => {
+            return invalid(key, "no client interface has `v6.prefix_delegation`");
+        }
+        (None, Some(_)) => {
+            let reason = "is needed, since a client interface has `v6.prefix_delegation`; `{}` has \
+                          the defaults";
+            return invalid(key, reason);
+        }
+        (Some(wire), Some(v6)) => (wire, v6),
+    };
+    check_limit(key, wire.max_bindings, MAX_BINDINGS)?;
+    check_path(&format!("{key}.state_file"), &wire.state_file)?;
+    let socket_key = format!("{key}.control_socket");
+    check_path(&socket_key, &wire.control_socket)?;
+    if wire.control_socket.as_os_str().len() > MAX_SOCKET_PATH {
+        let reason = format!("has more than {MAX_SOCKET_PATH} bytes");
+        return invalid(socket_key, reason);
+    }
+    if wire.control_socket == wire.state_file {
+        return invalid(socket_key, "is the same as `state_file`");
+    }
+    v6.prefix_delegation = Some(PrefixDelegation {
+        state_file: wire.state_file,
+        control_socket: wire.control_socket,
+        max_bindings: wire.max_bindings,
+        next_hop_change: wire.next_hop_change,
+    });
+    Ok(())
+}
+
+/// Whether it is the absolute path of a file, the same whatever the current directory is.
+fn check_path(key: &str, path: &Path) -> Result<(), ConfigError> {
+    let is_plain = path
+        .components()
+        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    if path.is_absolute() && is_plain && path.file_name().is_some() {
+        Ok(())
+    } else {
+        invalid(key, "needs an absolute path, without `..`")
+    }
+}
+
 impl wire::Identifier {
     fn bytes(self, key: &str) -> Result<Vec<u8>, ConfigError> {
         let bytes = match self {
@@ -971,6 +1257,17 @@ impl wire::V4 {
     }
 }
 
+fn check_source_address(address: Ipv6Addr, host: &HashSet<Ipv6Addr>) -> Result<(), ConfigError> {
+    let key = "v6.source_address";
+    if !is_global_v6(address) {
+        return invalid(key, format!("{address} can't be used as source address"));
+    }
+    if !host.contains(&address) {
+        return invalid(key, format!("{address} is not an address of this host"));
+    }
+    Ok(())
+}
+
 impl wire::V6 {
     /// Without client interfaces, which the caller adds.
     fn validate(self, upstream: &[String], host: &HashSet<Ipv6Addr>) -> Result<V6, ConfigError> {
@@ -1021,13 +1318,7 @@ impl wire::V6 {
             None => check_reply_from_v6("v6.reply_from", self.reply_from, &mut reply_from)?,
         }
         if let Some(address) = self.source_address {
-            let key = "v6.source_address";
-            if !is_global_v6(address) {
-                return invalid(key, format!("{address} can't be used as source address"));
-            }
-            if !host.contains(&address) {
-                return invalid(key, format!("{address} is not an address of this host"));
-            }
+            check_source_address(address, host)?;
         }
         Ok(V6 {
             upstream_interfaces: upstream.to_vec(),
@@ -1035,6 +1326,7 @@ impl wire::V6 {
             reply_from,
             source_address: self.source_address,
             client_interfaces: Vec::new(),
+            prefix_delegation: None,
         })
     }
 }
@@ -1331,7 +1623,9 @@ client_interfaces:
         for empty in ["", " null"] {
             let err = refused("    v4: {}\n", &format!("    v4:{empty}\n"));
             assert!(
-                err.contains("client_interfaces[0]: `v4`, `v6` or `option_82` is empty"),
+                err.contains(
+                    "client_interfaces[0]: `v4`, `v6`, `option_82` or `prefix_delegation` is empty"
+                ),
                 "{err}"
             );
             for key in ["v4", "v6"] {
@@ -1374,7 +1668,11 @@ client_interfaces:
         // the last ones belong to features that don't exist yet
         for (at, key) in [
             ("v4:\n", "foo: 1\n"),
-            ("v4:\n", "prefix_delegation: null\n"),
+            ("v4:\n", "ingress_filter: true\n"),
+            ("v4:\n", "routes: {}\n"),
+            ("client_interfaces:\n", "loop_filter: true\n"),
+            ("client_interfaces:\n", "loop_filter_exclude: []\n"),
+            ("    v4: {}", "    allowed_sources: []\n"),
             ("      reply_from", "      port: 67\n"),
             ("    v4: {}", "    interface_id: eth1\n"),
         ] {
@@ -1387,6 +1685,234 @@ client_interfaces:
             let err = parse(&yaml).unwrap_err().to_string();
             assert!(err.contains("unknown field"), "{key}: {err}");
         }
+    }
+
+    const PD: &str = "
+upstream_interfaces: [eth0]
+prefix_delegation: {}
+v6:
+  servers:
+    - address: 2001:db8:f::10
+client_interfaces:
+  - name: eth1
+    v6:
+      prefix_delegation:
+        allowed:
+          - {prefix: 2001:db8:4000::/40, min_length: 48, max_length: 64}
+          - {prefix: 'fd00:8::/32', min_length: 32, max_length: 32}
+  - name: eth2
+    v6: {link_address: 'fd00:2::1'}
+";
+
+    /// Only if clients of one interface can take what those of another may have.
+    #[test]
+    fn limits_that_add_up() {
+        for (general, expected) in [
+            ("{}", 0),
+            ("{max_bindings: 64}", 0),
+            ("{max_bindings: 63}", 1),
+        ] {
+            let yaml = PD.replace(
+                "prefix_delegation: {}",
+                &format!("prefix_delegation: {general}"),
+            );
+            let warnings = parse(&yaml).unwrap().warnings(&host());
+            let found = warnings.iter().filter(|w| w.contains("add up to 64"));
+            assert_eq!(found.count(), expected, "{general}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn prefix_delegation() {
+        assert_eq!(
+            parse(MINIMAL_V6).unwrap().v6.unwrap().prefix_delegation,
+            None
+        );
+        let v6 = parse(PD).unwrap().v6.unwrap();
+        let general = PrefixDelegation {
+            state_file: "/var/lib/dora-relay/bindings.json".into(),
+            control_socket: "/run/dora-relay/control.sock".into(),
+            max_bindings: 4096,
+            next_hop_change: NextHopChange::Probe,
+        };
+        assert_eq!(v6.prefix_delegation, Some(general));
+        let client = v6.client_interfaces[0].prefix_delegation.clone().unwrap();
+        // at least 8 for each client (RFC 8987 §4.1, G-7)
+        assert_eq!(
+            (client.max_bindings, client.max_bindings_per_client),
+            (64, 8)
+        );
+        assert_eq!(client.allowed.len(), 2);
+        assert_eq!(v6.client_interfaces[1].prefix_delegation, None);
+        for (prefix, expected) in [
+            ("2001:db8:4000::/48", true),
+            ("2001:db8:40ff:ffff::/64", true),
+            ("2001:db8:4000::/47", false),
+            ("2001:db8:4000::/65", false),
+            ("2001:db8:4100::/48", false),
+            ("::/0", false),
+        ] {
+            assert_eq!(
+                client.allowed[0].has(prefix.parse().unwrap()),
+                expected,
+                "{prefix}"
+            );
+        }
+
+        let changed = "prefix_delegation: {state_file: /a, control_socket: /b/c, \
+                       max_bindings: 16384, next_hop_change: follow}";
+        let changed = parse(&PD.replacen("prefix_delegation: {}", changed, 1)).unwrap();
+        let expected = PrefixDelegation {
+            state_file: "/a".into(),
+            control_socket: "/b/c".into(),
+            max_bindings: 16_384,
+            next_hop_change: NextHopChange::Follow,
+        };
+        assert_eq!(changed.v6.unwrap().prefix_delegation, Some(expected));
+    }
+
+    #[test]
+    fn wrong_prefix_delegation() {
+        const FIRST: &str = "{prefix: 2001:db8:4000::/40, min_length: 48, max_length: 64}";
+        let general = "prefix_delegation";
+        let client = "client_interfaces[0].v6.prefix_delegation";
+        let first = &format!("{client}.allowed[0]");
+        let long = &format!("{{control_socket: /{}}}", "a".repeat(107));
+        for (from, to, key, reason) in [
+            (
+                "{}\nv6",
+                "{max_bindings: 0}\nv6",
+                "prefix_delegation.max_bindings",
+                "1 to 16384",
+            ),
+            (
+                "{}\nv6",
+                "{max_bindings: 16385}\nv6",
+                "prefix_delegation.max_bindings",
+                "1 to",
+            ),
+            (
+                "{}\nv6",
+                "{state_file: a}\nv6",
+                "prefix_delegation.state_file",
+                "absolute",
+            ),
+            (
+                "{}\nv6",
+                "{state_file: /a/../b}\nv6",
+                "prefix_delegation.state_file",
+                "`..`",
+            ),
+            (
+                "{}\nv6",
+                "{state_file: /}\nv6",
+                "prefix_delegation.state_file",
+                "absolute",
+            ),
+            (
+                "{}",
+                long,
+                "prefix_delegation.control_socket",
+                "more than 107 bytes",
+            ),
+            (
+                "{}",
+                "{control_socket: /a, state_file: /a}",
+                "prefix_delegation.control_socket",
+                "same",
+            ),
+            ("prefix_delegation: {}\n", "", general, "is needed"),
+            (
+                "        allowed",
+                "        max_bindings: 0\n        allowed",
+                &format!("{client}.max_bindings"),
+                "1 to 16384",
+            ),
+            (
+                "        allowed",
+                "        max_bindings_per_client: 257\n        allowed",
+                &format!("{client}.max_bindings_per_client"),
+                "1 to 256",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8:4000::1/40', min_length: 48, max_length: 64}",
+                &format!("{first}.prefix"),
+                "did you mean 2001:db8:4000::/40?",
+            ),
+            (
+                FIRST,
+                "{prefix: 'fe80::/64', min_length: 64, max_length: 64}",
+                &format!("{first}.prefix"),
+                "not global",
+            ),
+            (
+                FIRST,
+                "{prefix: '::/0', min_length: 48, max_length: 64}",
+                &format!("{first}.prefix"),
+                "not global",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8:4000::/40', min_length: 39, max_length: 64}",
+                &format!("{first}.min_length"),
+                "shorter",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8:4000::/40', min_length: 57, max_length: 56}",
+                &format!("{first}.min_length"),
+                "above",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8:4000::/40', min_length: 48, max_length: 65}",
+                &format!("{first}.max_length"),
+                "64 at most",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8::/44', min_length: 48, max_length: 64}",
+                first,
+                "contains the server",
+            ),
+            (
+                FIRST,
+                "{prefix: '2001:db8:1::/48', min_length: 48, max_length: 64}",
+                first,
+                "of \"eth1\"",
+            ),
+            (
+                FIRST,
+                "{prefix: 'fd00:8:1::/48', min_length: 48, max_length: 64}",
+                &format!("{client}.allowed[1]"),
+                "overlaps",
+            ),
+            (
+                "{link_address: 'fd00:2::1'}",
+                "{link_address: 'fd00:2::1', prefix_delegation: {allowed: [{prefix: 'fd00:8:1::/48', min_length: 48, max_length: 64}]}}",
+                "client_interfaces[1].v6.prefix_delegation.allowed[0]",
+                "overlaps fd00:8::/32",
+            ),
+        ] {
+            let err = refused_in(PD, from, to);
+            assert!(err.starts_with(&format!("{key}: ")), "{key}: {err}");
+            assert!(err.contains(reason), "{reason}: {err}");
+        }
+        for (allowed, reason) in [
+            ("", "needs 1 to 16"),
+            (&[FIRST; 17].join(", "), "needs 1 to 16"),
+        ] {
+            let to = format!("allowed: [{allowed}]\n        ignored");
+            let yaml = PD.split("        allowed").next().unwrap();
+            let err = parse(&format!("{yaml}        allowed: [{allowed}]")).unwrap_err();
+            assert!(err.to_string().contains(reason), "{to}: {err}");
+        }
+        // only for DHCPv6, and only if an interface has it
+        let err = refused_v6("v6:", "prefix_delegation: {}\nv6:");
+        assert!(err.contains("no client interface has"), "{err}");
+        let err = refused("v4:", "prefix_delegation: {}\nv4:");
+        assert!(err.contains("no client interface has"), "{err}");
     }
 
     const OPTION_82: &str = "
@@ -1817,7 +2343,9 @@ client_interfaces:
                         remote_id: None,
                         subscriber_id: None,
                         client_link_layer_address: true,
+                        prefix_delegation: None,
                     }],
+                    prefix_delegation: None,
                 }),
             }
         );

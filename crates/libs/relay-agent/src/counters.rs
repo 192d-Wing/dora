@@ -102,6 +102,8 @@ pub struct InterfaceCounters {
     /// DHCPv6 messages of clients that were relayed without option 79 although it is
     /// configured, because the link-layer address isn't known
     pub option_79_omitted: AtomicU64,
+    /// how often a prefix was delegated that got no binding, or not its own
+    pub prefixes_refused: AtomicU64,
     dropped: [AtomicU64; DropReason::ALL.len()],
 }
 
@@ -114,6 +116,7 @@ impl InterfaceCounters {
             send_errors: AtomicU64::new(0),
             option_82_omitted: AtomicU64::new(0),
             option_79_omitted: AtomicU64::new(0),
+            prefixes_refused: AtomicU64::new(0),
             dropped: [const { AtomicU64::new(0) }; DropReason::ALL.len()],
         }
     }
@@ -154,6 +157,7 @@ impl InterfaceCounters {
             &self.send_errors,
             &self.option_82_omitted,
             &self.option_79_omitted,
+            &self.prefixes_refused,
         ]
         .into_iter()
         .chain(&self.dropped)

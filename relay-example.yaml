@@ -51,6 +51,24 @@ v6:
   # their replies to it.
   source_address: 2001:db8::2
 
+# Remember which prefix is delegated to which client (RFC 8987), for the interfaces that
+# have `prefix_delegation` under `v6`. Needed if there is one, and refused if there is none;
+# `{}` has these defaults. This only keeps a list, which `dora-relay bindings list` shows.
+# No routes and no filters are installed: routes to the clients have to come from elsewhere.
+prefix_delegation:
+  # Keeps the list for the next start. It and its directory have to belong to the user of the
+  # relay agent or to root, and nobody else may be able to write there. It can be written
+  # every second.
+  state_file: /var/lib/dora-relay/bindings.json
+  # For `dora-relay bindings`. Its directory needs mode 0700.
+  control_socket: /run/dora-relay/control.sock
+  # On all interfaces together, 1 to 16384.
+  max_bindings: 4096
+  # What to do if a server confirms a prefix for another client address than the one that
+  # has it. `probe`: ask the old address, and move the prefix only if it doesn't answer.
+  # That needs CAP_NET_RAW. `follow`: move it at once.
+  next_hop_change: probe
+
 # Where the clients are, 1 to 1024. Nothing is relayed from an interface that isn't
 # listed.
 client_interfaces:
@@ -88,6 +106,21 @@ client_interfaces:
       # true: tell the servers the Ethernet address of the client (option 79). That needs
       # CAP_NET_RAW; without it, `true` is an error at the start.
       client_link_layer_address: true
+      # Remember the prefixes that are delegated on this link. Off by default.
+      prefix_delegation:
+        # Which ones the servers may delegate here, 1 to 16 entries. Others are relayed too,
+        # but not remembered. No two entries may overlap, on any interface, so each link needs
+        # a pool of its own on the servers. The lengths are those of the delegated prefixes,
+        # up to 64.
+        allowed:
+          - prefix: 2001:db8:4000::/36
+            min_length: 48
+            max_length: 64
+        # On this interface, 1 to 16384.
+        max_bindings: 64
+        # For one client identifier on this interface, 1 to 256. RFC 8987 recommends to
+        # support 8.
+        max_bindings_per_client: 8
   - name: eth2
     v4: {}
     v6: {}

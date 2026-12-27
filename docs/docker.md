@@ -139,7 +139,8 @@ are the same for `podman`, as root.
   the container: `--entrypoint`, another `DORA_SERVICE`, or a command such as `sh` get around
   it.
 - **`NET_RAW`** is needed with the defaults, for DHCPv4 and for DHCPv6. With
-  `client_reply: broadcast` and `client_link_layer_address: false` you can leave it out, see
+  `client_reply: broadcast` and `client_link_layer_address: false`, and `next_hop_change: follow`
+  if you use `prefix_delegation`, you can leave it out, see
   [Privileges](./relay.md#privileges) of the relay agent.
 - **The user id of `dhcpd`** is set when the image is built, and can also belong to a service
   of the host. With `--net=host` such a service, if it has `CAP_NET_BIND_SERVICE`, could join
@@ -159,6 +160,37 @@ are the same for `podman`, as root.
   the image. Anything else is run as a command instead, as the user of the container, for
   example `sh`: as root by default.
 - It stops on SIGTERM and needs no `--init`.
+
+### Delegated prefixes
+
+If the config has [`prefix_delegation`](./relay.md#delegated-prefixes), the relay agent needs a
+directory that it can write to. The image has `/var/lib/dora-relay` for that, with mode 0700
+and `dhcpd` as its owner. Put a volume there, and the control socket too, since `/run` belongs
+to root and is read-only:
+
+```yaml
+prefix_delegation:
+  control_socket: /var/lib/dora-relay/control.sock
+```
+
+```sh
+docker run -d --name dora-relay --restart=unless-stopped --net=host --read-only \
+  --cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=NET_RAW \
+  --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP \
+  -v /etc/dora-relay:/etc/dora-relay:ro \
+  -v dora-relay-state:/var/lib/dora-relay \
+  ghcr.io/192d-wing/usg-dora-relay:<version>
+docker exec --user dhcpd dora-relay dora-service bindings list
+```
+
+- **`--user dhcpd` is needed.** Root in this container has too few rights to enter the
+  directory of another user.
+- **A new named volume takes over owner and mode** from the image. A directory of the host
+  doesn't: give it to the user id of `dhcpd` and set mode 0700. That id can be different after
+  an update of the image; then change the owner in the volume too, also of the files in it, or
+  the start fails with `belongs to another user`.
+- **Without the volume** the start fails with a read-only root, and otherwise the bindings are
+  lost with the container.
 
 What was tried of this, and what wasn't, is in
 [relay.md](./relay.md#what-was-tested).
