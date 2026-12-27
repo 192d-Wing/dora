@@ -3,12 +3,17 @@
 
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-use relay_agent::{Config, Relay, iface::Interface, relay::Network, v4::RxMeta};
+use relay_agent::{
+    Config, Relay, RelayV6,
+    iface::{AddressV6, Interface},
+    relay::Network,
+    relay_v6, v4, v6,
+};
 
 const SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 11)];
 const CLIENT_LINKS: [Ipv4Addr; 2] = [
@@ -80,6 +85,7 @@ fn relay() -> Relay {
         loopback: false,
         ethernet: true,
         v4: vec![net.parse().unwrap()],
+        v6: vec![],
     })
     .collect();
     let yaml = "
@@ -91,7 +97,26 @@ client_interfaces:
   - {name: eth2, v4: {}}
 ";
     let config = Config::new(yaml, &interfaces).unwrap();
-    Relay::new(config, &interfaces, Instant::now())
+    Relay::new(config.v4.unwrap(), &interfaces, Instant::now())
+}
+
+impl relay_v6::Network for Failing {
+    fn to_server(&self, _: u32, _: Option<Ipv6Addr>, server: Ipv6Addr, _: &[u8]) -> io::Result<()> {
+        // 2001:db8::10 is down if 192.0.2.10 is
+        let down = |addr: &Ipv4Addr| {
+            server
+                .to_string()
+                .ends_with(&format!("::{}", addr.octets()[3]))
+        };
+        if self.servers.iter().any(down) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
+    fn to_peer(&self, _: relay_v6::Peer, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::NetworkDown.into())
+    }
 }
 
 /// The first failure of each server and each client interface is logged, then no
@@ -109,7 +134,7 @@ fn logged_once_per_interval() {
     let mut relay = relay();
     let request = |relay: &mut Relay, network: &Failing| {
         for ifindex in [3, 3, 4] {
-            let meta = RxMeta {
+            let meta = v4::RxMeta {
                 ifindex,
                 source: Ipv4Addr::UNSPECIFIED,
                 source_port: 68,
@@ -139,7 +164,7 @@ fn logged_once_per_interval() {
         // and so has each client interface
         for (giaddr, name) in CLIENT_LINKS.into_iter().zip(["eth1", "eth2"]) {
             for _ in 0..3 {
-                let meta = RxMeta {
+                let meta = v4::RxMeta {
                     ifindex: 2,
                     source: SERVERS[0],
                     source_port: 67,
@@ -159,4 +184,64 @@ fn logged_once_per_interval() {
         relay.log_counters();
         assert_eq!(log.lines(), Vec::<String>::new());
     }
+    logged_once_v6(&log);
+}
+
+/// The same for DHCPv6
+fn logged_once_v6(log: &Log) {
+    let interfaces = [
+        ("eth0", 2, "2001:db8::2/64"),
+        ("eth1", 3, "2001:db8:1::1/64"),
+    ];
+    let interfaces = interfaces.map(|(name, index, net)| Interface {
+        name: name.into(),
+        index,
+        loopback: false,
+        ethernet: true,
+        v4: vec![],
+        v6: vec![AddressV6 {
+            net: net.parse().unwrap(),
+            flags: 0x80,
+        }],
+    });
+    let yaml = "
+upstream_interfaces: [eth0]
+v6:
+  servers: [{address: '2001:db8::10'}, {address: '2001:db8::11'}]
+client_interfaces:
+  - {name: eth1, v6: {}}
+";
+    let config = Config::new(yaml, &interfaces).unwrap();
+    let mut relay = RelayV6::new(config.v6.unwrap(), &interfaces, Instant::now());
+    let client: Ipv6Addr = "fe80::c1".parse().unwrap();
+    let mut handle = |ifindex, source: Ipv6Addr, msg: &[u8], network: &Failing| {
+        for _ in 0..3 {
+            let meta = v6::RxMeta {
+                ifindex,
+                source,
+                destination: v6::ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
+                truncated: false,
+            };
+            relay.handle(msg, &meta, Instant::now(), network);
+        }
+        log.lines()
+    };
+    let mut network = Failing {
+        servers: vec![SERVERS[0]],
+    };
+    for server in ["server=2001:db8::10", "server=2001:db8::11"] {
+        let logged = handle(3, client, &[1, 2, 3, 4], &network);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains(server), "{logged:?}");
+        network.servers = SERVERS.to_vec();
+    }
+    let mut reply = vec![13, 0];
+    reply.extend(interfaces[1].v6[0].addr().octets());
+    reply.extend(client.octets());
+    reply.extend([0, 9, 0, 4, 2, 2, 3, 4]);
+    let logged = handle(2, "2001:db8::10".parse().unwrap(), &reply, &network);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("interface=eth1"), "{logged:?}");
+    // neither the log of a failure nor anything else shows who the client is
+    assert!(!logged[0].contains("fe80::c1"), "{logged:?}");
 }

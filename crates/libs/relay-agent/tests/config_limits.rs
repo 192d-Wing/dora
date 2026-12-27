@@ -13,6 +13,7 @@ fn interfaces(clients: usize) -> Vec<Interface> {
         loopback: false,
         ethernet: true,
         v4: vec![net.parse().unwrap()],
+        v6: vec![],
     };
     let mut all = vec![interface("eth0".into(), 2, "192.0.2.2/24".into())];
     all.extend((0..clients).map(|i| {
@@ -47,8 +48,9 @@ fn servers(count: usize) -> String {
 fn counts() {
     let host = interfaces(1025);
     let config = Config::new(&yaml("[eth0]", &servers(8), 1024), &host).unwrap();
-    assert_eq!(config.v4.servers.len(), 8);
-    assert_eq!(config.client_interfaces.len(), 1024);
+    let v4 = config.v4.unwrap();
+    assert_eq!(v4.servers.len(), 8);
+    assert_eq!(v4.client_interfaces.len(), 1024);
     for (yaml, key) in [
         (yaml("[eth0]", &servers(9), 1), "v4.servers: "),
         (yaml("[eth0]", ONE_SERVER, 1025), "client_interfaces: "),
@@ -80,7 +82,7 @@ fn reply_from_count() {
         Config::new(&yaml("[eth0]", &servers, 1), &host)
     };
     let config = new(server(10, 16), server(11, 16)).unwrap();
-    assert_eq!(config.v4.reply_from.len(), 32);
+    assert_eq!(config.v4.unwrap().reply_from.len(), 32);
     let err = new(server(10, 16), server(11, 17)).unwrap_err().to_string();
     assert_eq!(
         err,
@@ -96,13 +98,13 @@ fn border_values() {
     let accepts = |v4: &str| Config::new(&yaml("[eth0]", v4, 1), &host).unwrap();
     for hops in [1, 16] {
         let config = accepts(&format!("{ONE_SERVER}  max_hops: {hops}\n"));
-        assert_eq!(config.v4.max_hops, hops);
+        assert_eq!(config.v4.unwrap().max_hops, hops);
     }
     for reply_from in ["192.0.2.0/24", "192.0.2.10/31", "192.0.2.10/32"] {
         let config = accepts(&format!(
             "  servers: [{{address: 192.0.2.10, reply_from: [{reply_from}]}}]\n"
         ));
-        assert_eq!(config.v4.reply_from, [reply_from.parse().unwrap()]);
+        assert_eq!(config.v4.unwrap().reply_from, [reply_from.parse().unwrap()]);
     }
 }
 
@@ -152,7 +154,10 @@ fn small_subnets() {
         let mut host = interfaces(1);
         host[1].v4 = vec![net.parse().unwrap()];
         let config = Config::new(&yaml("[eth0]", ONE_SERVER, 1), &host).unwrap();
-        assert_eq!(config.client_interfaces[0].giaddr, host[1].v4[0].addr());
+        assert_eq!(
+            config.v4.unwrap().client_interfaces[0].giaddr,
+            host[1].v4[0].addr()
+        );
     }
     // an interface without an address of its own has nothing to relay with
     let mut host = interfaces(1);

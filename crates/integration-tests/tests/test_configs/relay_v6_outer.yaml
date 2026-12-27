@@ -1,0 +1,9 @@
+# For tests/relay_v6.rs: the relay agent next to the server
+upstream_interfaces: [relayup]
+v6:
+    servers:
+        - address: 2001:db8::1
+client_interfaces:
+    - name: relayc1
+      downstream_relays: true
+      v6: {}

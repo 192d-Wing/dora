@@ -1,0 +1,13 @@
+# For tests/relay_v6.rs: nobody answers for the first two servers, not even neighbour
+# discovery. The limit leaves room for a client that floods the link.
+upstream_interfaces: [relayup]
+v6:
+    servers:
+        - address: 2001:db8::21
+        - address: 2001:db8::22
+        - address: 2001:db8::10
+client_interfaces:
+    - name: relayc1
+      v6: {}
+    - name: relayc2
+      v6: {}

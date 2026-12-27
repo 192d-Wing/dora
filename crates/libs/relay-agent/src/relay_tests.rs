@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Config, DropReason, InterfaceCounters, Network, Relay, RxMeta};
+use super::{DropReason, InterfaceCounters, Network, Relay, RxMeta, V4};
 use crate::v4::tests::{config, from_client, from_server, interfaces, message, options, reply};
 
 const ETH1: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
@@ -68,7 +68,7 @@ struct Test {
 }
 
 impl Test {
-    fn new(edit: impl FnOnce(&mut Config)) -> Self {
+    fn new(edit: impl FnOnce(&mut V4)) -> Self {
         let mut config = config();
         edit(&mut config);
         let now = Instant::now();
@@ -138,7 +138,7 @@ fn an_unreachable_server_does_not_affect_the_others() {
 
 #[test]
 fn a_request_that_reached_no_server_does_not_count_as_relayed() {
-    let mut test = Test::new(|config| config.v4.servers.truncate(1));
+    let mut test = Test::new(|config| config.servers.truncate(1));
     test.network.unreachable = vec![Ipv4Addr::new(192, 0, 2, 10)];
     assert_eq!(test.handle(&discover(), from_client()), []);
     let counters = test.counters("eth1");
@@ -227,7 +227,7 @@ fn reply_that_cannot_be_sent() {
 #[test]
 fn never_a_frame_with_client_reply_broadcast() {
     let mut test = Test::new(|config| {
-        config.v4.client_reply = crate::config::ClientReply::Broadcast;
+        config.client_reply = crate::config::ClientReply::Broadcast;
     });
     let msg = reply(ETH1, YIADDR);
     let sent = test.handle(&msg, from_server());
@@ -301,7 +301,7 @@ fn truncated() {
 fn rate_limit_is_per_interface() {
     let mut test = Test::new(|config| {
         config.client_interfaces[0].rate_limit = 2;
-        config.v4.servers.truncate(1);
+        config.servers.truncate(1);
     });
     let sent: usize = (0..5)
         .map(|_| test.handle(&discover(), from_client()).len())
@@ -412,7 +412,7 @@ fn interface_changes_do_not_refill_the_rate_limit() {
 fn large_messages_use_up_the_rate_limit() {
     let mut test = Test::new(|config| {
         config.client_interfaces[0].rate_limit = 10;
-        config.v4.servers.truncate(1);
+        config.servers.truncate(1);
     });
     let mut large = discover();
     large.resize(6000, 0);
@@ -438,6 +438,6 @@ fn logging_counters_keeps_them() {
     test.relay.log_counters();
     test.relay.log_counters();
     assert_eq!(test.counters("eth1").requests.load(Relaxed), 1);
-    assert_eq!(test.relay.logged.len(), test.relay.counters().count());
-    assert_eq!(test.relay.logged[0], 1);
+    assert_eq!(test.relay.state.logged.len(), test.relay.counters().count());
+    assert_eq!(test.relay.state.logged[0], 1);
 }

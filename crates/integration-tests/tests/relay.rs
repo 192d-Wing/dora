@@ -17,7 +17,8 @@ use common::{
     env::DhcpServerEnv,
     relay::{
         BROADCAST_MAC, GIADDR_1, GIADDR_2, Links, Packet, Port, RelayProcess, SERVER, Unprivileged,
-        eventually, in_netns, largest_buffers, mac_in_netns, output, run_relay, within_netns,
+        as_root, eventually, in_netns, largest_buffers, mac_in_netns, output, run_relay,
+        within_netns,
     },
 };
 use dora_core::dhcproto::{
@@ -37,30 +38,6 @@ const SERVER_B: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
 /// where the second one answers from
 const SERVER_B_REPLIES: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 12);
 const YIADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 120);
-
-/// Whether this test is running as root. If not, it is run again with sudo, and
-/// the caller has nothing to do.
-fn as_root(test: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if std::fs::metadata("/proc/self").unwrap().uid() == 0 {
-        return true;
-    }
-    let mut command = std::process::Command::new("sudo");
-    command.arg("env");
-    // sudo resets the environment
-    for name in ["DATABASE_URL", "DORA_TEST_DB_HOST"] {
-        if let Ok(value) = std::env::var(name) {
-            command.arg(format!("{name}={value}"));
-        }
-    }
-    let status = command
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .status()
-        .expect("failed to run sudo");
-    assert!(status.success(), "{test} failed as root: {status:?}");
-    false
-}
 
 /// A message of the client with the hardware address 02:00:00:00:00:`mac`, padded
 /// to 300 bytes.

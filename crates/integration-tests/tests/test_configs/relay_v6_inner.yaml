@@ -1,0 +1,8 @@
+# For tests/relay_v6.rs: the relay agent next to the client. Its server is the other one.
+upstream_interfaces: [relaycli1]
+v6:
+    servers:
+        - address: 2001:db8:1::1
+client_interfaces:
+    - name: nestc
+      v6: {}

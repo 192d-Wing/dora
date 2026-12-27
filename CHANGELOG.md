@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `dora-relay` also relays DHCPv6, for clients and for prefix delegation, alone or beside
+  DHCPv4. It puts each message from a client link into a Relay-forward, sends it to up to
+  8 servers, dora's or others, and takes the replies back. Without `v6.servers` it sends
+  to the multicast address ff05::1:3. Each protocol has its own sockets, limits and
+  counters. Add a `v6` section, and `v6: {}` to each client interface: see
+  [docs/relay.md](docs/relay.md) and `relay-example.yaml`.
+
+  **It installs no routes for delegated prefixes.** Something else has to route them to
+  the clients. It doesn't add the options 37 (Remote-ID), 38 (Subscriber-ID) and 79
+  (hardware address of the client) yet.
+
+  Before you use it for DHCPv6:
+  - It can't run on the same host as a DHCPv6 server, such as `dora-v6` or
+    `dora-embedded`, because both need UDP port 547.
+  - It needs `CAP_NET_BIND_SERVICE`, and before Linux 5.7 `CAP_NET_RAW` too. It doesn't
+    need root. Run it as a user of its own, and allow it more open files than there are
+    client interfaces.
+  - Each client interface needs a global or unique local address, by which the server
+    selects the network. If it has several, choose one with `link_address`.
+  - Without `v6.servers`, `v6.reply_from` is required: it lists the addresses that servers
+    answer from. Servers beyond the upstream link can answer only if each upstream
+    interface has a global or unique local address, or if `v6.source_address` is set.
+  - Replies are accepted from any port, as RFC 9915 allows, so `reply_from` should
+    contain only the servers.
+  - By default it drops messages that another relay agent or a switch forwarded, and
+    Leasequery messages (`downstream_relays`), and what exceeds 1000 messages per second
+    on a link (`rate_limit`). Both settings apply to DHCPv4 and DHCPv6. It always drops
+    messages such as Solicit or Renew that weren't sent by multicast, and messages that
+    only servers send.
+  - Replies leave only on the client's link. If clients or relay agents there send from a
+    global or unique local address outside the networks of that interface, this host needs
+    a route to it through the interface. Clients with a link-local address, as is usual,
+    need none.
+  - Relay agents on a client link have to send from port 547.
+
+### Upgrading from 0.14.0
+
+- Nothing changes in the servers, the management API, their config or the database.
+- `dora-relay` accepts the same DHCPv4 configs as before, and relays DHCPv4 as before.
+  Without `v6` in the config it needs neither port 547 nor IPv6.
+- If you evaluate the log of `dora-relay`: the lines with the counters now begin with
+  `DHCPv4 counters` instead of `counters`. Lines about upstream interfaces, and warnings
+  and errors about receiving, reading the interfaces and the send buffer, have a new field
+  `protocol`.
+- Some errors for an invalid config have another text, such as for a client interface
+  without `v4`: it is now "has neither `v4` nor `v6`".
+
 ## [0.14.0] - 2026-12-26
 
 ### Added

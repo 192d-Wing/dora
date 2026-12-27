@@ -366,8 +366,11 @@ could get addresses of that network.
 ## Relay agent (`dora-relay`)
 
 The sections above are about dora's servers. This one is about the relay agent, a
-separate program: see [relay.md](./relay.md). It relays DHCPv4 only, and adds no relay
-agent information (option 82). The relay agent parts of RFC 8415 are not implemented.
+separate program: see [relay.md](./relay.md).
+
+### DHCPv4 relay
+
+It doesn't add relay agent information (option 82) yet.
 
 | RFC, section | Level | Requirement | Status | Notes |
 | --- | --- | --- | --- | --- |
@@ -412,6 +415,70 @@ Deviations:
   two, any host could configure clients through the relay agent; without the last one, so
   could a process without privileges on a server's host. None of them authenticates the
   server, see [What is trusted](./relay.md#what-is-trusted).
+
+### DHCPv6 relay
+
+RFC 9915 replaces RFC 8415, which the sections about the servers still name. Of the
+options that describe the client's port or the client, the relay agent adds only
+Interface-Id.
+
+| RFC, section | Level | Requirement | Status | Notes |
+| --- | --- | --- | --- | --- |
+| 9915 §7.1, §7.2 | MUST | Be in ff02::1:2 on the client links, listen on port 547 | ✅ | Joined again if an interface was gone |
+| 9915 §7.2 | MUST | Send to port 547 of servers and relay agents, and to port 546 of clients | ✅ | 547 if the message in a Relay-reply is itself a Relay-reply |
+| 9915 §7.2 | RECOMMENDED | Send from port 547 | ✅ | In both directions |
+| 9915 §7.2 | MAY | Servers send from any port | ✅ | The source port of a reply isn't checked |
+| 9915 §19 | SHOULD | Configurable list of destinations, with unicast addresses | ✅ | `v6.servers`. Other multicast addresses than ff05::1:3 can't be configured |
+| 9915 §19 | MUST | Use ff05::1:3 if nothing is configured | 🟡 | On every upstream interface; but `v6.reply_from` has to be configured, see below |
+| 9915 §19 | — | Hop limit 8 to multicast destinations | ✅ | |
+| 9915 §16 | SHOULD NOT | Accept unicast messages from clients | ✅ | Types 1, 3 to 6, 8, 9 and 11, which RFC 9915 defines. Not for Relay-forward, and not for types of other RFCs, such as DHCPV4-QUERY (7341 §9) |
+| 9915 §16.3, §16.10, §16.11 | MUST | Discard Advertise, Reply and Reconfigure from clients | ✅ | In a Relay-reply every type is relayed |
+| 5007 §4.2.2 | MUST | Discard LEASEQUERY-REPLY on port 547 | ✅ | |
+| 5007 §5 | SHOULD | Don't relay LEASEQUERY from untrusted requestors | ✅ | Dropped, unless `downstream_relays: true` |
+| 6977 §6.2.2 | MUST | Discard Reconfigure-Reply that answers no Reconfigure-Request of the relay agent | ✅ | It sends none, so all are dropped. RFC 6977 isn't implemented otherwise |
+| 9915 §19, 7283 §4 | MUST | Relay messages of unknown types | ✅ | Also the known types that aren't named above |
+| 9915 §19.1, §19.4 | MUST NOT | Change the message that is relayed | ✅ | It is copied as it came, also if it is malformed |
+| 9915 §19.1.1 | — | `hop-count` 0, `peer-address` the source, `link-address` a global or unique local address of the link | ✅ | |
+| 9915 §19.1.1 | MUST | Interface-Id if `link-address` doesn't identify the interface | ✅ | Always sent |
+| 9915 §19.1.1 | SHOULD | Client Link-Layer Address option (79, RFC 6939) | ❌ | Not yet, see below |
+| 9915 §21.18 | SHOULD | Interface-Id is the same after a restart | ✅ | As configured, or the name of the interface |
+| 9915 §19.1.2 | — | Relay-forward: discard at a `hop-count` of 8 or more, else add 1; `link-address` 0 if the source is a global or unique local address | 🟡 | Only with `downstream_relays: true`, see below |
+| 9915 §19.2 | MUST | Process each Relay-reply, whatever message is in it | 🟡 | Only valid ones from the servers, see below |
+| 9915 §19.2 | —; MUST NOT | Send the message in it to `peer-address`, on the link that the Interface-Id names, or without one the link of `link-address`; don't change it | 🟡 | On no other link, whatever the routes are. Fails if this host has no route to `peer-address` on that link, see below |
+| 8357 §5.2 | MUST, if implemented | Relay Source Port option (135) | ❌ | Not implemented: downstream relay agents have to send from port 547 |
+| 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
+| 4649, 4580 | may | Remote-ID and Subscriber-ID (options 37 and 38) | ❌ | |
+| 8987 | MUST | Requirements for relay agents where prefixes are delegated | ❌ | See below |
+
+Deviations:
+
+- **Option 79** isn't sent for now, although §19.1.1 says SHOULD. The server isn't told
+  the hardware address of a client (`TODO(gap)` in `crates/libs/relay-agent/src/v6.rs`).
+- **Delegated prefixes:** IA_PD messages are relayed like all others, but nothing keeps
+  track of the prefixes, or installs routes or filters for them. The requirements of RFC
+  8987 are not met. Something else has to route delegated prefixes to the clients.
+- **Relay-forward messages** from a client link are dropped by default. Their sender
+  chooses the `link-address`, by which the server selects the network. RFC 6221 §6.1.2
+  has the same rule for untrusted ports. `downstream_relays: true` conforms.
+- **Relay-reply messages** are accepted only on an upstream interface and from an address
+  in `reply_from`. Otherwise any host could configure clients through the relay agent.
+  That is also why there is no start without `servers` and without `reply_from`. Any
+  source port is accepted, as §7.2 allows servers to use others than 547. This is
+  no authentication, see [What is trusted](./relay.md#what-is-trusted).
+- **Replies to addresses of a prefix this host doesn't know** can't be sent. The kernel
+  needs a route on the client interface, and there is none for a prefix that only another
+  router on the link advertises, or for a relay agent behind another router. This concerns
+  clients that send from such an address, as with ADDR-REG-INFORM (RFC 9686), and not
+  those with a link-local source. Add a route.
+- **Relay-reply messages that aren't clear** are dropped: with options that go past the
+  end, with no or an empty Relay Message option, with two of them or two Interface-Ids,
+  with an Interface-Id that isn't ours, or with a `peer-address` that isn't unicast or is
+  one of this host.
+- **Client messages that can't be answered** are dropped: of less than 4 bytes, from the
+  unspecified address, or from an address of this host; and those that would be too large
+  for UDP with what is added.
+- **Messages above `rate_limit`** are dropped, as for DHCPv4. RFC 6221 §9 recommends a
+  limit for LDRAs.
 
 ---
 
