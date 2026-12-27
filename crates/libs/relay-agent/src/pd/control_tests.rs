@@ -1,7 +1,15 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    time::Instant,
+};
 #[cfg(target_os = "linux")]
-use std::thread;
+use std::{io, os::unix::net::UnixListener, thread};
 
-use super::*;
+#[cfg(target_os = "linux")]
+use super::{ClientId, Listed, Request, Response, Selector, ask, connect, own_uid};
+use super::{ControlSocket, TIMEOUT, serve};
 use crate::pd::store::tests::{Dir, chmod};
 
 #[cfg(target_os = "linux")]
