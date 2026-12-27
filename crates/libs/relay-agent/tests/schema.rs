@@ -92,6 +92,18 @@ fn example_shows_the_defaults() {
         shown.client_link_layer_address,
         default.client_link_layer_address
     );
+    assert!(default.prefix_delegation.is_none());
+    let shown = shown.prefix_delegation.clone().unwrap();
+    let minimal: wire::ClientPrefixDelegation = yaml_serde::from_str("allowed: []").unwrap();
+    assert_eq!(
+        wire::ClientPrefixDelegation {
+            allowed: vec![],
+            ..shown
+        },
+        minimal
+    );
+    let minimal: wire::PrefixDelegation = yaml_serde::from_str("{}").unwrap();
+    assert_eq!(full.prefix_delegation, Some(minimal));
     // off by default, so an interface of its own shows it
     let off = full.client_interfaces[1].v4.as_ref().unwrap();
     assert!(off.option_82.is_none() && !off.link_selection && !off.server_id_override);
@@ -102,6 +114,9 @@ fn example_shows_the_defaults() {
 }
 
 const REMOTE_ID: &str = "/client_interfaces/0/v6/remote_id";
+const GENERAL_PD: &str = "/prefix_delegation";
+const CLIENT_PD: &str = "/client_interfaces/0/v6/prefix_delegation";
+const ALLOWED: &str = "/client_interfaces/0/v6/prefix_delegation/allowed/0";
 const OPTION_82: &str = "/client_interfaces/2/v4/option_82";
 
 /// Whether schema and types agree about documents that differ from a valid one in
@@ -138,6 +153,32 @@ fn schema_and_types_agree() {
         ("/v6/servers/0", "reply_from", "[\"192.0.2.10/32\"]", false),
         ("/v6/servers/0", "reply_from", "null", true),
         ("", "prefix_delegation", "null", false),
+        ("", "prefix_delegation", "{}", true),
+        // of features that don't exist yet
+        ("", "routes", "{}", false),
+        ("", "loop_filter", "true", false),
+        ("", "loop_filter_exclude", "[]", false),
+        ("/client_interfaces/0/v6", "ingress_filter", "true", false),
+        ("/client_interfaces/0/v6", "allowed_sources", "[]", false),
+        (GENERAL_PD, "routes", "{}", false),
+        (GENERAL_PD, "max_bindings", "-1", false),
+        (GENERAL_PD, "next_hop_change", "\"follow\"", true),
+        (GENERAL_PD, "next_hop_change", "\"other\"", false),
+        (GENERAL_PD, "next_hop_change", "null", false),
+        (
+            "/client_interfaces/0/v6",
+            "prefix_delegation",
+            "null",
+            false,
+        ),
+        ("/client_interfaces/0/v6", "prefix_delegation", "{}", false),
+        (CLIENT_PD, "allowed", "null", false),
+        (CLIENT_PD, "max_bindings", "null", false),
+        (CLIENT_PD, "ingress_filter", "true", false),
+        (ALLOWED, "prefix", "\"192.0.2.0/24\"", false),
+        (ALLOWED, "prefix", "\"2001:db8::\"", false),
+        (ALLOWED, "min_length", "256", false),
+        (ALLOWED, "other", "1", false),
         ("/v4", "upstream_address", "null", true),
         ("/v4", "upstream_address", "\"2001:db8::1\"", false),
         ("/v4", "max_hops", "16", true),
@@ -155,7 +196,8 @@ fn schema_and_types_agree() {
         ("/v4/servers/0", "port", "67", false),
         ("/client_interfaces/0", "v4", "null", false),
         ("/client_interfaces/0", "v6", "null", false),
-        ("/client_interfaces/0", "v6", "{}", true),
+        // not that of the first one, which has the only `prefix_delegation`
+        ("/client_interfaces/1", "v6", "{}", true),
         ("/client_interfaces/0/v6", "link_address", "null", true),
         ("/client_interfaces/0/v6", "remote_id", "null", true),
         ("/client_interfaces/0/v6", "remote_id", "\"a\"", false),
@@ -246,7 +288,70 @@ fn schema_and_validation_agree() {
     let v6 = "v6: {servers: [{address: 'fd00::1'}]}";
     let nets = |count| format!("reply_from: [{}]", vec!["'fd00::/48'"; count].join(", "));
     let of_server = |count| format!("v6: {{servers: [{{address: 'fd00::1', {}}}]}}", nets(count));
+    let pd = |general| format!("{v6}\n{general}");
+    let general = |keys| pd(format!("prefix_delegation: {{{keys}}}"));
+    let allowed = |count: usize, rest| {
+        let entry = |i| format!("{{prefix: 'fd01:{i}::/32', min_length: 32, max_length: 64}}");
+        let entries: Vec<_> = (1..=count).map(entry).collect();
+        format!(
+            "v6: {{prefix_delegation: {{allowed: [{}]{rest}}}}}",
+            entries.join(", ")
+        )
+    };
+    let lengths = |prefix, min, max| {
+        let entry = format!("{{prefix: '{prefix}', min_length: {min}, max_length: {max}}}");
+        format!("v6: {{prefix_delegation: {{allowed: [{entry}]}}}}")
+    };
+    let socket = |len| general(format!("control_socket: /{}", "a".repeat(len)));
     for (sections, client, ok) in [
+        (general(String::new()), &allowed(1, "")[..], true),
+        (general(String::new()), "v6: {}", false),
+        (v6.into(), &allowed(1, ""), false),
+        (general(String::new()), &allowed(0, ""), false),
+        (general(String::new()), &allowed(16, ""), true),
+        (general(String::new()), &allowed(17, ""), false),
+        (
+            general(String::new()),
+            &allowed(1, ", max_bindings: 0"),
+            false,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, ", max_bindings: 16384"),
+            true,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, ", max_bindings: 16385"),
+            false,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, ", max_bindings_per_client: 256"),
+            true,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, ", max_bindings_per_client: 257"),
+            false,
+        ),
+        (general(String::new()), &lengths("fd01::/64", 64, 64), true),
+        (general(String::new()), &lengths("fd01::/64", 64, 65), false),
+        (general(String::new()), &lengths("fd01::/65", 65, 65), false),
+        (general(String::new()), &lengths("::/0", 1, 64), false),
+        (general("max_bindings: 0".into()), &allowed(1, ""), false),
+        (
+            general("max_bindings: 16385".into()),
+            &allowed(1, ""),
+            false,
+        ),
+        (general("state_file: a".into()), &allowed(1, ""), false),
+        (general("state_file: /".into()), &allowed(1, ""), false),
+        // for the types, these are relative paths
+        (general("state_file: null".into()), &allowed(1, ""), false),
+        (general("control_socket: 7".into()), &allowed(1, ""), false),
+        (socket(106), &allowed(1, ""), true),
+        (socket(107), &allowed(1, ""), false),
         (format!("{v4}\n{v6}"), "v4: {}, v6: {}", true),
         (v4.into(), "v4: {}", true),
         (v6.into(), "v6: {}", true),

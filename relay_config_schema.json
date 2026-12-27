@@ -6,8 +6,52 @@
     "type": "object",
     "required": ["upstream_interfaces", "client_interfaces"],
     "anyOf": [{ "required": ["v4"] }, { "required": ["v6"] }],
+    "if": {
+        "properties": {
+            "client_interfaces": {
+                "contains": {
+                    "required": ["v6"],
+                    "properties": { "v6": { "required": ["prefix_delegation"] } }
+                }
+            }
+        }
+    },
+    "then": { "required": ["prefix_delegation"] },
+    "else": { "not": { "required": ["prefix_delegation"] } },
     "additionalProperties": false,
     "properties": {
+        "prefix_delegation": {
+            "description": "delegated prefixes: what is the same for all interfaces. Needed if a client interface has `v6.prefix_delegation`, and refused if none has; `{}` for the defaults",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "state_file": {
+                    "description": "keeps the bindings for the next start; its directory must exist, and nobody else may write to it",
+                    "type": "string",
+                    "pattern": "^/.*[^/]$",
+                    "default": "/var/lib/dora-relay/bindings.json"
+                },
+                "control_socket": {
+                    "description": "Unix socket for `dora-relay bindings`, 107 bytes at most; its directory must exist, with mode 0700",
+                    "type": "string",
+                    "pattern": "^/.*[^/]$",
+                    "maxLength": 107,
+                    "default": "/run/dora-relay/control.sock"
+                },
+                "max_bindings": {
+                    "description": "delegated prefixes on all interfaces together",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16384,
+                    "default": 4096
+                },
+                "next_hop_change": {
+                    "description": "if a prefix is delegated to another client address than before: `probe` moves the binding only if the old one doesn't answer, and needs CAP_NET_RAW; `follow` moves it at once",
+                    "enum": ["probe", "follow"],
+                    "default": "probe"
+                }
+            }
+        },
         "upstream_interfaces": {
             "description": "interfaces on which the servers are reached; replies are accepted on them only",
             "type": "array",
@@ -254,6 +298,58 @@
                                 "description": "tell the servers the Ethernet address of the client (option 79); needs CAP_NET_RAW",
                                 "type": "boolean",
                                 "default": true
+                            },
+                            "prefix_delegation": {
+                                "description": "learn which prefixes are delegated to clients on this link; no routes or filters are installed",
+                                "type": "object",
+                                "required": ["allowed"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "allowed": {
+                                        "description": "prefixes that the servers delegate from for this link; others get no binding. None may overlap another one, on whatever interface",
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 16,
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["prefix", "min_length", "max_length"],
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "prefix": {
+                                                    "description": "global or unique local, without host bits",
+                                                    "type": "string",
+                                                    "pattern": "^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/([1-9]|[1-5][0-9]|6[0-4])$"
+                                                },
+                                                "min_length": {
+                                                    "description": "of a delegated prefix; at least the length of `prefix`",
+                                                    "type": "integer",
+                                                    "minimum": 1,
+                                                    "maximum": 64
+                                                },
+                                                "max_length": {
+                                                    "description": "of a delegated prefix; at least `min_length`",
+                                                    "type": "integer",
+                                                    "minimum": 1,
+                                                    "maximum": 64
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "max_bindings": {
+                                        "description": "delegated prefixes on this interface",
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 16384,
+                                        "default": 64
+                                    },
+                                    "max_bindings_per_client": {
+                                        "description": "delegated prefixes of one client identifier on this interface",
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 256,
+                                        "default": 8
+                                    }
+                                }
                             }
                         }
                     }

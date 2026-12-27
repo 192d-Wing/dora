@@ -5,6 +5,8 @@
 //! its own, no database and no API. The logic is in [`relay_agent`].
 
 #[cfg(target_os = "linux")]
+mod bindings;
+#[cfg(target_os = "linux")]
 mod run;
 
 #[cfg(target_os = "linux")]

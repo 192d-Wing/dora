@@ -25,6 +25,8 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::bindings::{self, Bindings, Event};
+
 /// How often the interfaces and their addresses are read again, and an unusable socket
 /// is replaced.
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(5);
@@ -40,6 +42,7 @@ struct Args {
     #[clap(
         short,
         long,
+        global = true,
         env = "DORA_RELAY_CONFIG",
         default_value = "/etc/dora-relay/relay.yaml"
     )]
@@ -50,18 +53,26 @@ struct Args {
     /// validate the config against the interfaces of this host, and exit
     #[clap(long)]
     check: bool,
+    #[clap(subcommand)]
+    command: Option<bindings::Command>,
 }
 
 pub fn main() -> Result<()> {
     let args = Args::parse();
+    let path = args.config_path.display();
+    let invalid = || format!("invalid config {path}");
+    let read = || {
+        let yaml = std::fs::read_to_string(&args.config_path)
+            .with_context(|| format!("can't read the config {path}"))?;
+        wire::Config::parse(&yaml).with_context(invalid)
+    };
+    if let Some(command) = args.command {
+        return bindings::run(command, &read()?);
+    }
     let filter = EnvFilter::try_new(&args.dora_log).context("invalid log level")?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let path = args.config_path.display();
-    let yaml = std::fs::read_to_string(&args.config_path)
-        .with_context(|| format!("can't read the config {path}"))?;
-    let invalid = || format!("invalid config {path}");
-    let config = wire::Config::parse(&yaml).with_context(invalid)?;
+    let config = read()?;
     let interfaces =
         read_interfaces(config.v6.is_some()).context("can't read the interfaces of this host")?;
     let config = config.validate(&interfaces).with_context(invalid)?;
@@ -183,6 +194,10 @@ trait Service: Send + 'static {
     /// After an error the sockets must not be used any more.
     fn update_interfaces(&mut self, interfaces: &[Interface]) -> Result<()>;
     fn log_counters(&mut self);
+    /// Called once, when nothing more is relayed.
+    fn stop(&mut self) {
+        self.log_counters();
+    }
 }
 
 struct ServiceV4 {
@@ -248,11 +263,13 @@ struct ServiceV6 {
     sockets: Option<SocketsV6>,
     control: ControlBuffer,
     relay: RelayV6,
+    /// the delegated prefixes, if they are to be known
+    bindings: Option<Bindings>,
 }
 
 impl ServiceV6 {
     fn new(config: V6, interfaces: &[Interface]) -> Result<Self> {
-        let relay = RelayV6::new(config.clone(), interfaces, Instant::now());
+        let mut relay = RelayV6::new(config.clone(), interfaces, Instant::now());
         // before the first message can arrive, so that its frame isn't missed
         let mut taps = Taps::default();
         taps.update(&relay.link_layer_links(), Instant::now())
@@ -271,9 +288,12 @@ impl ServiceV6 {
              open files above their number is needed, for many interfaces a higher \
              net.core.optmem_max, and before Linux 5.7 CAP_NET_RAW"
         );
+        // after the port, which only one relay agent can have
+        let bindings = Bindings::start(&config, &mut relay)?;
         let mut tap_timer = time::interval(READ_INTERVAL);
         tap_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Self {
+            bindings,
             sockets: Some(sockets),
             control: ControlBuffer::default(),
             taps,
@@ -281,6 +301,14 @@ impl ServiceV6 {
             relay,
             config,
         })
+    }
+}
+
+impl ServiceV6 {
+    fn handle_event(&mut self, event: Event) {
+        if let (Some(bindings), Some(pd)) = (&mut self.bindings, self.relay.pd()) {
+            bindings.handle(event, pd);
+        }
     }
 }
 
@@ -310,17 +338,26 @@ impl Service for ServiceV6 {
     }
 
     async fn relay_one(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        let Some(sockets) = &self.sockets else {
-            return std::future::pending().await;
+        let received = async {
+            match &self.sockets {
+                Some(sockets) => {
+                    let received = sockets.recv(buf, &mut self.control).await?;
+                    Ok::<_, io::Error>((sockets, received))
+                }
+                None => std::future::pending().await,
+            }
         };
-        let received = tokio::select! {
-            received = sockets.recv(buf, &mut self.control) => received,
+        let (sockets, (len, meta)) = tokio::select! {
+            received = received => received?,
+            event = Bindings::next(&mut self.bindings) => {
+                self.handle_event(event);
+                return Ok(());
+            }
             _ = self.tap_timer.tick(), if !self.taps.is_empty() => {
                 self.taps.read(Instant::now());
                 return Ok(());
             }
         };
-        let (len, meta) = received?;
         if let Some(message) = buf.get(..len) {
             let now = Instant::now();
             self.relay
@@ -350,6 +387,13 @@ impl Service for ServiceV6 {
 
     fn log_counters(&mut self) {
         self.relay.log_counters();
+    }
+
+    fn stop(&mut self) {
+        self.log_counters();
+        if let (Some(bindings), Some(pd)) = (&mut self.bindings, self.relay.pd()) {
+            bindings.stop(pd);
+        }
     }
 }
 
@@ -412,7 +456,7 @@ async fn serve<S: Service>(
             },
         }
     };
-    service.log_counters();
+    service.stop();
     result
 }
 

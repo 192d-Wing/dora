@@ -477,7 +477,19 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
 | 4649 §3, §4 | may | Remote-ID (option 37) | ✅ | `remote_id`, off by default. That it is globally unique is the operator's responsibility; two interfaces can't have the same |
 | 4580 §2, §3 | may | Subscriber-ID (option 38), at least 1 byte | ✅ | `subscriber_id`, off by default |
-| 8987 | MUST | Requirements for relay agents where prefixes are delegated | ❌ | See below |
+| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | ❌ | No routes and no filters. The next rows are the parts that are there, with `prefix_delegation`, which is off by default |
+| 8987 §4.1 | MUST | Forward messages in both directions without changing their contents | 🟡 | Every message that is relayed, whether a prefix is remembered or not. Some are dropped: above `rate_limit`, and Relay-forward by default, see below |
+| 8987 §4.1 | MUST | Several prefixes for each IA_PD and each client | ✅ | Each with its own lifetime |
+| 8987 §4.1 | SHOULD | The same DUID on several interfaces | ✅ | These are different clients |
+| 8987 §4.1 | MUST; RECOMMENDED | Configurable limit for each client, 8 by default | ✅ | `max_bindings_per_client` |
+| 8987 §4.1 | MUST | Configurable limit for each interface | ✅ | `max_bindings` |
+| 8987 §4.1 | MUST | Lifetimes from the messages; expire only at their end | 🟡 | See below for a new next hop, a crash, a suspended host and a clock that is behind |
+| 8987 §4.1 | MUST | A Release of the client ends its leases | 🟡 | At once, but only if interface, address, DUID and IAID match, see below. If the IA_PD names prefixes, only those: the client keeps the others (RFC 9915 §18.2.7) |
+| 8987 §4.2 | MUST; SHOULD | Routes, ingress filters and a filter against loops | ❌ | Not implemented |
+| 8987 §4.3 | SHOULD | Keep the leases over a restart | ✅ | State file. No Bulk Leasequery. A crash can lose renewals of the last minute, see below |
+| 8987 §4.3 | MUST | Keep routes while the client can't be reached | ❌ | There are none. The binding is kept |
+| 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented |
+| 8987 §4.4 | SHOULD | View the delegated prefixes, and clear them by lease, client or interface | 🟡 | `dora-relay bindings`. It shows only the valid lifetime, not the preferred one |
 
 Deviations:
 
@@ -488,9 +500,27 @@ Deviations:
   were too many, which any host there can cause. Also for unicast messages from an address
   that isn't link-local, which can have come through a router. The message is relayed without the option. See
   [When it is missing](./relay.md#when-it-is-missing).
-- **Delegated prefixes:** IA_PD messages are relayed like all others, but nothing keeps
-  track of the prefixes, or installs routes or filters for them. The requirements of RFC
-  8987 are not met. Something else has to route delegated prefixes to the clients.
+- **Delegated prefixes:** IA_PD messages are relayed like all others. With
+  `prefix_delegation` the relay agent remembers the prefixes, but installs no routes or
+  filters for them. The requirements of RFC 8987 as a whole are not met. Something else has to
+  route delegated prefixes to the clients.
+- **A delegated prefix isn't remembered** if it is outside `allowed`, above a limit, or in a
+  Reply that is malformed or goes to a client behind another relay agent with a
+  `link-address`. If the prefix has a binding already, that one stays, even if it is
+  another client's. If the server confirms it for a client with another address, the binding
+  stays with the old one while that answers, or while it can't be asked (`next_hop_change:
+  probe`). See [Delegated prefixes](./relay.md#delegated-prefixes).
+- **One pool for several links** can't be configured, since `allowed` may not overlap between
+  interfaces. So a prefix that the server confirms on another link is refused there, and the
+  old binding stays until its lifetime ends.
+- **A Release from another address than that of the binding** ends nothing here, although RFC
+  8987 §4.1 has a Release end the leases. Every host on the link can send one with a copied
+  DUID. If a client has a new link-local address since its last Reply, its binding stays until
+  the lifetime ends.
+- **The lifetime of a binding can differ from that of the lease.** After a crash, a renewal of
+  about the last minute is missing, so the binding can end too early. It can last too long if
+  the host was suspended, if its clock is behind at the start, or if the server shortened the
+  lifetime just before a crash. The next Reply corrects it.
 - **Relay-forward messages** from a client link are dropped by default. Their sender
   chooses the `link-address`, by which the server selects the network. RFC 6221 §6.1.2
   has the same rule for untrusted ports. `downstream_relays: true` conforms.

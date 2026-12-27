@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It can't run on the same host as a DHCPv6 server, such as `dora-v6` or
     `dora-embedded`, because both need UDP port 547.
   - It needs `CAP_NET_BIND_SERVICE`, and for option 79 `CAP_NET_RAW`. Without that it
-    doesn't start, unless you set `client_link_layer_address: false` in the `v6` section of
-    every client interface. Before Linux 5.7 it always needs both. It doesn't need root.
+    doesn't start, unless you set `client_link_layer_address: false` in the `v6` section
+    of every client interface. `prefix_delegation`, see below, can need it too. Before
+    Linux 5.7 it always needs both. It doesn't need root.
   - Run it as a user of its own, and allow it more than twice as many open files as there
     are client interfaces.
   - The hardware address in option 79 is what the client's Ethernet frame says. Every host
@@ -56,6 +57,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a route to it through the interface. Clients with a link-local address, as is usual,
     need none.
   - Relay agents on a client link have to send from port 547.
+- `dora-relay` can remember which prefixes the servers delegate to which clients, for
+  DHCPv6. It is off by default: add `prefix_delegation` to the config and to the client
+  interfaces, see [docs/relay.md](docs/relay.md#delegated-prefixes).
+  `dora-relay bindings list` and `dora-relay bindings clear` show and remove what it knows,
+  and a state file keeps it over a restart. **It still installs no routes and no filters.**
+  - Its state file and control socket need directories that belong to the user of the
+    relay agent or to root, and that the relay agent can write to. Nobody else may write
+    to that of the state file, and that of the socket needs mode 0700. The example unit
+    for systemd creates both. For the container, mount a volume at `/var/lib/dora-relay`
+    and put the socket there too, see [docs/docker.md](docs/docker.md#delegated-prefixes).
+  - Each link needs a pool of its own on the servers: the `allowed` prefixes of two
+    interfaces can't overlap.
+  - If a server confirms a prefix for another address on the link, the relay agent first
+    asks the old one whether it is still there, and changes the entry only if it isn't.
+    That needs `CAP_NET_RAW`. `next_hop_change: follow` doesn't, but then a copied client
+    identifier is enough to take over the entry.
+  - A crash can lose the renewals of the last minute and other changes of the last second.
+    An entry can then end too early, until the client renews again.
+  - The state file and the list contain client identifiers and hardware addresses, which
+    are personal data.
 - `dora-relay` can add option 82 to DHCPv4 requests, and has two features that build on it.
   All are off by default and set for each client interface; the other two need
   `option_82`. Try them with your servers first. dora's support all three. See
@@ -88,7 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     everybody (`chmod 644`), since the relay agent has another user. It holds no secrets.
   - `CAP_NET_RAW` is needed with the defaults of both protocols. You can remove it if
     DHCPv4, where you relay it, has `client_reply: broadcast`, and DHCPv6 has
-    `client_link_layer_address: false` on every client interface and Linux 5.7 or later.
+    `client_link_layer_address: false` on every client interface and Linux 5.7 or later. If
+    you use `prefix_delegation`, it needs `next_hop_change: follow` as well.
   - Container: start it with `--net=host`, not rootless, and with the capabilities listed in
     [docs/docker.md](docs/docker.md#the-relay-agent-image). Three of them are only for
     giving up root. If that fails, the container stops with an error.

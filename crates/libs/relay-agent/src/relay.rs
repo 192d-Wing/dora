@@ -206,6 +206,7 @@ impl<L> State<L> {
                 send_errors = counters.send_errors.load(Relaxed),
                 option_82_omitted = omitted(&counters.option_82_omitted),
                 option_79_omitted = omitted(&counters.option_79_omitted),
+                prefixes_refused = omitted(&counters.prefixes_refused),
                 dropped = %counters.drops(),
                 "{} counters",
                 self.protocol

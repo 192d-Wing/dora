@@ -8,9 +8,10 @@ others. It relays DHCPv4, DHCPv6 or both.
 
 What this version doesn't do:
 
-- **It installs no routes or filters for delegated prefixes.** IA_PD works between client
-  and server, but something else has to route the prefix to the client. The requirements
-  of RFC 8987 are not met.
+- **It installs no routes and no filters for delegated prefixes.** IA_PD works between
+  client and server, but something else has to route the prefix to the client. The relay
+  agent can [remember which client has which prefix](#delegated-prefixes), and show that,
+  no more. The requirements of RFC 8987 as a whole are not met.
 - [Option 82](#option-82) for DHCPv4 is off by default, and isn't authenticated (RFC 4030).
 - It has no Helm chart, and no ready-made binary, deb or rpm. There is a
   [container image](#as-a-container), and an example of a
@@ -27,6 +28,7 @@ Contents:
 - [Option 82](#option-82)
 - [DHCPv6 in detail](#dhcpv6-in-detail)
 - [What DHCPv6 servers are told about the client](#what-dhcpv6-servers-are-told-about-the-client)
+- [Delegated prefixes](#delegated-prefixes)
 - [What is trusted](#what-is-trusted)
 - [Setting up the servers](#setting-up-the-servers)
 - [Logs and counters](#logs-and-counters)
@@ -144,6 +146,9 @@ fails.
 
 A `.env` file is not read.
 
+`dora-relay bindings` asks a relay agent that is running, see
+[View and clear them](#view-and-clear-them).
+
 ## What has to be routed
 
 | From | To | Why |
@@ -153,7 +158,7 @@ A `.env` file is not read.
 | DHCPv4 clients | the servers, and back | clients renew with the server directly, not through the relay agent. This host has to forward IP for that, or another router has to. With [`server_id_override`](#server-identifier-override) it is needed only for answers to DHCPINFORM, with servers that send them directly |
 | DHCPv6 server | the address this host sends from: `v6.source_address`, or else the one the kernel chooses | replies are sent there |
 | this host | each prefix from which DHCPv6 clients or relay agents send, **through the client interface** | a reply leaves on the client's link or not at all, see below |
-| other routers | delegated prefixes, to the client they were delegated to | nothing here does it |
+| this host and other routers | delegated prefixes, to the client they were delegated to | nothing here does it, also not with [`prefix_delegation`](#delegated-prefixes) |
 
 DHCPv6 clients that use a link-local address, as is usual, need no route, and this host
 has one for the networks of its own addresses. A route is missing if a client sends from
@@ -199,6 +204,8 @@ names it.
 | the defaults, for each protocol | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
 | DHCPv4 with `v4.client_reply: broadcast` | `CAP_NET_BIND_SERVICE` |
 | DHCPv6 with `client_link_layer_address: false` on every client interface | `CAP_NET_BIND_SERVICE` |
+| the same with `prefix_delegation`, and `next_hop_change: probe`, its default | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
+| the same with `prefix_delegation`, and `next_hop_change: follow` | `CAP_NET_BIND_SERVICE` |
 
 With both protocols, `CAP_NET_RAW` can be left out only if neither needs it.
 
@@ -233,6 +240,10 @@ so on. So all interfaces and their addresses have to be there before the start.
 | `remote_id.enterprise` | 1 to 4294967294 |
 | option 82 in all | 1 to 255 bytes, with 2 for the head of each part |
 | `max_packet_size` | 328 to 65535 bytes |
+| `prefix_delegation.max_bindings`, and `max_bindings` of an interface | 1 to 16384 each |
+| `max_bindings_per_client` | 1 to 256 |
+| `allowed` | 1 to 16 prefixes for each interface, global or unique local. None may overlap another one, on whatever interface, or contain a server or an address of this host. Lengths up to 64 |
+| `control_socket` | 107 bytes |
 
 **The address of a client interface** tells the server which network the client is in. It
 is found if there is only one that can be used, and has to be chosen if there are more. No
@@ -640,6 +651,194 @@ per second on one link and with all processors busy, all had it.
 fragmented message, and could then give a wrong address for it. The same goes for client
 messages that this host receives through IPsec. Neither was tried.
 
+## Delegated prefixes
+
+With `prefix_delegation`, the relay agent remembers which prefix the servers delegated to
+which client. **It installs no routes and no filters**: this is a list for the operator, and
+nothing in the network changes by it. It is off by default.
+
+```yaml
+upstream_interfaces: [eth0]
+v6:
+  servers:
+    - address: 2001:db8:f::10
+prefix_delegation: {}
+client_interfaces:
+  - name: eth1
+    v6:
+      prefix_delegation:
+        allowed:
+          - {prefix: "2001:db8:4000::/36", min_length: 48, max_length: 64}
+```
+
+`allowed` has the prefixes that the servers delegate from for this link, and how long a
+delegated prefix can be.
+
+**Each link needs a pool of its own on the servers.** The `allowed` prefixes of two interfaces
+can't overlap, so one pool for several links can't be configured here, also not for a VLAN for
+each customer. If a client moves to another link and the server confirms its prefix there, the
+relay agent refuses it on the new link, and the old binding stays until its lifetime ends or
+you clear it. The client gets its prefix anyway.
+
+The general section is needed as soon as one interface has its own; `{}` has these defaults:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `state_file` | `/var/lib/dora-relay/bindings.json` | [keeps the list for the next start](#the-state-file) |
+| `control_socket` | `/run/dora-relay/control.sock` | for [`dora-relay bindings`](#view-and-clear-them). The directory needs mode 0700 |
+| `max_bindings` | 4096 | prefixes on all interfaces together |
+| `next_hop_change` | `probe` | [what to do if another client gets the prefix](#if-another-client-gets-the-prefix) |
+
+Each interface has two limits more: `max_bindings`, 64 by default, and
+`max_bindings_per_client`, 8 by default, for one client identifier. Nothing that is in the
+list makes room for others. So a host that invents client identifiers can use up the limit of
+its own link, if the servers give it prefixes, but not that of others: for that, the general
+`max_bindings` has to be at least the sum of those of the interfaces. A warning at the start
+says if it isn't.
+
+The directories of both files have to exist. They and the state file have to belong to the user
+of the relay agent or to root, or the start fails, and the relay agent has to be able to write
+there. The [systemd service](#as-a-systemd-service) creates the directories. The container needs
+[a volume and another path for the socket](./docker.md#delegated-prefixes). `probe` needs Linux
+4.12 or later; such an old one wasn't tried.
+
+**Messages are relayed as without it**: unchanged, and before anything is remembered. That
+goes for a prefix that isn't remembered too, whatever the reason is, and if the disk is full.
+
+### What is remembered, and until when
+
+A **binding** has a prefix, the interface, the link-local address of the client as next hop,
+the client identifier (DUID) and the number of the IA_PD in it (IAID), the lifetime, and the
+Ethernet address that the client's request came from, if option 79 is on and has it. If more
+than 512 clients of a link ask within 5 seconds, it can be missing.
+
+- **It begins with a Reply** that was sent to a client on the link, also through a
+  lightweight relay agent. Not with an Advertise, which only offers a prefix. Not for clients
+  behind another router that relays, since that one is the next hop there. Not if the kernel
+  couldn't send the Reply.
+- **Every Reply updates it**, also to a shorter lifetime. `infinite` never ends.
+- **It ends** with the valid lifetime, with a Reply that has the lifetime 0, or with a Release
+  of the client: at once, without waiting for the server. A Release counts only from the same
+  interface and address and with the same identifiers, so if the client has a new link-local
+  address since its last Reply, the binding stays until its lifetime ends. A Release that names
+  prefixes ends only those. One that names none in an IA_PD ends all of that IA_PD here, but
+  the server may keep the lease. What a Release names after its 256th prefix stays.
+- **It doesn't end because the client can't be reached**, or its link is down.
+- **What the client has to ignore isn't remembered**, such as an IA_PD with an error status,
+  or a preferred lifetime above the valid one.
+
+`prefixes_refused` in the [counters](#logs-and-counters) of an interface counts delegated
+prefixes that got no binding, or not for the client in the Reply. It counts a prefix once for
+each Reply. The reason is in the log:
+
+- it is not in `allowed`;
+- a limit is reached. What is there already is still updated for the same client;
+- another client has it and [still answers](#if-another-client-gets-the-prefix), or that
+  isn't known;
+- it overlaps prefixes of several other clients, with `next_hop_change: probe`;
+- the relay agent is already checking too many prefixes for a new next hop;
+- the Reply is malformed, or has more than 256 IA_PDs or 256 prefixes in all.
+
+### If another client gets the prefix
+
+Normally a prefix comes back to the same address on the link. If a router is replaced, or a
+host uses a copied DUID, the server confirms it for another one.
+
+- **Same interface and address, other identifiers:** the binding is changed at once, unless the
+  other client already has `max_bindings_per_client`. Then the old one stays.
+- **Another address, with `next_hop_change: probe`:** the relay agent asks the old one with
+  Neighbor Solicitations, three times in three seconds. Only if there is no answer does the
+  binding move. If the old one answers, or renews meanwhile, the binding stays, and the reason
+  is logged. It also stays if the link is down or the interface is missing, since nobody can be
+  asked then. The next Reply for the new client starts the question again.
+- **With `follow`** it moves at once. That needs no `CAP_NET_RAW`, but a copied DUID is enough
+  to take over a binding.
+
+The new client keeps what the server gave it, but isn't in the list. **If the log says `the
+server gave it to another client, but the one before still answers`**, the two also have
+different client identifiers. Either the server gave the prefix to somebody else while the
+first client goes on using it, or the server got a Release that didn't come from that client.
+The relay agent can't tell which, and the state can last until the lifetime of the binding
+ends. To resolve it:
+
+1. Look up the lease on the server, and find both clients: `dora-relay bindings list` shows the
+   first one, and the log has the prefix and the interface.
+2. Decide which one may use the prefix, and stop the other one from using it.
+3. If the binding is for the wrong one, run `dora-relay bindings clear --prefix` with the
+   prefix. The next Reply that has it makes a new binding.
+
+If answers could have been lost, as in a flood of Neighbor Advertisements, the binding stays
+too. At most 64 prefixes are checked at the same time. One interface can have 16 of them, or
+one if 32 or more are being checked.
+
+**This is no authentication.** Whoever is on the same link can copy the address and the
+identifiers of a client, and end its binding by a Release. The server would end the lease too.
+Only a link or an isolated VLAN for each customer prevents that.
+
+### The state file
+
+New, moved and ended bindings are written within about a second. If only lifetimes were
+renewed, that is written at most once a minute. A normal stop writes everything, unless the
+disk doesn't answer within 5 seconds.
+
+**A crash or SIGKILL loses what isn't written**, and more if the disk is slow:
+
+- **Changes of about the last second.** A binding can be missing until the client renews, or be
+  there although it was released, until its lifetime ends.
+- **Renewals of about the last minute.** The binding then has its lifetime from before, so it
+  can end too early, or be dropped at the start as expired. The next Reply for the client
+  brings it back. If the server had shortened the lifetime, the binding lasts longer.
+
+**Flash storage:** each time, the whole file is written. With 16384 bindings, the most that are
+possible, it had 2.7 MB in a test, and 6.6 MB with the longest client identifiers. On a busy
+relay agent that can be every second, and a single client that keeps releasing its prefix and
+asking again is enough for that, if the server answers. A smaller `max_bindings` makes the file
+smaller, but not the writes fewer, and `rate_limit` doesn't prevent them either. If that matters, put `state_file` on storage that bears it. In a file
+system in memory it is lost when the host restarts.
+
+- **Only the user of the relay agent, or root, may be able to write to it and to its
+  directory.** It has client identifiers in it, so it is readable only for that user (mode 0600).
+- **At the start** all bindings are read again, except those whose lifetime ended meanwhile.
+  What doesn't fit the config any more is dropped with a warning, for example after a change
+  of `allowed`.
+- **If it is damaged, or of another version, the start fails**, and the error names it. To
+  start without the old bindings, move the file away; they come back when the clients renew.
+  `--check` doesn't read it.
+- **A disk that is full, or fails,** doesn't stop anything. It is logged once, and tried again
+  every 5 seconds. If the file can't be written for another reason at the start, such as
+  missing rights, the start fails.
+- **A disk that hangs** at the start holds up relaying, for both protocols, until it answers,
+  and nothing is logged about it. One that hangs later doesn't. That is logged once if it
+  takes more than 30 seconds, and again when it works.
+- **The clock:** the file has the time of day at which lifetimes end. If the clock is set while
+  the relay agent runs, bindings are not affected, and the file is written again. If the clock
+  is behind the file at the start, as on a host without a battery for it, the bindings get the
+  lifetime that they had when the file was written.
+- **Suspend:** time in which the host sleeps may not count, so bindings can last longer then.
+
+### View and clear them
+
+```sh
+dora-relay bindings list
+dora-relay bindings list --json
+dora-relay bindings clear --prefix 2001:db8:4000::/56
+dora-relay bindings clear --client 00030001020000000001
+dora-relay bindings clear --interface eth1
+dora-relay bindings clear --all
+```
+
+Run them as root or as the user of the relay agent, on its host, and with the same `-c` if the
+config isn't in the usual place. The path of the socket is read from it. No one else is
+answered. With the systemd service, use `sudo`; for the container see
+[docker.md](./docker.md#delegated-prefixes).
+
+`--client` is the DUID, in hexadecimal, on all interfaces. `clear` only makes the relay agent
+forget: neither the client nor the server learns of it, the lease goes on, and the next Reply
+makes a new binding. It is logged with the user id of the caller.
+
+If the relay agent is stopped or busy, the command says so within 5 seconds. It and the relay
+agent have to be of the same version.
+
 ## What is trusted
 
 The role of an interface decides which side a message comes from. A reply is accepted
@@ -648,8 +847,8 @@ is the address of each server.
 
 **`reply_from` is a filter, not authentication.** It compares the source address, which
 the sender writes itself. It doesn't prove that a reply comes from the server, that it
-wasn't changed on the way, or that it answers a request: the relay agent keeps no record
-of requests.
+wasn't changed on the way, or that it answers a request: the relay agent doesn't compare
+them.
 
 **DHCPv6 replies are accepted from any source port**, because RFC 9915 §7.2 allows servers
 to use others than 547. So every process on a host with an address in `reply_from` can send
@@ -729,7 +928,8 @@ and of each client interface, is logged as a warning with the error, then again 
 once in 5 minutes.
 `option_82_omitted` is only there if it isn't 0, see
 [Option 82 in the counters](#option-82-in-the-counters). `option_79_omitted` is the same for
-DHCPv6 and [option 79](#the-link-layer-address-of-the-client-option-79).
+DHCPv6 and [option 79](#the-link-layer-address-of-the-client-option-79), and
+`prefixes_refused` for [delegated prefixes](#what-is-remembered-and-until-when).
 `dropped` lists the reasons:
 
 | Reason | Protocol | Meaning |
@@ -759,10 +959,15 @@ Single messages are logged only at level `debug`, with the interface, the source
 and the reason. Client identifiers and the hardware addresses in messages are never logged,
 but the IPv6 source address of a client can contain its hardware address.
 
+With `prefix_delegation`, changes of bindings are logged at `info`, with the interface and the
+prefix, and refused ones as warnings. Clients can cause them, so there are at most 20 lines of
+each kind in a minute for each interface. `left_out` says how many more there were. Renewals
+are logged only at `debug`.
+
 ## When something changes
 
-- **Config:** restart the process. It keeps no state, so nothing is lost; clients repeat
-  a message that got no answer.
+- **Config:** restart the process. Clients repeat a message that got no answer. It keeps no
+  state but the [bindings of delegated prefixes](#the-state-file), which are read again.
 - **Interfaces** are read again every 5 seconds. If one disappears, or loses the address
   the relay agent uses, it isn't served until that is back. This is logged. Another
   address is never used instead. An interface may come back with another index; DHCPv6 then
@@ -853,6 +1058,11 @@ the example of the service. With several hundred links or more, set it to `1G`, 
 for the kernel's part too. In the one test with 1023 flooded links, that part wasn't counted
 against the limit; other kernels may count it.
 
+[Delegated prefixes](#delegated-prefixes) need more. With the largest number of bindings and the
+longest client identifiers, the whole process had 60 MB at most in a test, against 4 MB with one
+binding. Notes on requests can take about 50 MB more if 1024 links are flooded; that is
+calculated, not measured. By this, `1G` is enough for all of it.
+
 ### Port 547
 
 The relay agent opens a DHCPv6 socket for each client link at the start, and again when a
@@ -900,6 +1110,13 @@ Options 37, 38 and 79 for DHCPv6 were tested on aarch64 only, too, and on one ke
 leases with all three. What other servers do with them wasn't tried. A tunnel interface (`tun`)
 was only started, without clients.
 
+Delegated prefixes were tested on aarch64 only, with test programs as server and as clients:
+restarts, SIGKILL, a full disk, a tunnel, and clients that move, copy a DUID or flood the link.
+With dora as server and both kinds of storage, a client got, renewed and released a prefix, also
+over a restart of the relay agent. A disk that hangs was only simulated, by delaying `fsync` in
+the process. If a real one hangs, the process may not end when it is stopped, until the disk
+answers. Not tried: other DHCP servers, real routers as clients, a host that suspends, and x86_64.
+
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you
 rely on them.
@@ -908,12 +1125,13 @@ The two ways to run it were tried less, and only on aarch64:
 
 - **The service file** was started by systemd 257, in a container cut off from the host's
   network. It relayed both protocols, also with 1024 client interfaces, and started again after
-  an interface was missing and after it was killed. Not tried: the boot of a host, and
-  x86_64.
+  an interface was missing and after it was killed. With delegated prefixes, it created both
+  directories with mode 0700, and the bindings were there again after a restart and after
+  SIGKILL. Not tried: the boot of a host, and x86_64.
 - **The container:** the entrypoint ran with Podman, in other base images than that of the
   published image. The relay agent relayed both protocols under this entrypoint in network
-  namespaces, not in a container. Not tried: the published image itself, Docker,
-  `--net=host`, `--restart`, also at the boot of a host, and SELinux.
+  namespaces, not in a container. Not tried: the published image itself, a volume for
+  [delegated prefixes](./docker.md#delegated-prefixes), Docker, `--net=host`, `--restart`, also at the boot of a host, and SELinux.
 
 The requirements of the RFCs, one by one, and all deviations are in
 [rfc_compliance.md](./rfc_compliance.md#relay-agent-dora-relay).

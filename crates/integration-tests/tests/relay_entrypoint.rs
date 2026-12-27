@@ -8,7 +8,7 @@ mod common;
 use std::{
     fs::{self, Permissions},
     net::Ipv4Addr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt, chown},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -155,6 +155,63 @@ fn runs_without_root() {
             assert!(log.contains(text), "{text:?} not in\n{log}");
         }
     }
+}
+
+/// The bindings of delegated prefixes, in a directory of the user `dhcpd`, as the image has
+/// one: `dora-relay bindings` in the container works for that user.
+#[test]
+fn keeps_delegated_prefixes() {
+    if !as_root("keeps_delegated_prefixes") {
+        return;
+    }
+    let _links = links();
+    let user = Unprivileged::new("relay_v6_defaults.yaml");
+    let state = user.dir().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+    chown(&state, Some(Unprivileged::UID), Some(Unprivileged::UID)).unwrap();
+    let config = user.dir().join("relay.yaml");
+    let yaml = fs::read_to_string(&config).unwrap();
+    let first = "    - name: relayc1\n      v6: {}";
+    assert!(yaml.contains(first), "{yaml}");
+    let with = "    - name: relayc1\n      v6: {prefix_delegation: {allowed: [{prefix: \
+                '2001:db8:4000::/36', min_length: 56, max_length: 56}]}}";
+    let dir = state.display();
+    let general = format!(
+        "\nprefix_delegation: {{state_file: {dir}/bindings.json, control_socket: \
+         {dir}/control.sock}}\n"
+    );
+    fs::write(&config, yaml.replace(first, with) + &general).unwrap();
+    let capabilities = format!("{DROP},{NEEDED}");
+    let command = user.entrypoint(&capabilities, None, &["--dora-log", "debug"]);
+    let relay = RelayProcess::spawn(command, "relay_entrypoint_pd");
+    for name in ["bindings.json", "control.sock"] {
+        let metadata = fs::metadata(state.join(name)).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.mode() & 0o777),
+            (Unprivileged::UID, 0o600)
+        );
+    }
+    // what `podman exec --user dhcpd` starts
+    let mut list = Command::new("setpriv");
+    list.arg(format!("--reuid={}", Unprivileged::UID))
+        .arg(format!("--regid={}", Unprivileged::UID))
+        .args(["--clear-groups", "--bounding-set=-all"])
+        .arg(user.dir().join("dora-relay"))
+        .args(["bindings", "list", "-c"])
+        .arg(&config);
+    let (status, out) = output(list);
+    assert!(status.success() && out.starts_with("PREFIX"), "{out}");
+    relay.stop();
+    assert!(!state.join("control.sock").exists());
+
+    // the directory of somebody else
+    chown(&state, Some(0), Some(0)).unwrap();
+    let (status, out) = output(user.entrypoint(&capabilities, None, &[]));
+    assert!(
+        !status.success() && out.contains("prefix_delegation."),
+        "{out}"
+    );
 }
 
 /// The same command with an empty `/proc`, in a mount namespace of its own.

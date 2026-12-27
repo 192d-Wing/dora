@@ -2,7 +2,11 @@
 //! behind [`Network`].
 
 use std::{
-    collections::HashSet, io, net::Ipv6Addr, sync::atomic::Ordering::Relaxed, time::Instant,
+    collections::HashSet,
+    io,
+    net::Ipv6Addr,
+    sync::atomic::Ordering::Relaxed,
+    time::{Instant, SystemTime},
 };
 
 use tracing::{debug, info, warn};
@@ -12,6 +16,7 @@ use crate::{
     counters::{DropReason, InterfaceCounters},
     iface::{AddressV6, HostAddressesV6, Interface},
     link_layer::{Key, Mac, TapLink},
+    pd::Pd,
     relay::{Role, State},
     v6::{self, ALL_DHCP_SERVERS, RxMeta},
 };
@@ -70,6 +75,8 @@ pub struct RelayV6 {
     /// For each client interface, what is needed for option 79 if that is configured and
     /// possible there.
     link_layer: Vec<Option<TapLink>>,
+    /// the delegated prefixes, if they are to be known
+    pd: Option<Pd>,
 }
 
 /// Our link-local address on this interface: always the same one, whatever the order in the
@@ -94,6 +101,7 @@ impl RelayV6 {
         };
         let mut relay = Self {
             state: State::new("DHCPv6", clients, &config.upstream_interfaces, servers, now),
+            pd: Pd::new(&config, now, SystemTime::now()),
             config,
             host: HostAddressesV6::default(),
             destinations: Vec::new(),
@@ -199,7 +207,7 @@ impl RelayV6 {
     ) {
         let result = match self.state.roles.get(&meta.ifindex) {
             Some(&Role::Client(i)) => self.request(i, message, meta, now, network, link_layer),
-            Some(&Role::Upstream(_)) => self.reply(message, meta, network),
+            Some(&Role::Upstream(_)) => self.reply(message, meta, now, network),
             None => Err(DropReason::UnknownInterface),
         };
         if let Err(reason) = result {
@@ -231,14 +239,14 @@ impl RelayV6 {
         if client.link.is_none() {
             return Err(DropReason::InterfaceUnavailable);
         }
-        let mut omitted = false;
+        let (mut omitted, mut mac) = (false, None);
         let relayed = v6::forward_request(message, meta, config, &self.host, || {
             // The tap doesn't see such a message. What it has would be of another frame.
             let key = Key::of_message(meta.source, meta.destination, message);
             let key = key.filter(|_| !meta.extended);
-            let address = key.and_then(|key| link_layer.address(i, &key, now));
-            omitted = address.is_none();
-            address
+            mac = key.and_then(|key| link_layer.address(i, &key, now));
+            omitted = mac.is_none();
+            mac
         })?;
         if omitted {
             debug!(interface = %config.name, "relaying a message without option 79");
@@ -264,6 +272,9 @@ impl RelayV6 {
         if sent {
             client.counters.requests.fetch_add(1, Relaxed);
         }
+        if let Some(pd) = &mut self.pd {
+            pd.request(i, meta.source, message, mac, now);
+        }
         Ok(())
     }
 
@@ -271,6 +282,7 @@ impl RelayV6 {
         &mut self,
         message: &[u8],
         meta: &RxMeta,
+        now: Instant,
         network: &impl Network,
     ) -> Result<(), DropReason> {
         if meta.truncated {
@@ -299,7 +311,12 @@ impl RelayV6 {
             port: reply.port,
         };
         let counter = match network.to_peer(peer, reply.message) {
-            Ok(()) => &client.counters.replies,
+            Ok(()) => {
+                if let Some(pd) = &mut self.pd {
+                    pd.reply(reply.client, reply.peer, reply.message, now);
+                }
+                &client.counters.replies
+            }
             Err(err) => {
                 if !std::mem::replace(&mut client.warned, true) {
                     warn!(interface = %config.name, %err, "can't send to a client");
@@ -311,6 +328,11 @@ impl RelayV6 {
         Ok(())
     }
 
+    /// The delegated prefixes, if the config has prefix delegation.
+    pub fn pd(&mut self) -> Option<&mut Pd> {
+        self.pd.as_mut()
+    }
+
     /// Client interfaces, then upstream interfaces, in the order of the config;
     /// last what arrived on other interfaces.
     pub fn counters(&self) -> impl Iterator<Item = &InterfaceCounters> {
@@ -320,6 +342,12 @@ impl RelayV6 {
     /// Log the counters that changed, and begin a new interval for the warnings about
     /// failures to send.
     pub fn log_counters(&mut self) {
+        if let Some(pd) = &self.pd {
+            for (i, client) in self.state.clients.iter().enumerate() {
+                let refused = &client.counters.prefixes_refused;
+                refused.store(pd.refused(i), Relaxed);
+            }
+        }
         self.state.log_counters();
     }
 }

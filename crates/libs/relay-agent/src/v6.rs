@@ -3,7 +3,8 @@
 //! A message to the servers is wrapped as it came, and one to a client is unwrapped as
 //! it is: relay agents "MUST NOT change anything in the message being encapsulated"
 //! (RFC 9915 §19.4) and "MUST NOT modify the message" on the way back (§19.2). So
-//! nothing here looks into the client's message beyond its type.
+//! nothing here looks into the client's message beyond its type. [`crate::pd`] does, afterwards,
+//! if prefixes are delegated.
 
 use std::net::Ipv6Addr;
 
@@ -30,7 +31,7 @@ pub const MULTICAST_HOP_LIMIT: u8 = 8;
 /// §8)
 const CLIENT_HEADER: usize = 4;
 /// `msg-type`, `hop-count`, `link-address` and `peer-address` (RFC 9915 §9)
-const RELAY_HEADER: usize = 34;
+pub(crate) const RELAY_HEADER: usize = 34;
 /// what fits into a UDP datagram (without jumbograms)
 const MAX_MESSAGE: usize = 65_535 - 8;
 /// "Max hop count in a Relay-forward message" (RFC 9915 §7.6)
@@ -44,25 +45,25 @@ const PEER_ADDRESS: usize = 18;
 // Message types (RFC 9915 §7.3, RFC 5007 §4.1.1, RFC 6977 §6.1). All others are relayed
 // without a condition, whether they were defined since or not (RFC 7283 §4): their RFCs
 // have no rule against relaying them.
-const SOLICIT: u8 = 1;
+pub(crate) const SOLICIT: u8 = 1;
 const ADVERTISE: u8 = 2;
-const REQUEST: u8 = 3;
+pub(crate) const REQUEST: u8 = 3;
 const CONFIRM: u8 = 4;
-const RENEW: u8 = 5;
-const REBIND: u8 = 6;
-const REPLY: u8 = 7;
-const RELEASE: u8 = 8;
+pub(crate) const RENEW: u8 = 5;
+pub(crate) const REBIND: u8 = 6;
+pub(crate) const REPLY: u8 = 7;
+pub(crate) const RELEASE: u8 = 8;
 const DECLINE: u8 = 9;
 const RECONFIGURE: u8 = 10;
 const INFORMATION_REQUEST: u8 = 11;
 pub(crate) const RELAY_FORW: u8 = 12;
-const RELAY_REPL: u8 = 13;
+pub(crate) const RELAY_REPL: u8 = 13;
 const LEASEQUERY: u8 = 14;
 const LEASEQUERY_REPLY: u8 = 15;
 const RECONFIGURE_REQUEST: u8 = 18;
 const RECONFIGURE_REPLY: u8 = 19;
 
-const OPTION_RELAY_MSG: u16 = 9;
+pub(crate) const OPTION_RELAY_MSG: u16 = 9;
 const OPTION_INTERFACE_ID: u16 = 18;
 /// RFC 4649 §3
 const OPTION_REMOTE_ID: u16 = 37;
@@ -323,14 +324,22 @@ fn address<const AT: usize>(header: &[u8; RELAY_HEADER]) -> Ipv6Addr {
     octets.into()
 }
 
+/// `link-address` and `peer-address`
+pub(crate) fn link_and_peer(header: &[u8; RELAY_HEADER]) -> (Ipv6Addr, Ipv6Addr) {
+    (
+        address::<LINK_ADDRESS>(header),
+        address::<PEER_ADDRESS>(header),
+    )
+}
+
 /// The options of one level (RFC 9915 §21.1). One that goes past the end is an error,
 /// and the last item.
-struct OptionWalker<'a> {
-    rest: &'a [u8],
+pub(crate) struct OptionWalker<'a> {
+    pub rest: &'a [u8],
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Overrun;
+pub(crate) struct Overrun;
 
 impl<'a> Iterator for OptionWalker<'a> {
     type Item = Result<(u16, &'a [u8]), Overrun>;

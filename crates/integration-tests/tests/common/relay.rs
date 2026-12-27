@@ -441,6 +441,12 @@ impl RelayProcess {
         line.unwrap().trim_start_matches(':').trim().to_owned()
     }
 
+    /// End it without a chance to do anything about it.
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     /// Stop it as a service manager does. Returns its log.
     pub fn stop(self) -> String {
         self.stop_with("TERM")

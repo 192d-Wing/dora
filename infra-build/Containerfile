@@ -86,7 +86,12 @@ ENV DORA_SERVICE=${SERVICE}
 # Record which role this image is for (useful for `podman inspect` / debugging).
 LABEL dora.io/service="${SERVICE}"
 
-RUN mkdir -p /var/lib/dora/
+# /var/lib/dora-relay is where the relay agent keeps delegated prefixes. A new named volume
+# takes over owner and mode.
+RUN mkdir -p /var/lib/dora/ \
+    && if [ "${SERVICE}" = relay ]; then \
+        install -d -m 0700 -o dhcpd -g dhcpd /var/lib/dora-relay; \
+    fi
 
 COPY infra-build/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
