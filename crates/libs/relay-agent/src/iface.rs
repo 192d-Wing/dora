@@ -14,6 +14,8 @@ pub struct Interface {
     pub loopback: bool,
     /// link-layer addresses are those of Ethernet
     pub ethernet: bool,
+    /// there can be only one other host on the link
+    pub point_to_point: bool,
     /// addresses with the prefix length of their subnet
     pub v4: Vec<Ipv4Net>,
     /// the same for IPv6; read only if it is relayed, see `read_v6`
@@ -327,6 +329,7 @@ pub fn interfaces() -> std::io::Result<Vec<Interface>> {
                 index,
                 loopback: entry.flags.contains(InterfaceFlags::IFF_LOOPBACK),
                 ethernet: link.is_some_and(|link| link.hatype() == libc::ARPHRD_ETHER),
+                point_to_point: entry.flags.contains(InterfaceFlags::IFF_POINTOPOINT),
                 v4: Vec::new(),
                 v6: Vec::new(),
                 mtu: None,
@@ -392,6 +395,7 @@ mod tests {
             index: 2,
             loopback: false,
             ethernet: true,
+            point_to_point: false,
             v4: ["192.0.2.1/24", "198.51.100.0/31", "203.0.113.7/32"]
                 .iter()
                 .map(|net| net.parse().unwrap())
@@ -517,6 +521,7 @@ fe800000000000000000000000000001 0a 40 20 c8 eth1.100
             index: 1,
             loopback: false,
             ethernet: true,
+            point_to_point: false,
             v4: vec![],
             v6: nets
                 .map(|net| AddressV6 {

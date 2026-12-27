@@ -38,6 +38,7 @@ fn limits(
         }],
         max_bindings,
         max_bindings_per_client,
+        allowed_sources: vec![],
     })
 }
 

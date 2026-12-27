@@ -91,6 +91,16 @@ pub mod wire {
         pub max_bindings: usize,
         #[serde(default)]
         pub next_hop_change: NextHopChange,
+        /// Drop packets from client links whose source isn't delegated or on-link there. This
+        /// and the next one need `nft` and `CAP_NET_ADMIN`.
+        #[serde(default)]
+        pub ingress_filter: bool,
+        /// Drop packets for a delegated prefix that its client sends back.
+        #[serde(default)]
+        pub loop_filter: bool,
+        /// Destinations that `loop_filter` ignores.
+        #[serde(default)]
+        pub loop_filter_exclude: Vec<Ipv6Net>,
     }
 
     /// What to do when a server confirms a prefix for another client address than the one that
@@ -258,6 +268,9 @@ pub mod wire {
         /// Of one client identifier on this interface.
         #[serde(default = "default_client_bindings")]
         pub max_bindings_per_client: usize,
+        /// More prefixes from which clients on this link may send, for `ingress_filter`.
+        #[serde(default)]
+        pub allowed_sources: Vec<Ipv6Net>,
     }
 
     /// Delegated prefixes have to be in `prefix`, with a length in this range.
@@ -411,6 +424,9 @@ pub struct PrefixDelegation {
     pub control_socket: PathBuf,
     pub max_bindings: usize,
     pub next_hop_change: NextHopChange,
+    pub ingress_filter: bool,
+    pub loop_filter: bool,
+    pub loop_filter_exclude: Vec<Ipv6Net>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +435,7 @@ pub struct ClientPrefixDelegation {
     pub allowed: Vec<AllowedPrefix>,
     pub max_bindings: usize,
     pub max_bindings_per_client: usize,
+    pub allowed_sources: Vec<Ipv6Net>,
 }
 
 impl AllowedPrefix {
@@ -467,6 +484,8 @@ pub const MAX_BINDINGS: usize = 16_384;
 /// Of a delegated prefix: a longer one can't have a network for hosts.
 const MAX_DELEGATED_LENGTH: u8 = 64;
 const MAX_BINDINGS_PER_CLIENT: usize = 256;
+/// Of `allowed_sources` for each interface, and of `loop_filter_exclude`.
+const MAX_FILTER_PREFIXES: usize = 16;
 /// What fits into `sun_path`, with a 0 at the end
 const MAX_SOCKET_PATH: usize = 107;
 /// 300 bytes of DHCP with the IP and UDP headers
@@ -523,6 +542,7 @@ impl Config {
             );
             warn_link_layer(&mut warnings, v6, interfaces);
             warn_bindings(&mut warnings, v6);
+            warn_filters(&mut warnings, v6, interfaces);
             // "must have an address of sufficient scope to be reachable by the servers"
             // (RFC 9915 §7.1). The kernel takes one of the outgoing interface.
             let upstream = v6.upstream_interfaces.iter();
@@ -621,6 +641,71 @@ fn warn_bindings(warnings: &mut Vec<String>, v6: &V6) {
              clients on some interfaces can use up the room of others",
             general.max_bindings
         ));
+    }
+}
+
+/// The part of [`Config::warnings`] about the filters for delegated prefixes.
+fn warn_filters(warnings: &mut Vec<String>, v6: &V6, interfaces: &[Interface]) {
+    let Some(general) = &v6.prefix_delegation else {
+        return;
+    };
+    if !general.loop_filter && !general.loop_filter_exclude.is_empty() {
+        warnings.push(
+            "prefix_delegation.loop_filter_exclude has no effect without `loop_filter`".to_owned(),
+        );
+    }
+    let clients = v6.client_interfaces.iter();
+    let clients: Vec<_> = clients
+        .filter_map(|client| Some((client, client.prefix_delegation.as_ref()?)))
+        .collect();
+    let pools: Vec<_> = clients.iter().flat_map(|(_, pd)| &pd.allowed).collect();
+    for (client, pd) in &clients {
+        let name = &client.name;
+        let iface = interfaces.iter().find(|iface| iface.name == *name);
+        if general.ingress_filter {
+            let on_link = iface.into_iter().flat_map(|iface| &iface.v6);
+            let on_link = on_link.map(|v6| v6.net.trunc());
+            let sources = on_link.chain(pd.allowed_sources.iter().copied());
+            warn_sources(warnings, name, sources, &pools);
+            if client.downstream_relays && pd.allowed_sources.is_empty() {
+                warnings.push(format!(
+                    "prefix_delegation.ingress_filter drops what networks and delegated prefixes \
+                     behind downstream relay agents on {name} send, unless `allowed_sources` has \
+                     them"
+                ));
+            }
+        } else if !pd.allowed_sources.is_empty() {
+            warnings.push(format!(
+                "allowed_sources on {name} has no effect without `prefix_delegation.ingress_filter`"
+            ));
+        }
+        let ethernet = iface.is_some_and(|iface| iface.ethernet);
+        let point_to_point = iface.is_some_and(|iface| iface.point_to_point);
+        let known = ethernet && client.client_link_layer_address;
+        if general.loop_filter && !point_to_point && !known {
+            warnings.push(format!(
+                "prefix_delegation.loop_filter has no effect on {name}: it needs an Ethernet \
+                 interface with `client_link_layer_address`, or a point-to-point one"
+            ));
+        }
+    }
+}
+
+/// What is always permitted on an interface, but overlaps what can be delegated.
+fn warn_sources(
+    warnings: &mut Vec<String>,
+    name: &str,
+    sources: impl Iterator<Item = Ipv6Net>,
+    pools: &[&AllowedPrefix],
+) {
+    for source in sources {
+        let mut pools = pools.iter().map(|pool| pool.prefix);
+        if let Some(pool) = pools.find(|pool| pool.contains(&source) || source.contains(pool)) {
+            warnings.push(format!(
+                "prefix_delegation.ingress_filter: {source} is always permitted on {name}, and \
+                 with it prefixes of {pool} that are not delegated there"
+            ));
+        }
     }
 }
 
@@ -1047,6 +1132,7 @@ impl V6 {
                 format!("must be 1 to {MAX_BINDINGS_PER_CLIENT}"),
             );
         }
+        check_prefixes(&format!("{key}.allowed_sources"), &wire.allowed_sources)?;
         let others = self.client_interfaces.iter();
         let others = others.filter_map(|client| client.prefix_delegation.as_ref());
         let others: Vec<_> = others.flat_map(|pd| &pd.allowed).collect();
@@ -1075,6 +1161,7 @@ impl V6 {
             allowed: wire.allowed,
             max_bindings: wire.max_bindings,
             max_bindings_per_client: per_client,
+            allowed_sources: wire.allowed_sources,
         }))
     }
 }
@@ -1150,13 +1237,61 @@ fn check_prefix_delegation(
     if wire.control_socket == wire.state_file {
         return invalid(socket_key, "is the same as `state_file`");
     }
+    check_prefixes(
+        &format!("{key}.loop_filter_exclude"),
+        &wire.loop_filter_exclude,
+    )?;
+    if wire.ingress_filter || wire.loop_filter {
+        check_names(key, v6)?;
+    }
     v6.prefix_delegation = Some(PrefixDelegation {
         state_file: wire.state_file,
         control_socket: wire.control_socket,
         max_bindings: wire.max_bindings,
         next_hop_change: wire.next_hop_change,
+        ingress_filter: wire.ingress_filter,
+        loop_filter: wire.loop_filter,
+        loop_filter_exclude: wire.loop_filter_exclude,
     });
     Ok(())
+}
+
+/// Prefixes for the filters, of which any may overlap others.
+fn check_prefixes(key: &str, prefixes: &[Ipv6Net]) -> Result<(), ConfigError> {
+    if prefixes.len() > MAX_FILTER_PREFIXES {
+        return invalid(key, format!("can have {MAX_FILTER_PREFIXES} at most"));
+    }
+    for (i, prefix) in prefixes.iter().enumerate() {
+        let key = format!("{key}[{i}]");
+        if *prefix != prefix.trunc() {
+            let reason = format!("{prefix} has host bits; did you mean {}?", prefix.trunc());
+            return invalid(key, reason);
+        }
+        if !is_global_v6(prefix.addr()) {
+            return invalid(key, format!("{prefix} is not global or unique local"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the names of the interfaces to filter mean only themselves in a script for `nft`.
+/// The kernel allows more: a quote ends the name there, and `*` stands for any ending.
+fn check_names(key: &str, v6: &V6) -> Result<(), ConfigError> {
+    let clients = v6.client_interfaces.iter();
+    let mut names = clients
+        .filter(|client| client.prefix_delegation.is_some())
+        .map(|client| &client.name);
+    let plain = |c: char| c.is_ascii_graphic() && !['"', '*', '\\'].contains(&c);
+    match names.find(|name| !name.chars().all(plain)) {
+        Some(name) => {
+            let reason = format!(
+                "`ingress_filter` and `loop_filter` can't be used with the interface name {name:?}: \
+                 only ASCII without quotes, `*` and backslashes"
+            );
+            invalid(key, reason)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Whether it is the absolute path of a file, the same whatever the current directory is.
@@ -1455,6 +1590,7 @@ mod tests {
             index,
             loopback: name == "lo",
             ethernet: name != "lo",
+            point_to_point: false,
             v4: v4.iter().map(|net| net.parse().unwrap()).collect(),
             v6: vec![],
             mtu: Some(1500),
@@ -1734,6 +1870,9 @@ client_interfaces:
             control_socket: "/run/dora-relay/control.sock".into(),
             max_bindings: 4096,
             next_hop_change: NextHopChange::Probe,
+            ingress_filter: false,
+            loop_filter: false,
+            loop_filter_exclude: vec![],
         };
         assert_eq!(v6.prefix_delegation, Some(general));
         let client = v6.client_interfaces[0].prefix_delegation.clone().unwrap();
@@ -1767,8 +1906,178 @@ client_interfaces:
             control_socket: "/b/c".into(),
             max_bindings: 16_384,
             next_hop_change: NextHopChange::Follow,
+            ingress_filter: false,
+            loop_filter: false,
+            loop_filter_exclude: vec![],
         };
         assert_eq!(changed.v6.unwrap().prefix_delegation, Some(expected));
+    }
+
+    #[test]
+    fn filters() {
+        let with = |general: &str, client: &str| {
+            let general = format!("prefix_delegation: {{{general}}}");
+            let yaml = PD.replace("prefix_delegation: {}", &general);
+            let client = format!("        {client}\n        allowed:");
+            let config = parse(&yaml.replace("        allowed:", &client)).unwrap();
+            (config.warnings(&host()), config.v6.unwrap())
+        };
+        let on = "ingress_filter: true, loop_filter: true, loop_filter_exclude: ['fd00:9::/64']";
+        let (warnings, v6) = with(on, "allowed_sources: ['fd00:7::/48', '2001:db8:7::1/128']");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let general = v6.prefix_delegation.unwrap();
+        assert!(general.ingress_filter && general.loop_filter);
+        assert_eq!(
+            general.loop_filter_exclude,
+            ["fd00:9::/64".parse().unwrap()]
+        );
+        let client = v6.client_interfaces[0].prefix_delegation.as_ref().unwrap();
+        assert_eq!(client.allowed_sources.len(), 2);
+
+        // what has no effect, or more than it seems
+        for (general, client, expected) in [
+            (
+                "",
+                "allowed_sources: ['fd00:7::/48']",
+                "allowed_sources on eth1 has no",
+            ),
+            (
+                "loop_filter_exclude: ['fd00:7::/48']",
+                "max_bindings: 7",
+                "no effect without",
+            ),
+            (
+                "ingress_filter: true",
+                "allowed_sources: ['2001:db8:4000::/36']",
+                "2001:db8:4000::/36 is always permitted on eth1, and with it prefixes of \
+                 2001:db8:4000::/40",
+            ),
+            (
+                "ingress_filter: true",
+                "allowed_sources: ['fd00:8:1::/48']",
+                "with it prefixes of fd00:8::/32",
+            ),
+        ] {
+            let (warnings, _) = with(general, client);
+            let [warning] = &warnings[..] else {
+                panic!("{general} {client}: {warnings:?}");
+            };
+            assert!(warning.contains(expected), "{expected}: {warning}");
+        }
+    }
+
+    /// A network of the link that is so large that what can be delegated is in it
+    #[test]
+    fn everything_is_on_link() {
+        let mut host = host();
+        host[2].v6[1].net = "2001:db8:1::1/33".parse().unwrap();
+        for (on, expected) in [(true, 1), (false, 0)] {
+            let yaml = PD.replace("n: {}", &format!("n: {{ingress_filter: {on}}}"));
+            let warnings = parse(&yaml).unwrap().warnings(&host);
+            let found = warnings
+                .iter()
+                .filter(|warning| warning.contains("2001:db8::/33 is always permitted on eth1"));
+            assert_eq!(found.count(), expected, "{warnings:?}");
+        }
+    }
+
+    /// Who asks through another relay agent gets no binding, so nothing permits its packets.
+    #[test]
+    fn sources_behind_another_relay_agent() {
+        for (filter, relays, sources, expected) in [
+            ("ingress_filter", true, "", 1),
+            (
+                "ingress_filter",
+                true,
+                "allowed_sources: ['fd00:7::/48']",
+                0,
+            ),
+            ("ingress_filter", false, "", 0),
+            ("loop_filter", true, "", 0),
+        ] {
+            let yaml = PD
+                .replace("n: {}", &format!("n: {{{filter}: true}}"))
+                .replace(
+                    "- name: eth1",
+                    &format!("- name: eth1\n    downstream_relays: {relays}"),
+                )
+                .replace(
+                    "        allowed:",
+                    &format!("        {sources}\n        allowed:"),
+                );
+            let warnings = parse(&yaml).unwrap().warnings(&host());
+            let found = warnings
+                .iter()
+                .filter(|w| w.contains("behind downstream relay agents on eth1"));
+            assert_eq!(
+                found.count(),
+                expected,
+                "{filter} {relays} {sources}: {warnings:?}"
+            );
+        }
+    }
+
+    /// The loop filter needs to know who sent a packet, unless there is only one who can.
+    #[test]
+    fn where_loops_are_found() {
+        let yaml = PD.replace("n: {}", "n: {loop_filter: true}");
+        let without_tap = yaml.replace(
+            "      prefix_delegation:\n",
+            "      client_link_layer_address: false\n      prefix_delegation:\n",
+        );
+        for (yaml, ethernet, point_to_point, expected) in [
+            (&yaml, true, false, 0),
+            (&yaml, false, false, 1),
+            (&yaml, false, true, 0),
+            (&without_tap, true, false, 1),
+            (&without_tap, true, true, 0),
+        ] {
+            let mut host = host();
+            (host[2].ethernet, host[2].point_to_point) = (ethernet, point_to_point);
+            let warnings = parse(yaml).unwrap().warnings(&host);
+            let found = warnings.iter().filter(|w| w.contains("loop_filter has no"));
+            assert_eq!(found.count(), expected, "{ethernet} {point_to_point}");
+        }
+    }
+
+    /// Names that would mean something else to `nft`.
+    #[test]
+    fn hostile_names() {
+        for (name, ok) in [
+            ("eth1", true),
+            ("br-lan.100@x", true),
+            ("a'$`;{}#|&<>", true),
+            ("eth*", false),
+            ("*", false),
+            ("a\"}", false),
+            ("a\\b", false),
+            ("a\u{1b}[m", false),
+            ("a\u{7f}", false),
+            ("a\u{e9}", false),
+        ] {
+            let mut host = host();
+            host[2].name = name.to_owned();
+            let quoted: String = name
+                .chars()
+                .map(|c| format!("\\U{:08X}", u32::from(c)))
+                .collect();
+            let yaml = PD.replace("name: eth1", &format!("name: \"{quoted}\""));
+            for filter in ["ingress_filter", "loop_filter"] {
+                let yaml = yaml.replace("n: {}", &format!("n: {{{filter}: true}}"));
+                let result = Config::new(&yaml, &host);
+                assert_eq!(result.is_ok(), ok, "{name:?}: {result:?}");
+                if let Err(err) = result {
+                    let err = err.to_string();
+                    assert!(
+                        err.contains("can't be used with the interface name"),
+                        "{err}"
+                    );
+                    assert!(!err.chars().any(char::is_control), "{err}");
+                }
+            }
+            // as before without a filter
+            assert!(Config::new(&yaml, &host).is_ok(), "{name:?}");
+        }
     }
 
     #[test]
@@ -1820,6 +2129,24 @@ client_interfaces:
                 "{control_socket: /a, state_file: /a}",
                 "prefix_delegation.control_socket",
                 "same",
+            ),
+            (
+                "{}",
+                "{loop_filter_exclude: ['::/0']}",
+                "prefix_delegation.loop_filter_exclude[0]",
+                "not global",
+            ),
+            (
+                "        allowed",
+                "        allowed_sources: ['fd00::/8', 'fd00::1/64']\n        allowed",
+                &format!("{client}.allowed_sources[1]"),
+                "did you mean fd00::/64?",
+            ),
+            (
+                "        allowed",
+                "        allowed_sources: ['fe80::/64']\n        allowed",
+                &format!("{client}.allowed_sources[0]"),
+                "not global",
             ),
             ("prefix_delegation: {}\n", "", general, "is needed"),
             (

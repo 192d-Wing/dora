@@ -25,7 +25,7 @@ processes to a Kubernetes deployment.
 | Management API | `dora-api` | `usg-dora-api` | health, metrics, mode, runtime reservations |
 | Schema migrator | `dora-migrate` | `usg-dora-migrate` | run-once DB migrations |
 | Embedded (all roles) | `dora-embedded` | `usg-dora-embedded` | v4 + v6 + API in one process on a redb file |
-| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; can add option 82, and the DHCPv6 options 37, 38 and 79, and remember delegated prefixes |
+| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; can add option 82, and the DHCPv6 options 37, 38 and 79, and remember delegated prefixes and filter by them |
 
 The servers and the API are thin `main`s built on the shared
 [`dora-runtime`](../crates/dora-runtime) library; the DHCP datapath itself lives in
@@ -39,12 +39,17 @@ host's network. Its logic is in
 [`relay-agent`](../crates/libs/relay-agent). The two protocols are separate tasks with
 their own sockets, limits and counters. See [relay.md](./relay.md).
 
-With `prefix_delegation` it remembers which client has which prefix, and installs no routes or
-filters for them. The DHCPv6 task owns this table, and learns from a message only after that was
+With `prefix_delegation` it remembers which client has which prefix, and installs no routes for
+them. The DHCPv6 task owns this table, and learns from a message only after that was
 relayed. Two threads work around it, for the state file and for the control socket. They get
 copies, so while it runs, neither the disk nor a user of the socket can hold up the task. At the
-start the state file is read and written before anything is relayed. It is the only state that
-`dora-relay` keeps.
+start the state file is read and written before anything is relayed.
+
+If filters are switched on, a third thread writes them into an nftables table of their own, with
+the program `nft`, one run at a time. It gets lists of bindings too, so an `nft` that fails or hangs
+doesn't hold up relaying, but a start without a working `nft` fails. The state file and this table
+are all that `dora-relay` leaves behind when it ends. The table stays in the kernel until a boot,
+and its entries end with the lifetimes of the prefixes.
 
 ## Crate layout
 
@@ -309,5 +314,5 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
   `embedded` tests spawn `dora-embedded` instead and restart it (SIGTERM and
   SIGKILL) to prove leases persist. The `relay` and `relay_v6` tests put `dora-relay` into a
   network namespace between client links and a server, `relay_pd` tests the
-  memory of delegated prefixes, and `relay_entrypoint` runs it under the entrypoint of the
-  images.
+  memory of delegated prefixes, `relay_pd_filter` the filters with real packets (it needs
+  `nft`), and `relay_entrypoint` runs it under the entrypoint of the images.

@@ -477,7 +477,7 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
 | 4649 §3, §4 | may | Remote-ID (option 37) | ✅ | `remote_id`, off by default. That it is globally unique is the operator's responsibility; two interfaces can't have the same |
 | 4580 §2, §3 | may | Subscriber-ID (option 38), at least 1 byte | ✅ | `subscriber_id`, off by default |
-| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | ❌ | No routes and no filters. The next rows are the parts that are there, with `prefix_delegation`, which is off by default |
+| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | ❌ | No routes. The next rows are the parts that are there, with `prefix_delegation`, which is off by default |
 | 8987 §4.1 | MUST | Forward messages in both directions without changing their contents | 🟡 | Every message that is relayed, whether a prefix is remembered or not. Some are dropped: above `rate_limit`, and Relay-forward by default, see below |
 | 8987 §4.1 | MUST | Several prefixes for each IA_PD and each client | ✅ | Each with its own lifetime |
 | 8987 §4.1 | SHOULD | The same DUID on several interfaces | ✅ | These are different clients |
@@ -485,7 +485,11 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 8987 §4.1 | MUST | Configurable limit for each interface | ✅ | `max_bindings` |
 | 8987 §4.1 | MUST | Lifetimes from the messages; expire only at their end | 🟡 | See below for a new next hop, a crash, a suspended host and a clock that is behind |
 | 8987 §4.1 | MUST | A Release of the client ends its leases | 🟡 | At once, but only if interface, address, DUID and IAID match, see below. If the IA_PD names prefixes, only those: the client keeps the others (RFC 9915 §18.2.7) |
-| 8987 §4.2 | MUST; SHOULD | Routes, ingress filters and a filter against loops | ❌ | Not implemented |
+| 8987 §4.2 R-1, R-2 | MUST | Routes for delegated prefixes, with the length of the IA_PD | ❌ | Not implemented. Something else has to route them |
+| 8987 §4.2 R-3 | MUST | Ingress filter that follows the leases, with the length of the IA_PD (BCP 38) | 🟡 | `ingress_filter`, off by default. Only for prefixes with a binding, and about a second behind, see below |
+| 8987 §4.2 R-4 | MAY | Advertise delegated prefixes into a routing protocol | ❌ | Not implemented |
+| 8987 §4.2 R-5 | SHOULD | Policy to drop looping packets, configurable per client or destination | 🟡 | `loop_filter`, off by default, with `loop_filter_exclude` per destination. On Ethernet only if the client's link-layer address is known, see below |
+| 8987 §4.2 R-5; 4443 §3.1 | MAY; SHOULD | ICMPv6 error for dropped packets, configurable | ❌ | Never sent, see below |
 | 8987 §4.3 | SHOULD | Keep the leases over a restart | ✅ | State file. No Bulk Leasequery. A crash can lose renewals of the last minute, see below |
 | 8987 §4.3 | MUST | Keep routes while the client can't be reached | ❌ | There are none. The binding is kept |
 | 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented |
@@ -501,18 +505,33 @@ Deviations:
   that isn't link-local, which can have come through a router. The message is relayed without the option. See
   [When it is missing](./relay.md#when-it-is-missing).
 - **Delegated prefixes:** IA_PD messages are relayed like all others. With
-  `prefix_delegation` the relay agent remembers the prefixes, but installs no routes or
-  filters for them. The requirements of RFC 8987 as a whole are not met. Something else has to
+  `prefix_delegation` the relay agent remembers the prefixes, and can filter by them, but
+  installs no routes. The requirements of RFC 8987 as a whole are not met. Something else has to
   route delegated prefixes to the clients.
+- **The ingress filter** is off by default, and only for packets that this host forwards.
+  - It blocks a client that has a lease if its prefix has no binding: outside `allowed`, above a
+    limit, or behind another relay agent.
+  - A released prefix still passes for about a second. If `nft` fails, or the relay agent doesn't
+    run, it passes until its lifetime ends.
+  - If somebody else deletes the table, nothing is filtered for up to about 5 seconds.
+  - After a boot nothing is filtered until the relay agent has started, unless the firewall has the
+    table that [relay.md](./relay.md#before-the-relay-agent-has-started) proposes. Clients are
+    blocked then.
+- **The loop filter** is off by default. It compares the source with the link-layer address from
+  the client's DHCPv6 request, not with that of the next hop. Without one, loops on Ethernet
+  aren't found. On a point-to-point interface with many clients, traffic between them is dropped too.
+- **No ICMPv6 errors** are sent for packets that the filters drop, and that can't be set. The source
+  of a packet that isn't permitted is often forged, and the error would go to whoever has that
+  address.
 - **A delegated prefix isn't remembered** if it is outside `allowed`, above a limit, or in a
   Reply that is malformed or goes to a client behind another relay agent with a
   `link-address`. If the prefix has a binding already, that one stays, even if it is
-  another client's. If the server confirms it for a client with another address, the binding
-  stays with the old one while that answers, or while it can't be asked (`next_hop_change:
-  probe`). See [Delegated prefixes](./relay.md#delegated-prefixes).
-- **One pool for several links** can't be configured, since `allowed` may not overlap between
-  interfaces. So a prefix that the server confirms on another link is refused there, and the
-  old binding stays until its lifetime ends.
+  another client's. If the server confirms it for a client with another address, the old client
+  keeps the binding on purpose while it answers, or while it can't be asked, at most until its
+  lifetime ends (`next_hop_change: probe`). See [Delegated prefixes](./relay.md#delegated-prefixes).
+- **Each link has a pool of its own**, on purpose: `allowed` may not overlap between interfaces,
+  so one pool for several links can't be configured. A prefix that the server confirms on another
+  link is refused there, and the old binding stays until its lifetime ends.
 - **A Release from another address than that of the binding** ends nothing here, although RFC
   8987 §4.1 has a Release end the leases. Every host on the link can send one with a copied
   DUID. If a client has a new link-local address since its last Reply, its binding stays until

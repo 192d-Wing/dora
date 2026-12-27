@@ -33,6 +33,7 @@ fn interface(name: &str, index: u32, net: &str, v6: &str) -> Interface {
         index,
         loopback: false,
         ethernet: true,
+        point_to_point: false,
         v4: vec![net.parse().unwrap()],
         v6: vec![AddressV6 {
             net: v6.parse().unwrap(),
@@ -161,6 +162,28 @@ fn schema_and_types_agree() {
         ("/client_interfaces/0/v6", "ingress_filter", "true", false),
         ("/client_interfaces/0/v6", "allowed_sources", "[]", false),
         (GENERAL_PD, "routes", "{}", false),
+        (GENERAL_PD, "ingress_filter", "true", true),
+        (GENERAL_PD, "ingress_filter", "null", false),
+        (GENERAL_PD, "loop_filter", "true", true),
+        (GENERAL_PD, "loop_filter", "\"on\"", false),
+        (
+            GENERAL_PD,
+            "loop_filter_exclude",
+            "[\"2001:db8::1/128\", \"fd00::/8\"]",
+            true,
+        ),
+        (
+            GENERAL_PD,
+            "loop_filter_exclude",
+            "[\"192.0.2.0/24\"]",
+            false,
+        ),
+        (GENERAL_PD, "loop_filter_exclude", "null", false),
+        (GENERAL_PD, "allowed_sources", "[]", false),
+        (CLIENT_PD, "allowed_sources", "[\"2001:db8:7::/48\"]", true),
+        (CLIENT_PD, "allowed_sources", "[\"2001:db8:7::\"]", false),
+        (CLIENT_PD, "allowed_sources", "[\"2001:db8::/129\"]", false),
+        (CLIENT_PD, "allowed_sources", "null", false),
         (GENERAL_PD, "max_bindings", "-1", false),
         (GENERAL_PD, "next_hop_change", "\"follow\"", true),
         (GENERAL_PD, "next_hop_change", "\"other\"", false),
@@ -302,6 +325,7 @@ fn schema_and_validation_agree() {
         let entry = format!("{{prefix: '{prefix}', min_length: {min}, max_length: {max}}}");
         format!("v6: {{prefix_delegation: {{allowed: [{entry}]}}}}")
     };
+    let many = |count| vec!["'fd02::/48'"; count].join(", ");
     let socket = |len| general(format!("control_socket: /{}", "a".repeat(len)));
     for (sections, client, ok) in [
         (general(String::new()), &allowed(1, "")[..], true),
@@ -343,6 +367,26 @@ fn schema_and_validation_agree() {
         (
             general("max_bindings: 16385".into()),
             &allowed(1, ""),
+            false,
+        ),
+        (
+            general(format!("loop_filter_exclude: [{}]", many(16))),
+            &allowed(1, &format!(", allowed_sources: [{}]", many(16))),
+            true,
+        ),
+        (
+            general(format!("loop_filter_exclude: [{}]", many(17))),
+            &allowed(1, ""),
+            false,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, &format!(", allowed_sources: [{}]", many(17))),
+            false,
+        ),
+        (
+            general(String::new()),
+            &allowed(1, ", allowed_sources: ['::/0']"),
             false,
         ),
         (general("state_file: a".into()), &allowed(1, ""), false),

@@ -27,10 +27,11 @@ case "${DORA_SERVICE:-}" in
     relay)
         # The same arguments as for api / migrate below, but the relay agent never
         # runs as root: it becomes `dhcpd`, or stays the user the container was
-        # started as. It keeps two capabilities, if the container has them: ports
-        # below 1024, and raw sockets, for DHCPv4 replies by unicast, for option 79 of
-        # DHCPv6, and to ask the old next hop of a delegated prefix. If one is missing
-        # that the config needs, the relay agent says so.
+        # started as. It keeps three capabilities, if the container has them: ports
+        # below 1024; raw sockets, for DHCPv4 replies by unicast, for option 79 of
+        # DHCPv6, and to ask the old next hop of a delegated prefix; and those of an
+        # administrator of the network, for the filters of delegated prefixes. If one is
+        # missing that the config needs, the relay agent says so.
         #
         # Anything unknown means stop. An error in an expansion makes bash leave the
         # whole `case`; the check after it stops then.
@@ -50,7 +51,7 @@ case "${DORA_SERVICE:-}" in
         permitted=$((16#$permitted))
         caps="-all"
         kept=0
-        for cap in 10:net_bind_service 13:net_raw; do
+        for cap in 10:net_bind_service 12:net_admin 13:net_raw; do
             if [[ $(( permitted >> ${cap%%:*} & 1 )) -eq 1 ]]; then
                 caps="$caps,+${cap#*:}"
                 kept=$(( kept | 1 << ${cap%%:*} ))
@@ -69,7 +70,7 @@ case "${DORA_SERVICE:-}" in
             relay_refuse "it needs the user dhcpd and the capabilities SETUID, SETGID and SETPCAP."
         fi
         # `exec` also as PID 1 and without an init: the relay agent handles the
-        # signals itself and has no child processes
+        # signals itself, and waits for the end of each `nft`, its only child process
         exec "${drop[@]}" "$DORA_BIN" "$@"
         ;;
     *)

@@ -113,8 +113,8 @@ fn relays_both(servers: &Udp) {
     assert_eq!(packet.payload, reply);
 }
 
-/// As root, with any capabilities, it becomes `dhcpd` and keeps two. As another user it
-/// stays that one, and keeps no more either.
+/// As root, with any capabilities, it becomes `dhcpd` and keeps two, and `CAP_NET_ADMIN` if it
+/// was given. As another user it stays that one, and keeps no more either.
 #[test]
 fn runs_without_root() {
     if !as_root("runs_without_root") {
@@ -125,9 +125,14 @@ fn runs_without_root() {
     let user = Unprivileged::new(CONFIG);
     let with_drop = format!("{DROP},{NEEDED}");
     let more = format!("{with_drop},net_admin");
-    for (i, (capabilities, uid)) in [(&with_drop[..], None), (&more, None), (&more, Some(4711))]
-        .into_iter()
-        .enumerate()
+    let admin = format!("{NEEDED},net_admin");
+    for (i, (capabilities, uid, kept)) in [
+        (&with_drop[..], None, NEEDED),
+        (&more, None, &admin),
+        (&more, Some(4711), &admin),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let command = user.entrypoint(capabilities, uid, &["--dora-log", "debug"]);
         let relay = RelayProcess::spawn(command, &format!("relay_entrypoint_{i}"));
@@ -137,7 +142,7 @@ fn runs_without_root() {
         }
         assert_eq!(relay.proc_status("Groups"), "");
         assert_eq!(relay.proc_status("NoNewPrivs"), "1");
-        let (_, bits) = Unprivileged::sets(NEEDED);
+        let (_, bits) = Unprivileged::sets(kept);
         for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
             assert_eq!(relay.proc_status(set), bits, "{set}");
         }

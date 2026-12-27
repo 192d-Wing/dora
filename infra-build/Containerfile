@@ -64,13 +64,17 @@ ARG SERVICE
 # such package, so create the user/group directly. shadow-utils provides the
 # useradd/groupadd/usermod/groupmod that useradd here and the entrypoint need;
 # util-linux provides the `setpriv` with which the entrypoint gives up root;
-# iproute provides `ip`, iputils provides `ping`.
-RUN dnf -y install --setopt=install_weak_deps=False --nodocs \
+# iproute provides `ip`, iputils provides `ping`. The relay agent runs `nft` for the filters
+# of delegated prefixes, by this path; the build fails if it isn't there.
+RUN if [ "${SERVICE}" = relay ]; then RELAY_PACKAGES=nftables; fi \
+    && dnf -y install --setopt=install_weak_deps=False --nodocs \
         iproute \
         iputils \
         ca-certificates \
         shadow-utils \
         util-linux \
+        ${RELAY_PACKAGES:-} \
+    && if [ "${SERVICE}" = relay ]; then test -x /usr/sbin/nft; fi \
     && dnf clean all \
     && rm -rf /var/cache/dnf \
     && groupadd -r dhcpd \

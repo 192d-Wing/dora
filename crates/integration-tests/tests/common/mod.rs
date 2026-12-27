@@ -9,6 +9,8 @@ pub mod client;
 #[allow(dead_code)]
 pub mod relay;
 #[allow(dead_code)]
+pub mod relay_pd;
+#[allow(dead_code)]
 pub mod relay_v6;
 
 pub mod utils {

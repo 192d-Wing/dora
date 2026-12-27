@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::{
+    filter::{Entry, State},
     snoop::DUID_LEN,
     store::{self, Snapshot},
 };
@@ -106,18 +107,32 @@ pub struct Listed {
     pub link_layer: Option<String>,
     /// in seconds; `None` is for ever
     pub remaining_lifetime: Option<u64>,
+    /// Left out if this filter is off, like the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_filter: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_filter: Option<State>,
 }
 
-impl From<&Snapshot> for Response {
-    fn from(snapshot: &Snapshot) -> Self {
-        let bindings = snapshot.bindings.iter().map(|binding| Listed {
-            prefix: binding.prefix,
-            interface: snapshot.interface(binding).to_owned(),
-            next_hop: binding.hop.address,
-            client: store::hex(&binding.duid),
-            iaid: binding.iaid,
-            link_layer: binding.link_layer.map(store::mac_text),
-            remaining_lifetime: snapshot.seconds_left(binding),
+impl Response {
+    /// `states` tells what the ingress filter and the loop filter have for a binding.
+    pub fn bindings(
+        snapshot: &Snapshot,
+        states: impl Fn(&Entry) -> (Option<State>, Option<State>),
+    ) -> Self {
+        let bindings = snapshot.bindings.iter().map(|binding| {
+            let (ingress_filter, loop_filter) = states(&binding.into());
+            Listed {
+                prefix: binding.prefix,
+                interface: snapshot.interface(binding).to_owned(),
+                next_hop: binding.hop.address,
+                client: store::hex(&binding.duid),
+                iaid: binding.iaid,
+                link_layer: binding.link_layer.map(store::mac_text),
+                remaining_lifetime: snapshot.seconds_left(binding),
+                ingress_filter,
+                loop_filter,
+            }
         });
         Self::Bindings(bindings.collect())
     }

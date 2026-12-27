@@ -605,6 +605,14 @@ impl Port {
     /// The next DHCP packet for which `wanted` is true, if one comes in time. What
     /// this port sent itself is skipped.
     pub fn receive(&self, wait: Duration, wanted: impl Fn(&Packet) -> bool) -> Option<Packet> {
+        self.receive_as(wait, |frame| {
+            let packet = Packet::parse(frame)?;
+            ([67, 68].contains(&packet.destination_port) && wanted(&packet)).then_some(packet)
+        })
+    }
+
+    /// The same for any frame: what `parse` makes of the first one that it wants.
+    pub fn receive_as<T>(&self, wait: Duration, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
         let end = Instant::now() + wait;
         let mut buf = vec![0; 65_536];
         while let Some(left) = end.checked_duration_since(Instant::now()) {
@@ -620,11 +628,8 @@ impl Port {
             if i32::from(from.pkttype()) == i32::from(nix::libc::PACKET_OUTGOING) {
                 continue;
             }
-            if let Some(packet) = Packet::parse(&buf[..len])
-                && [67, 68].contains(&packet.destination_port)
-                && wanted(&packet)
-            {
-                return Some(packet);
+            if let Some(parsed) = parse(&buf[..len]) {
+                return Some(parsed);
             }
         }
         None

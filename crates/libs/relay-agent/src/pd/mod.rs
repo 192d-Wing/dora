@@ -5,10 +5,11 @@
 //! nothing here waits: what needs the disk or another process gets a copy of the table, see
 //! [`store`] and [`control`].
 //!
-//! No routes and no filters are installed.
+//! What the filters of the kernel need is in [`filter`]. No routes are installed.
 
 mod asked;
 pub mod control;
+pub mod filter;
 #[cfg(target_os = "linux")]
 pub mod probe;
 pub(crate) mod snoop;
@@ -27,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::{config::V6, link_layer::Mac};
 use asked::Asked;
 use control::Selector;
+use filter::Entry;
 use store::{Saved, Snapshot};
 use table::{Binding, Duid, Hop, Neighbor, Outcome, Released, Table};
 
@@ -110,6 +112,10 @@ pub struct Pd {
     changed: bool,
     /// The same, but only in its lifetimes and link-layer addresses. That is saved later.
     renewed: bool,
+    /// anything changed since the last [`Self::entries_if_changed`]
+    unfiltered: bool,
+    /// see [`Self::set_nft_table`]
+    nft_table: bool,
     /// what both clocks were at the last snapshot
     clocks: (Instant, SystemTime),
 }
@@ -140,6 +146,8 @@ impl Pd {
             table: Table::new(interfaces, general.max_bindings, general.next_hop_change),
             changed: true,
             renewed: false,
+            unfiltered: true,
+            nft_table: false,
             clocks: (now, wall),
         })
     }
@@ -264,6 +272,7 @@ impl Pd {
         }
         for prefix in self.table.release(hop, &duid, &ended) {
             self.changed = true;
+            self.unfiltered = true;
             if self.may_log(client) {
                 info!(interface = %self.name(client), %prefix, "a delegated prefix was released");
             }
@@ -277,6 +286,7 @@ impl Pd {
             Outcome::Refused(refusal) => return self.refuse(client, Some(prefix), refusal.text()),
             Outcome::Renewed => {
                 self.renewed = true;
+                self.unfiltered = true;
                 debug!(interface = %self.name(client), %prefix, "a delegated prefix was renewed");
                 return;
             }
@@ -287,6 +297,7 @@ impl Pd {
             Outcome::Removed => "the server ended the lifetime of a delegated prefix",
         };
         self.changed |= outcome != Outcome::Pending;
+        self.unfiltered |= outcome != Outcome::Pending;
         if self.may_log(client) {
             info!(interface = %self.name(client), %prefix, "{text}");
         }
@@ -360,8 +371,23 @@ impl Pd {
             names: Arc::clone(&self.names),
             now,
             wall,
+            nft_table: self.nft_table,
             bindings: self.table.bindings().cloned().collect(),
         }
+    }
+
+    /// The bindings for [`filter`], if any changed since this was last asked. Entries that end
+    /// by their timeout are no change.
+    pub fn entries_if_changed(&mut self) -> Option<Arc<[Entry]>> {
+        let changed = std::mem::take(&mut self.unfiltered);
+        changed.then(|| self.table.bindings().map(Entry::from).collect())
+    }
+
+    /// Whether there can be an nftables table of ours. It is saved, so that a start without
+    /// filters knows whether there is something to remove.
+    pub fn set_nft_table(&mut self, exists: bool) {
+        self.changed |= self.nft_table != exists;
+        self.nft_table = exists;
     }
 
     /// Take over what was saved before a restart. Returns a line for each binding that isn't
@@ -404,6 +430,7 @@ impl Pd {
             }
         }
         self.changed = true;
+        self.unfiltered = true;
         (problems, expired)
     }
 
@@ -431,6 +458,7 @@ impl Pd {
         }
         let removed = self.table.clear(wanted).len();
         self.changed |= removed > 0;
+        self.unfiltered |= removed > 0;
         Ok(removed)
     }
 }

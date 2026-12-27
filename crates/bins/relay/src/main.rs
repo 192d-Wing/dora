@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 mod bindings;
 #[cfg(target_os = "linux")]
+mod filter;
+#[cfg(target_os = "linux")]
 mod run;
 
 #[cfg(target_os = "linux")]
