@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
 ### Added
 
 - `dora-relay` also relays DHCPv6, for clients and for prefix delegation, alone or beside
@@ -114,8 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `CAP_NET_ADMIN` once more. The filters go off with it, unless they are set to `true`. If
     you remove all of `prefix_delegation` or stop using the relay agent, remove the routes
     yourself: `ip -6 route flush table 254 proto 87`.
-  - It was tested only with Linux 7, by hand only on aarch64, not with VRFs and not in the
-    container image.
+  - It was tested only with Linux 7, by hand and in the container image only on aarch64, and
+    not with VRFs.
 - `dora-relay` can filter the IPv6 packets that its host forwards from links with
   `prefix_delegation`, by the prefixes it remembers. Both filters are off by default,
   but on with `routes`, and are set in the general `prefix_delegation` section. See
@@ -133,7 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     relay agent doesn't start**, and relays no DHCP at all. Add the capability to both lines
     of the systemd unit, or start the container with `--cap-add=NET_ADMIN` as well. The image
     is built with `nft`. Without a filter, `nft` isn't needed. They were tested only with
-    Linux 7 and nft 1.1.6, by hand only on aarch64, and not in the image.
+    Linux 7 and nft 1.1.6, and with nft 1.1.5 in the image; by hand and in the image only on
+    aarch64.
   - **`ingress_filter` can block clients that did nothing wrong:** all that are using a
     prefix when you first switch it on, until they renew; prefixes outside `allowed` or
     above a limit; and networks behind another router on the link. Let the relay agent
@@ -193,7 +196,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     [docs/docker.md](docs/docker.md#the-relay-agent-image). Three of them are only for
     giving up root. If that fails, the container stops with an error.
   - systemd: build the binary and install it with the service file, as the comments in it
-    say. There is no ready-made binary, deb or rpm.
+    say. There is no ready-made binary, deb or rpm. With several hundred client interfaces
+    or more, its memory limit has to be raised; its comments say when and to what.
   - If an interface or address in the config is missing, the relay agent exits. The service
     tries again every 5 seconds; a container needs a restart policy. A mistake in the
     config looks the same, so try it with `--check` first.
@@ -231,13 +235,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   given out since then are lost. See [docs/embedded.md](docs/embedded.md).
 - **PostgreSQL:** back up the database. The migration `20261227120000` replaces two
   indexes and changes no leases. While it runs, dora can't read or write leases. That
-  took less than a second in a test with 200,000 addresses for each protocol; clients
-  that get no answer in that time ask again.
+  took less than a second in a test with 200,000 addresses for each protocol, and takes
+  longer the more there are; clients that get no answer in that time ask again.
+- **Order:** the migration comes before the new servers. With the Helm chart,
+  `helm upgrade` is enough: every new pod applies it before it starts. Otherwise run
+  `dora-migrate` of 0.15.0 first, then replace the servers.
 - Servers of 0.14.0 that are already running go on working after the migration. Until
   they are replaced, they choose addresses as before.
 - **Rollback:** new pods of an earlier version don't start on the upgraded database. Undo
   the migration first, as described in
   [deploy/README.md](deploy/README.md#rolling-back).
+- If you ever restore a PostgreSQL backup, run `ANALYZE` afterwards. Without statistics,
+  finding an address is slower.
 - Nothing changes in the management API or the servers' config.
 - `dora-relay` accepts the same DHCPv4 configs as before, and relays DHCPv4 as before.
   Without `v6` in the config it needs neither port 547 nor IPv6.
@@ -966,7 +975,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/192d-Wing/dora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/192d-Wing/dora/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/192d-Wing/dora/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/192d-Wing/dora/compare/v0.13.0...v0.13.1

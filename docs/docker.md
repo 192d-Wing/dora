@@ -74,7 +74,7 @@ workflow they were built from. To check it:
 gh attestation verify oci://ghcr.io/192d-wing/usg-dora-v4:<version> --repo 192d-Wing/dora
 ```
 
-This works for 0.9.0 and later, and for `usg-dora-relay` from its first release on.
+This works for 0.9.0 and later, and for `usg-dora-relay` from 0.15.0 on.
 
 ## The embedded image
 
@@ -104,8 +104,7 @@ The data dir must be on persistent storage: it *is* the lease database. See
 ## The relay agent image
 
 `usg-dora-relay` has nothing to do with the servers: no database, no data dir, and a config
-of its own. It is published from the first release after 0.14.0 on. Before that, build it as
-shown above.
+of its own. It is published from 0.15.0 on.
 
 First [write the config](./relay.md#write-the-config) to `/etc/dora-relay/relay.yaml` on the
 host. Check it:
@@ -148,7 +147,7 @@ are the same for `podman`, as root.
   them: use the options of the start command and `--cap-add=NET_ADMIN` for that too, with `--rm` in
   place of `-d`, `--name` and `--restart`. Otherwise leave it out, and don't use `--privileged`:
   the relay agent keeps this right even without routes and filters. The image has `nft` for the
-  filters, but neither these nor the routes were tried in it yet.
+  filters. These and the routes were tried in it on aarch64 only, with nft 1.1.5.
 - **The user id of `dhcpd`** is set when the image is built, and can also belong to a service
   of the host. With `--net=host` such a service, if it has `CAP_NET_BIND_SERVICE`, could join
   [port 547](./relay.md#port-547) at the start. If that matters, choose another user with
@@ -199,6 +198,8 @@ docker exec --user dhcpd dora-relay dora-service bindings list
 - **Without the volume** the start fails with a read-only root, and otherwise the bindings are
   lost with the container. With [routes](./relay.md#routes-for-delegated-prefixes), the next start
   then removes all of them until the clients renew.
+- **With Podman on a Mac**, `podman restart` without `-t` killed the relay agent at once in a test,
+  which can lose changes of about the last second. `podman restart -t 10` didn't.
 - **For routes or filters**, add `--cap-add=NET_ADMIN`. With `--net=host` they are those of the
   host, and stay when the container stops.
 

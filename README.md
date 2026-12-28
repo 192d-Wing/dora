@@ -289,7 +289,7 @@ Some only in part, see [docs/rfc_compliance.md](./docs/rfc_compliance.md).
 
 These are results of `perfdhcp` 2.2.0 with new clients, each doing a full four-message exchange. Servers, PostgreSQL 16 with default settings and `perfdhcp` shared the 6 virtual CPUs of one virtual machine on an Apple M2 Max, with one large range per protocol. **They compare two versions and are not capacity figures**: measure on your own hardware.
 
-| Server | Live leases at the start | Offered per second | Completed per second, 0.14.0 | Completed per second, after 0.14.0 |
+| Server | Live leases at the start | Offered per second | Completed per second, 0.14.0 | Completed per second, 0.15.0 |
 | --- | --- | --- | --- | --- |
 | `dora-v4` | 200,000 | 500 | 52 | 500 |
 | `dora-v4` | 200,000 | 2000 | not measured | 2000 |

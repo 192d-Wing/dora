@@ -638,7 +638,7 @@ Back up the database first. For `dora-embedded` see also
 - **Choice of address.** 0.9.0 gave a client the lowest address of a range that had
   expired or was its own. Now a client whose lease has expired gets its own address
   again, if it is still free, and others get released addresses first, then the one that
-  expired first. This applies to DHCPv4 and to DHCPv6 addresses. It came after 0.14.0.
+  expired first. This applies to DHCPv4 and to DHCPv6 addresses. It came with 0.15.0.
 
 ### While 0.9.0 and the new version run side by side
 

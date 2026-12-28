@@ -123,7 +123,7 @@ needs the backup taken before the upgrade.
 | --- | --- |
 | 1 | 0.8.0 |
 | 2 | 0.9.0 |
-| 3 | the first release after 0.14.0 |
+| 3 | 0.15.0 |
 
 **The upgrade to version 3 is one-way.** It adds an index of the addresses by expiry,
 built from the stored leases at the first start. 0.14.0 and older can't open the file

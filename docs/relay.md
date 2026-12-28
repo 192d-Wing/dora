@@ -1618,9 +1618,9 @@ over a restart of the relay agent. A disk that hangs was only simulated, by dela
 the process. If a real one hangs, the process may not end when it is stopped, until the disk
 answers. Not tried: other DHCP servers, real routers as clients, a host that suspends, and x86_64.
 
-The filters for delegated prefixes were tested on aarch64 only, with Linux 7.2 and nft 1.1.6, and
-with packets that the kernel forwarded between virtual Ethernet links, a `tun` tunnel and a bridge.
-Test programs were server and clients.
+The filters for delegated prefixes were tested on aarch64 only, with Linux 7.2 and nft 1.1.6, and in
+the container image with nft 1.1.5. The kernel forwarded packets between virtual Ethernet links, a
+`tun` tunnel and a bridge. Test programs were server and clients.
 
 - Prefixes were delegated, renewed, released, moved and expired, and interfaces went away and came
   back, with up to 16384 bindings and 1024 interfaces.
@@ -1633,17 +1633,16 @@ Packets that aren't permitted passed only in the cases that
 [are named there](#filters-for-delegated-prefixes). Not tried: the boot of a host, with the order of
 its services; older kernels and versions of nft; whether the kernel loads its modules for nftables
 by itself, since they were loaded; VRFs, bonds, VLAN interfaces and flow tables; how much the
-filters slow down forwarding; the container image with `nft` in it; dora's or other DHCP servers
-together with the filters; and x86_64.
+filters slow down forwarding; dora's or other DHCP servers together with the filters; and x86_64.
 
 The routes for delegated prefixes were tested on aarch64 only, with Linux 7.2. Test programs were
 server and clients. Routes were installed, renewed, moved and removed, by Release, by their lifetime
 and by `clear`; the relay agent was stopped and killed; links went down and came back; other
 programs added, replaced and deleted routes; and there were up to 16384 of ours and 60000 of others.
 The route for each pool and the steps for clients that already have prefixes were tried too. The
-rules of the example service were tried without systemd. Not tried: VRFs, a clock that is set while there are routes, routing daemons, a
-kernel that doesn't answer, older kernels, dora's or other DHCP servers together with the routes, the
-container image with them, and x86_64.
+rules of the example service were tried without systemd, and the routes also in the container image.
+Not tried: VRFs, a clock that is set while there are routes, routing daemons, a kernel that doesn't
+answer, older kernels, dora's or other DHCP servers together with the routes, and x86_64.
 
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you
@@ -1658,11 +1657,11 @@ The two ways to run it were tried less, and only on aarch64:
   SIGKILL. With `CAP_NET_ADMIN` in both lines, the filters worked too, and the table outlasted a
   stop and SIGKILL. `nft` came from the test host, not from a package. Not
   tried: the boot of a host, and x86_64.
-- **The container:** the entrypoint ran with Podman, in other base images than that of the
-  published image. The relay agent relayed both protocols under this entrypoint in network
-  namespaces, not in a container. Not tried: the published image itself, a volume for
-  [delegated prefixes](./docker.md#delegated-prefixes), Docker, `--net=host`, `--restart`, also
-  at the boot of a host, and SELinux.
+- **The container:** the published image ran with rootless Podman, in the network of another
+  container. It relayed both protocols, and kept
+  [delegated prefixes](./docker.md#delegated-prefixes) on a volume. Filters and routes worked with
+  `CAP_NET_ADMIN`, and nothing else needed it. Not tried: Docker, Podman as root, `--net=host`,
+  `--restart`, also at the boot of a host, and SELinux.
 
 The requirements of the RFCs, one by one, and all deviations are in
 [rfc_compliance.md](./rfc_compliance.md#relay-agent-dora-relay).
