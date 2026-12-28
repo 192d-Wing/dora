@@ -75,7 +75,7 @@ fn wait_for_routes(expected: &[(&str, &str, &str)]) {
     };
     let mut expected: Vec<_> = expected
         .iter()
-        .map(|(prefix, hop, dev)| [prefix, hop, dev].map(|s| s.to_string()))
+        .map(|&(prefix, hop, dev)| [prefix, hop, dev].map(str::to_owned))
         .collect();
     expected.sort();
     assert!(eventually(|| there() == expected), "{:?}", routes());
