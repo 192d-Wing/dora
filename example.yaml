@@ -48,6 +48,21 @@ v4:
     #     - 10.0.0.1/32
     #     - 10.1.0.0/24
     #
+    # (default: none) The requesters that may choose the network of a request with the
+    # subnet selection option (option 118, RFC 3011), as subnets that `giaddr` must be in.
+    # A requester asks for addresses on behalf of others and puts its own address in
+    # `giaddr`: a remote access server, for example, or a test tool such as `perfdhcp`.
+    # The option of anyone else is ignored and not returned.
+    #
+    # Never list a relay agent that ordinary clients are behind: the option of a client
+    # passes through it, and would count.
+    #
+    # This is a filter and no authentication, because the sender can choose `giaddr`
+    # freely. If `allowed_relays` is set, a requester has to be in both lists.
+    #
+    # subnet_selection_from:
+    #     - 192.0.2.10/32
+    #
     # (default off) The DHCP flood attack protection enables the DHCP device to detect DHCP
     # flood attacks according to the DHCP packet rate threshold on a per-MAC basis.
     # By default this section is not enabled.

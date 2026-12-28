@@ -6,6 +6,7 @@
             "secs": 5
         },
         "cache_threshold": 25,
+        "subnet_selection_from": ["192.0.2.1/32"],
         "networks": {
             "192.168.1.100/30": {
                 "probation_period": 86400,

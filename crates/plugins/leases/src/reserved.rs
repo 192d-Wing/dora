@@ -11,7 +11,7 @@ use config::{
     wire::v4::Condition,
 };
 use dora_core::{
-    dhcproto::v4::{DhcpOption, Message, MessageType, OptionCode},
+    dhcproto::v4::{DhcpOption, Message, OptionCode},
     prelude::*,
     tracing::warn,
 };
@@ -182,15 +182,14 @@ where
         classes: Option<Vec<String>>,
     ) -> Result<Action> {
         let ip = client.res.ip();
-        let requested = match ctx.request_state() {
-            RequestState::Selecting { requested: ip }
-            | RequestState::InitReboot { requested: ip }
-            | RequestState::Renewing { ciaddr: ip }
-            | RequestState::Rebinding { ciaddr: ip } => Some(ip),
-            RequestState::Unknown => ctx.requested_ip(),
-        };
+        let requested = ctx.request_state().address();
         let current = self.ip_mgr.get(ip.into()).await?;
         if requested == Some(ip) {
+            if self.extends_only(ctx, network)? {
+                return self
+                    .extend_reserved(ctx, client, network, classes.as_deref(), current.as_ref())
+                    .await;
+            }
             if self
                 .claim_reserved(ctx, client, network, Grant::Lease, current.as_ref())
                 .await?
@@ -206,10 +205,42 @@ where
                 .request(ctx, &client.ids.client_id, network, classes)
                 .await;
         }
-        debug!(?requested, reserved = ?ip, "client can't have this address -> NAK");
-        ctx.update_resp_msg(MessageType::Nak)
-            .context("failed to set msg type")?;
-        Ok(Action::Respond)
+        debug!(?requested, reserved = ?ip, "client has a reservation");
+        self.nak(ctx, network, "client can't have this address")
+    }
+
+    /// Extend the client's own entry for the reserved address, last seen in storage as
+    /// `current`, for a renewal that can't create one, see [`Leases::extends_only`].
+    async fn extend_reserved(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        client: &ReservedClient<'_>,
+        network: &Network,
+        classes: Option<&[String]>,
+        current: Option<&State>,
+    ) -> Result<Action> {
+        let ip = client.res.ip();
+        let Some(id) = current.and_then(|state| client.ids.held_as(state.as_ref())) else {
+            debug!(?ip, "client has no lease of its reserved address to extend");
+            return Ok(Action::NoResponse);
+        };
+        let (lease, ..) = client
+            .res
+            .lease()
+            .determine_lease(ctx.requested_lease_time());
+        let expires_at = client.expires_at(Grant::Lease, lease);
+        // only if it is still running and still this client's
+        let renewed = self
+            .ip_mgr
+            .renew_as(ip.into(), id, expires_at, &client.key)
+            .await
+            .context("failed to extend the lease of a reserved address")?;
+        if renewed.is_none() {
+            debug!(?ip, "lease of the reserved address has ended");
+            return Ok(Action::NoResponse);
+        }
+        self.grant_reserved(ctx, client, network, classes, Grant::Lease)
+            .await
     }
 
     /// Extend the lease of a client whose reservation matches on option 82 but
@@ -403,7 +434,7 @@ where
 #[cfg(test)]
 mod tests {
     use config::reservations::{ResMatch, RuntimeReservation};
-    use dora_core::dhcproto::v4::{self, fqdn};
+    use dora_core::dhcproto::v4::{self, MessageType, fqdn};
     use ip_manager::testing::{TestStore, new_test_store};
     use message_type::{MsgType, util::blank_ctx};
     use tracing_test::traced_test;
@@ -2343,6 +2374,1012 @@ v4:
         assert!(ack.opts().has_msg_type(T::Ack));
         assert!(ack.opts().get(OptionCode::DomainNameServer).is_some());
         assert_eq!(server.state(RESERVED).await, None);
+        Ok(())
+    }
+
+    /// `YAML` has 192.168.0.0/24, which is not on the link of the interface that the
+    /// tests receive on, the loopback interface. 127.0.0.0/24 is.
+    fn with_networks(authoritative: bool, key: &str) -> String {
+        let network = |net: &str, probation: u32| {
+            format!(
+                "        {net}.0/24:
+            authoritative: {authoritative}
+            probation_period: {probation}
+            ranges:
+                - {{ start: {net}.100, end: {net}.150, config: {{ lease_time: {{ default: 3600 }} }}, options: {{ values: {{}} }} }}
+"
+            )
+        };
+        let others = [network("192.168.1", 100_000), network("127.0.0", 1_000)].concat();
+        YAML.replacen("v4:\n", &format!("v4:\n    {key}\n"), 1)
+            .replacen(
+                "            server_id:",
+                &format!("            authoritative: {authoritative}\n            server_id:"),
+                1,
+            )
+            .replacen("    networks:\n", &format!("    networks:\n{others}"), 1)
+    }
+
+    const RELAY: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 1);
+    const POOL: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 110);
+    const NEXT_POOL: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 110);
+    const ON_LINK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 110);
+
+    fn subnet_selection(ip: [u8; 4]) -> DhcpOption {
+        DhcpOption::SubnetSelection(ip.into())
+    }
+
+    fn server_id() -> DhcpOption {
+        DhcpOption::ServerIdentifier(RELAY)
+    }
+
+    impl Server {
+        /// The answer to a message from the relay agent at `giaddr`, or directly from
+        /// the client if that is unspecified.
+        async fn send_from(
+            &self,
+            giaddr: Ipv4Addr,
+            client: Client,
+            msg_type: T,
+            edit: impl FnOnce(&mut Message),
+        ) -> Option<Message> {
+            self.send(client, Some(msg_type), |msg| {
+                msg.set_giaddr(giaddr);
+                edit(msg);
+            })
+            .await
+        }
+
+        /// The answer to a renewal of `ip` that goes past the relay agent.
+        async fn renewing_directly(
+            &self,
+            client: Client,
+            ip: Ipv4Addr,
+            edit: impl FnOnce(&mut Message),
+        ) -> Option<Message> {
+            self.send_from(Ipv4Addr::UNSPECIFIED, client, T::Request, |msg| {
+                msg.set_ciaddr(ip);
+                edit(msg);
+            })
+            .await
+        }
+
+        /// The answer to a renewal of `ip` that the relay agent forwards.
+        async fn renewing_relayed(&self, client: Client, ip: Ipv4Addr) -> Option<Message> {
+            self.send_from(RELAY, client, T::Request, |msg| {
+                msg.set_ciaddr(ip);
+            })
+            .await
+        }
+
+        async fn entries(&self) -> Vec<State> {
+            self.leases.ip_mgr.select_all().await.unwrap()
+        }
+    }
+
+    /// A client that renews from another link
+    struct Routed {
+        client: Client,
+        ip: Ipv4Addr,
+        /// what it adds to a renewal
+        edit: fn(&mut Message),
+    }
+
+    /// A message with `ciaddr` as a renewal, first as it should be. Some clients add the
+    /// server identifier or the requested address, which they must not (RFC 2131
+    /// §4.3.2).
+    const RENEWALS: [fn(&mut Message); 4] = [
+        |_| {},
+        |msg| {
+            msg.opts_mut().insert(server_id());
+        },
+        |msg| {
+            let ip = msg.ciaddr();
+            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+        },
+        |msg| {
+            let ip = msg.ciaddr();
+            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+            msg.opts_mut().insert(server_id());
+        },
+    ];
+
+    /// From the pool, and with each kind of reservation
+    fn routed_clients() -> [Routed; 5] {
+        let routed = |client, ip, edit| Routed { client, ip, edit };
+        let by_id = Client(3, Some(&[0, 0xaa, 0xbb, 0xcc]));
+        [
+            routed(Client(9, None), POOL, |_| {}),
+            routed(Client(1, Some(b"\0os")), RESERVED, |_| {}),
+            routed(by_id, BY_CLIENT_ID, |_| {}),
+            routed(Client(5, None), BY_PORT, |msg| relayed(msg, PORT_7)),
+            // most relay agents don't see it, so it lacks option 82
+            routed(Client(5, None), BY_PORT, |_| {}),
+        ]
+    }
+
+    /// A renewal goes to the server directly (RFC 2131 §4.4.5), through routers if the
+    /// client is on another link. It extends the client's lease, also from the renew
+    /// cache and after a restart, whether or not the server is authoritative.
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_renewal_extends_the_lease() -> Result<()> {
+        for authoritative in [true, false] {
+            let yaml = with_networks(authoritative, "");
+            for Routed { client, ip, edit } in routed_clients() {
+                let what = format!("{ip} {authoritative}");
+                let store = new_test_store().await?;
+                let reservations = RuntimeReservations::new();
+                let server = Server::new(&yaml, store.clone(), &reservations)?;
+                let offer = server
+                    .send_from(RELAY, client, T::Discover, |msg| {
+                        relayed(msg, if ip == BY_PORT { PORT_7 } else { b"port 1" });
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                    })
+                    .await;
+                assert_eq!(offer.expect(&what).yiaddr(), ip, "{what}");
+                let ack = server
+                    .send_from(RELAY, client, T::Request, |msg| {
+                        relayed(msg, if ip == BY_PORT { PORT_7 } else { b"port 1" });
+                        msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                        msg.opts_mut().insert(server_id());
+                    })
+                    .await;
+                assert!(acked(&ack, ip), "{what}");
+                let owner = server.leased_to(ip).await;
+                assert!(acked(&server.renewing_directly(client, ip, edit).await, ip));
+
+                for (form, renewal) in RENEWALS.into_iter().enumerate() {
+                    let soon = SystemTime::now() + Duration::from_secs(60);
+                    server.end_lease(ip, soon).await;
+                    let restarted = Server::new(&yaml, store.clone(), &reservations)?;
+                    let ack = restarted
+                        .renewing_directly(client, ip, |msg| {
+                            edit(msg);
+                            renewal(msg);
+                        })
+                        .await;
+                    assert!(acked(&ack, ip), "{what} {form}");
+                    let end = restarted.expires_at(ip).await;
+                    assert!(end > SystemTime::now() + HOUR / 2, "{what}");
+                    assert_eq!(restarted.leased_to(ip).await, owner, "{what}");
+                }
+                assert_eq!(server.entries().await.len(), 1, "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Without a lease to extend, a renewal from another link gets no answer and
+    /// changes nothing. The client broadcasts at its rebinding time, and through the
+    /// relay agent it is served.
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_renewal_creates_no_lease() -> Result<()> {
+        let (later, ended) = (SystemTime::now() + HOUR, SystemTime::now() - HOUR);
+        for authoritative in [true, false] {
+            let yaml = with_networks(authoritative, "");
+            for Routed { client, ip, edit } in routed_clients() {
+                let store = new_test_store().await?;
+                let server = Server::new(&yaml, store.clone(), &RuntimeReservations::new())?;
+                let own = client.1.map_or_else(|| mac(client.0), <[u8]>::to_vec);
+                let other: &[u8] = b"\0other";
+                for entry in [
+                    None,
+                    Some((&own[..], ended, IpState::Lease)),
+                    Some((other, later, IpState::Lease)),
+                    Some((other, ended, IpState::Lease)),
+                    Some((&[], later, IpState::Probate)),
+                ] {
+                    store.delete(ip.into()).await?;
+                    if let Some((id, expires_at, state)) = entry {
+                        let subnet = Ipv4Addr::new(192, 168, 0, 0).into();
+                        store
+                            .insert(ip.into(), subnet, id, expires_at, Some(state))
+                            .await?;
+                    }
+                    let before = server.entries().await;
+                    for (form, renewal) in RENEWALS.into_iter().enumerate() {
+                        let answer = server
+                            .renewing_directly(client, ip, |msg| {
+                                edit(msg);
+                                renewal(msg);
+                            })
+                            .await;
+                        let what = format!("{ip} {authoritative} {entry:?} {form}");
+                        assert!(answer.is_none(), "{what}: {answer:?}");
+                        assert_eq!(server.entries().await, before, "{what}");
+                    }
+                }
+            }
+        }
+
+        // through the relay agent the lease comes back
+        let server = Server::new(
+            &with_networks(true, ""),
+            new_test_store().await?,
+            &RuntimeReservations::new(),
+        )?;
+        for (client, ip) in [(Client(9, None), POOL), (Client(1, None), RESERVED)] {
+            assert!(server.renewing_directly(client, ip, |_| {}).await.is_none());
+            assert!(acked(&server.renewing_relayed(client, ip).await, ip));
+            let ack = server.renewing_directly(client, ip, |_| {}).await;
+            assert!(acked(&ack, ip));
+        }
+        Ok(())
+    }
+
+    /// A client with a reservation that has another address by now is moved when it
+    /// broadcasts: a NAK would not reach it on another link.
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_renewal_of_another_address_than_the_reserved_one() -> Result<()> {
+        let reservations = RuntimeReservations::new();
+        let store = new_test_store().await?;
+        let server = Server::new(&with_networks(true, ""), store, &reservations)?;
+        let client = Client(9, None);
+        assert!(acked(&server.renewing_relayed(client, POOL).await, POOL));
+        let before = server.entries().await;
+        reservations.load([reservation("02:00:00:00:00:09", OUTSIDE)]);
+        let answer = server.renewing_directly(client, POOL, |_| {}).await;
+        assert!(answer.is_none());
+        assert_eq!(server.entries().await, before);
+        assert!(naked(&server.renewing_relayed(client, POOL).await));
+        Ok(())
+    }
+
+    /// The lease of an address that isn't reserved any more is extended as well, and
+    /// moves to the client identifier. Without one there is nothing to move.
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_renewal_after_the_reservation_was_removed() -> Result<()> {
+        const ID: &[u8] = b"\0os";
+        let store = new_test_store().await?;
+        let server = Server::new(
+            &with_networks(true, ""),
+            store.clone(),
+            &RuntimeReservations::new(),
+        )?;
+        let client = Client(9, Some(ID));
+        for (left, extended) in [
+            (Some(HOUR), true),
+            (Some(Duration::ZERO), false),
+            (None, false),
+        ] {
+            store.delete(POOL.into()).await?;
+            if let Some(left) = left {
+                let end = SystemTime::now() + left - Duration::from_secs(5);
+                let subnet = Ipv4Addr::new(192, 168, 0, 0).into();
+                store
+                    .insert(POOL.into(), subnet, &key(9), end, Some(IpState::Lease))
+                    .await?;
+            }
+            let before = server.entries().await;
+            let answer = server.renewing_directly(client, POOL, |_| {}).await;
+            assert_eq!(acked(&answer, POOL), extended, "{left:?}");
+            if extended {
+                assert_eq!(server.leased_to(POOL).await.as_deref(), Some(ID));
+            } else {
+                assert!(answer.is_none(), "{left:?}");
+                assert_eq!(server.entries().await, before, "{left:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// On the link of the server, and through a relay agent, an authoritative server
+    /// gives a client its lease back.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_without_an_entry_on_a_known_link() -> Result<()> {
+        for authoritative in [true, false] {
+            let server = Server::new(
+                &with_networks(authoritative, ""),
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )?;
+            let client = Client(9, None);
+            let ack = server.renewing_directly(client, ON_LINK, |_| {}).await;
+            assert_eq!(acked(&ack, ON_LINK), authoritative);
+            let ack = server.renewing_relayed(client, POOL).await;
+            assert_eq!(acked(&ack, POOL), authoritative);
+        }
+        Ok(())
+    }
+
+    /// A client whose address isn't in the network of the relay agent gets a NAK, also
+    /// with a reservation there. With option 118 of a requester that isn't listed
+    /// there is none, so that its lease lasts until it ends.
+    #[tokio::test]
+    #[traced_test]
+    async fn relayed_renewal_on_the_wrong_network() -> Result<()> {
+        let server = Server::new(
+            &with_networks(true, ""),
+            new_test_store().await?,
+            &RuntimeReservations::new(),
+        )?;
+        for client in [Client(9, None), Client(1, None)] {
+            for init_reboot in [false, true] {
+                for selection in [false, true] {
+                    let answer = server
+                        .send_from(RELAY, client, T::Request, |msg| {
+                            if init_reboot {
+                                let opts = msg.opts_mut();
+                                opts.insert(DhcpOption::RequestedIpAddress(NEXT_POOL));
+                            } else {
+                                msg.set_ciaddr(NEXT_POOL);
+                            }
+                            if selection {
+                                msg.opts_mut().insert(subnet_selection([192, 168, 1, 0]));
+                            }
+                        })
+                        .await;
+                    assert_eq!(naked(&answer), !selection, "{init_reboot} {selection}");
+                    assert_eq!(answer.is_none(), selection, "{init_reboot} {selection}");
+                }
+            }
+        }
+        assert!(server.entries().await.is_empty());
+        Ok(())
+    }
+
+    /// A requester in `subnet_selection_from` gets an address of the network in option
+    /// 118, and the option back in every answer. For any other the network is that of
+    /// `giaddr`, and the option isn't returned (RFC 3011 §2).
+    #[tokio::test]
+    #[traced_test]
+    async fn subnet_selection_of_a_requester() -> Result<()> {
+        let selection = || subnet_selection([192, 168, 1, 0]);
+        for (key, listed) in [
+            ("", false),
+            ("subnet_selection_from: [192.168.0.2/32]", false),
+            ("subnet_selection_from: [192.168.0.1/32]", true),
+        ] {
+            let server = Server::new(
+                &with_networks(true, key),
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )?;
+            let client = Client(9, None);
+            let returned = |answer: &Option<Message>| {
+                let opts = answer.as_ref().expect("an answer").opts();
+                opts.get(OptionCode::SubnetSelection).cloned()
+            };
+            let expected = listed.then(selection);
+            let offer = server
+                .send_from(RELAY, client, T::Discover, |msg| {
+                    msg.opts_mut().insert(selection());
+                })
+                .await;
+            assert_eq!(returned(&offer), expected, "{key}");
+            let ip = offer.unwrap().yiaddr();
+            assert_eq!(ip.octets()[..3], [192, 168, u8::from(listed)], "{key}");
+            let ack = server
+                .send_from(RELAY, client, T::Request, |msg| {
+                    let opts = msg.opts_mut();
+                    opts.insert(selection());
+                    opts.insert(DhcpOption::RequestedIpAddress(ip));
+                    opts.insert(server_id());
+                })
+                .await;
+            assert!(acked(&ack, ip), "{key}");
+            assert_eq!(returned(&ack), expected, "{key}");
+            assert_eq!(server.entries().await.len(), 1, "{key}");
+
+            // a NAK has the option as well
+            if listed {
+                let nak = server
+                    .send_from(RELAY, client, T::Request, |msg| {
+                        msg.set_ciaddr(POOL);
+                        msg.opts_mut().insert(selection());
+                    })
+                    .await;
+                assert!(naked(&nak));
+                assert_eq!(returned(&nak), expected);
+                // no such network: no answer, and no other network instead
+                let answer = server
+                    .send_from(RELAY, client, T::Discover, |msg| {
+                        msg.opts_mut().insert(subnet_selection([172, 16, 0, 0]));
+                    })
+                    .await;
+                assert!(answer.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    /// Without a relay agent, a client is served from the network of the interface
+    /// (RFC 2131 §4.3.1), whatever else its message has. A switch may have added
+    /// option 82 (RFC 3046 §2.1): it is returned, and reservations match on it.
+    #[tokio::test]
+    #[traced_test]
+    async fn network_of_the_interface() -> Result<()> {
+        use v4::relay::{RelayAgentInformation, RelayInfo};
+        let direct = Ipv4Addr::UNSPECIFIED;
+        let reservations = RuntimeReservations::new();
+        let by_port = Ipv4Addr::new(127, 0, 0, 200);
+        reservations.load([port_reservation(b"port 1", by_port)]);
+        let server = Server::new(
+            &with_networks(true, "subnet_selection_from: [192.168.0.0/16]"),
+            new_test_store().await?,
+            &reservations,
+        )?;
+        let mut link = RelayAgentInformation::default();
+        link.insert(RelayInfo::LinkSelection([192, 168, 1, 0].into()));
+        let link = DhcpOption::RelayAgentInformation(link);
+        let edits: [&dyn Fn(&mut Message); 4] = [
+            &|_| {},
+            &|msg| {
+                msg.set_ciaddr(POOL);
+            },
+            &|msg| {
+                msg.opts_mut().insert(subnet_selection([192, 168, 1, 0]));
+            },
+            &|msg| {
+                msg.opts_mut().insert(link.clone());
+            },
+        ];
+        for (edit, bootp_answered) in edits.into_iter().zip([true, false, true, true]) {
+            let offer = server
+                .send_from(direct, Client(9, None), T::Discover, edit)
+                .await
+                .expect("an offer");
+            assert_eq!(offer.yiaddr().octets()[..3], [127, 0, 0]);
+            assert!(!offer.opts().contains(OptionCode::SubnetSelection));
+            let bootp = server
+                .send(Client(8, None), None, |msg| {
+                    msg.set_giaddr(direct);
+                    edit(msg);
+                })
+                .await;
+            assert_eq!(bootp.is_some(), bootp_answered);
+            if let Some(reply) = bootp {
+                assert_eq!(reply.yiaddr().octets()[..3], [127, 0, 0]);
+            }
+        }
+
+        let offer = server
+            .send_from(direct, Client(7, None), T::Discover, |msg| {
+                relayed(msg, b"port 1");
+            })
+            .await
+            .expect("an offer");
+        assert_eq!(offer.yiaddr(), by_port);
+        assert!(offer.opts().contains(OptionCode::RelayAgentInformation));
+        Ok(())
+    }
+
+    /// A declined address is on probation for as long as the network of the interface
+    /// says, if no relay agent forwarded the message. `ciaddr` is 0 in a DECLINE (RFC
+    /// 2131 §4.4.1, table 5), so it isn't looked at.
+    #[tokio::test]
+    #[traced_test]
+    async fn decline_uses_the_network_of_the_interface() -> Result<()> {
+        let client = Client(9, None);
+        for ciaddr in [Ipv4Addr::UNSPECIFIED, NEXT_POOL] {
+            let server = Server::new(
+                &with_networks(true, ""),
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )?;
+            let ack = server.renewing_directly(client, ON_LINK, |_| {}).await;
+            assert!(acked(&ack, ON_LINK));
+            server
+                .send_from(Ipv4Addr::UNSPECIFIED, client, T::Decline, |msg| {
+                    msg.set_ciaddr(ciaddr);
+                    msg.opts_mut()
+                        .insert(DhcpOption::RequestedIpAddress(ON_LINK));
+                })
+                .await;
+            let state = server.state(ON_LINK).await;
+            let Some(State::Probated(info)) = state else {
+                panic!("{state:?}");
+            };
+            let left = info.expires_at().duration_since(SystemTime::now())?;
+            assert!(left <= Duration::from_secs(1_000), "{left:?}");
+            assert!(left > Duration::from_secs(900), "{left:?}");
+        }
+        Ok(())
+    }
+
+    impl Server {
+        /// A server with the networks of `with_networks` and an empty storage
+        async fn with_networks() -> Result<Self> {
+            Self::new(
+                &with_networks(true, ""),
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )
+        }
+
+        /// Whether `client` has the only entry, for `ip`, which lasts about an hour or more.
+        async fn has_only(&self, client: Client, ip: Ipv4Addr) -> bool {
+            self.entries().await.len() == 1
+                && self.leased_to(ip).await == Some(mac(client.0))
+                && self.expires_at(ip).await > SystemTime::now() + HOUR / 2
+        }
+    }
+
+    /// The renew cache remembers a lease that ended in storage since: released, given to
+    /// another client, or deleted. A renewal from another link doesn't bring it back.
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_renewal_of_a_cached_lease_that_ended() -> Result<()> {
+        let client = Client(9, None);
+        for new_owner in [None, Some(&b"\0other"[..])] {
+            for released in [false, true] {
+                let store = new_test_store().await?;
+                let yaml = with_networks(true, "");
+                let server = Server::new(&yaml, store.clone(), &RuntimeReservations::new())?;
+                assert!(acked(&server.renewing_relayed(client, POOL).await, POOL));
+                assert!(server.leases.cache_threshold(&mac(9), POOL).is_some());
+                if released {
+                    // by another server of the same database
+                    let id = mac(9);
+                    let released = server.leases.ip_mgr.release_ip(POOL.into(), &id);
+                    assert!(released.await?.is_some());
+                } else {
+                    store.delete(POOL.into()).await?;
+                }
+                if let Some(id) = new_owner {
+                    server.lease_to(id, POOL, SystemTime::now() + HOUR).await;
+                }
+                let before = server.entries().await;
+                for _ in 0..2 {
+                    let answer = server.renewing_directly(client, POOL, |_| {}).await;
+                    assert!(answer.is_none(), "{new_owner:?} {released}: {answer:?}");
+                    assert_eq!(server.entries().await, before, "{new_owner:?} {released}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An ordinary client may send option 118 too. It renews its lease with it as without
+    /// it: through its relay agent, from another link and on the server's link.
+    #[tokio::test]
+    #[traced_test]
+    async fn option_118_does_not_keep_a_client_from_renewing() -> Result<()> {
+        let client = Client(9, None);
+        for selected in [[192, 168, 1, 0], [172, 16, 0, 0], [0, 0, 0, 0]] {
+            for (giaddr, ip) in [
+                (RELAY, POOL),
+                (Ipv4Addr::UNSPECIFIED, POOL),
+                (Ipv4Addr::UNSPECIFIED, ON_LINK),
+            ] {
+                let what = format!("{selected:?} {giaddr} {ip}");
+                let server = Server::with_networks().await?;
+                let soon = SystemTime::now() + Duration::from_secs(60);
+                server.lease_to(&mac(9), ip, soon).await;
+                let answer = server
+                    .send_from(giaddr, client, T::Request, |msg| {
+                        msg.set_ciaddr(ip);
+                        msg.opts_mut().insert(subnet_selection(selected));
+                    })
+                    .await;
+                assert!(acked(&answer, ip), "{what}");
+                let opts = answer.as_ref().unwrap().opts();
+                assert!(!opts.contains(OptionCode::SubnetSelection), "{what}");
+                assert!(server.has_only(client, ip).await, "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The leases of a requester that isn't listed yet last until they end: whatever
+    /// DHCPREQUEST it sends, it gets no NAK, and nothing changes in storage. After it was
+    /// listed, it goes on renewing them.
+    #[tokio::test]
+    #[traced_test]
+    async fn requester_keeps_its_leases_until_it_is_listed() -> Result<()> {
+        let client = Client(9, None);
+        let store = new_test_store().await?;
+        let server = |key: &str| {
+            Server::new(
+                &with_networks(true, key),
+                store.clone(),
+                &RuntimeReservations::new(),
+            )
+        };
+        let listed = "subnet_selection_from: [192.168.0.1/32]";
+        let request = async |server: &Server, edit: fn(&mut Message)| {
+            server
+                .send_from(RELAY, client, T::Request, |msg| {
+                    msg.opts_mut().insert(subnet_selection([192, 168, 1, 0]));
+                    edit(msg);
+                })
+                .await
+        };
+        let renew: fn(&mut Message) = |msg| {
+            msg.set_ciaddr(NEXT_POOL);
+        };
+        let soon = SystemTime::now() + Duration::from_secs(60);
+        server(listed)?.lease_to(&mac(9), NEXT_POOL, soon).await;
+
+        let unlisted = server("")?;
+        let before = unlisted.entries().await;
+        let requests: [fn(&mut Message); 4] = [
+            renew,
+            // INIT-REBOOT
+            |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::RequestedIpAddress(NEXT_POOL));
+            },
+            // SELECTING
+            |msg| {
+                msg.opts_mut()
+                    .insert(DhcpOption::RequestedIpAddress(NEXT_POOL));
+                msg.opts_mut().insert(server_id());
+            },
+            |msg| {
+                msg.set_ciaddr(NEXT_POOL);
+                msg.opts_mut().insert(server_id());
+            },
+        ];
+        for (n, edit) in requests.into_iter().enumerate() {
+            let answer = request(&unlisted, edit).await;
+            assert!(answer.is_none(), "{n}: {answer:?}");
+            assert_eq!(unlisted.entries().await, before, "{n}");
+        }
+
+        let server = server(listed)?;
+        assert!(acked(&request(&server, renew).await, NEXT_POOL));
+        assert!(server.has_only(client, NEXT_POOL).await);
+        Ok(())
+    }
+
+    fn link_selection(ip: [u8; 4]) -> DhcpOption {
+        use v4::relay::{RelayAgentInformation, RelayInfo};
+        let mut info = RelayAgentInformation::default();
+        info.insert(RelayInfo::LinkSelection(ip.into()));
+        DhcpOption::RelayAgentInformation(info)
+    }
+
+    /// A client on the wrong network gets a NAK. There is none if option 118 was ignored
+    /// and names another network than the chosen one, whether that is configured here,
+    /// and authoritative, or not. With link selection the option never counts.
+    #[tokio::test]
+    #[traced_test]
+    async fn nak_with_an_ignored_option_118() -> Result<()> {
+        let direct = Ipv4Addr::UNSPECIFIED;
+        // the one of `NEXT_POOL`
+        let named = "        192.168.1.0/24:\n            authoritative: ";
+        let yaml = with_networks(true, "");
+        let not_authoritative = yaml.replacen(&format!("{named}true"), &format!("{named}false"), 1);
+        assert_ne!(yaml, not_authoritative);
+        for yaml in [yaml, not_authoritative] {
+            let store = new_test_store().await?;
+            let server = Server::new(&yaml, store, &RuntimeReservations::new())?;
+            for client in [Client(9, None), Client(1, None)] {
+                for (giaddr, link, init_reboot, chosen) in [
+                    (RELAY, true, true, [192, 168, 0, 0]),
+                    (RELAY, true, false, [192, 168, 0, 0]),
+                    (RELAY, false, true, [192, 168, 0, 0]),
+                    (RELAY, false, false, [192, 168, 0, 0]),
+                    // on the server's link. A renewal there is for the network of `ciaddr`.
+                    (direct, false, true, [127, 0, 0, 0]),
+                ] {
+                    for selection in [
+                        None,
+                        Some([192, 168, 0, 0]),
+                        Some([192, 168, 1, 0]),
+                        Some([127, 0, 0, 0]),
+                        // not configured
+                        Some([172, 16, 0, 0]),
+                    ] {
+                        for ip in [NEXT_POOL, Ipv4Addr::new(172, 16, 0, 5)] {
+                            let answer = server
+                                .send_from(giaddr, client, T::Request, |msg| {
+                                    if !init_reboot {
+                                        msg.set_ciaddr(ip);
+                                    }
+                                    let requested =
+                                        init_reboot.then_some(DhcpOption::RequestedIpAddress(ip));
+                                    let link = link.then(|| link_selection(chosen));
+                                    let selection = selection.map(subnet_selection);
+                                    for opt in [requested, link, selection].into_iter().flatten() {
+                                        msg.opts_mut().insert(opt);
+                                    }
+                                })
+                                .await;
+                            let silent = !link && selection.is_some_and(|named| named != chosen);
+                            let what = format!(
+                                "{} {giaddr} {link} {init_reboot} {ip} {selection:?}",
+                                client.0
+                            );
+                            assert_eq!(naked(&answer), !silent, "{what}");
+                            assert_eq!(answer.is_none(), silent, "{what}");
+                        }
+                    }
+                }
+            }
+            assert!(server.entries().await.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Link selection counts only with a relay agent. A client that names another network
+    /// by it without one gets no NAK, so that it keeps a lease it has there, and its
+    /// renewals extend that. Link selection comes before option 118 here too.
+    #[tokio::test]
+    #[traced_test]
+    async fn no_nak_if_link_selection_was_ignored() -> Result<()> {
+        const HERE: [u8; 4] = [127, 0, 0, 0];
+        const THERE: [u8; 4] = [192, 168, 1, 0];
+        const UNKNOWN: [u8; 4] = [172, 16, 0, 0];
+        let reservations = RuntimeReservations::new();
+        reservations.load([reservation(
+            "02:00:00:00:00:07",
+            Ipv4Addr::new(127, 0, 0, 200),
+        )]);
+        let init_reboot: fn(&mut Message, Ipv4Addr) = |msg, ip| {
+            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+        };
+        let selecting: fn(&mut Message, Ipv4Addr) = |msg, ip| {
+            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+            msg.opts_mut().insert(server_id());
+        };
+        let renewing: fn(&mut Message, Ipv4Addr) = |msg, ip| {
+            msg.set_ciaddr(ip);
+        };
+        let (pool, reserved) = (Client(9, None), Client(7, None));
+        for (link, selection, silent) in [
+            (THERE, None, true),
+            (UNKNOWN, None, true),
+            (HERE, None, false),
+            (THERE, Some(HERE), true),
+            (HERE, Some(THERE), false),
+        ] {
+            let store = new_test_store().await?;
+            let server = Server::new(&with_networks(true, ""), store, &reservations)?;
+            let send = async |client, form: fn(&mut Message, Ipv4Addr), ip| {
+                server
+                    .send_from(Ipv4Addr::UNSPECIFIED, client, T::Request, |msg| {
+                        form(msg, ip);
+                        msg.opts_mut().insert(link_selection(link));
+                        if let Some(selection) = selection {
+                            msg.opts_mut().insert(subnet_selection(selection));
+                        }
+                    })
+                    .await
+            };
+            // `ON_LINK` is another client's
+            let later = SystemTime::now() + HOUR;
+            server.lease_to(b"\0other", ON_LINK, later).await;
+            for (client, form, ip) in [
+                (pool, init_reboot, NEXT_POOL),
+                (reserved, init_reboot, NEXT_POOL),
+                (reserved, selecting, NEXT_POOL),
+                (pool, selecting, ON_LINK),
+                (pool, renewing, ON_LINK),
+            ] {
+                let soon = SystemTime::now() + Duration::from_secs(60);
+                server.lease_to(&mac(client.0), NEXT_POOL, soon).await;
+                let before = server.entries().await;
+                let what = format!("{link:?} {selection:?} {} {ip}", client.0);
+                let answer = send(client, form, ip).await;
+                assert_eq!(answer.is_none(), silent, "{what}: {answer:?}");
+                assert_eq!(naked(&answer), !silent, "{what}: {answer:?}");
+                assert_eq!(server.entries().await, before, "{what}");
+
+                let ack = send(client, renewing, NEXT_POOL).await;
+                assert!(acked(&ack, NEXT_POOL), "{what}");
+                let end = server.expires_at(NEXT_POOL).await;
+                assert!(end > SystemTime::now() + HOUR / 2, "{what}");
+                server.release(client, NEXT_POOL).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// A renewal is one also if it has a server identifier or the client's address in
+    /// option 50, from the pool and with a reservation. On the link and through a relay
+    /// agent it extends the lease, or gives the client a new one, and from another link
+    /// it only extends. If it names another server, it isn't answered.
+    #[tokio::test]
+    #[traced_test]
+    async fn renewal_that_names_the_server() -> Result<()> {
+        let direct = Ipv4Addr::UNSPECIFIED;
+        let by_link = Ipv4Addr::new(127, 0, 0, 200);
+        for (giaddr, client, ip, id, creates) in [
+            (direct, Client(9, None), POOL, mac(9), false),
+            (direct, Client(1, None), RESERVED, key(1), false),
+            (direct, Client(9, None), ON_LINK, mac(9), true),
+            (direct, Client(7, None), by_link, key(7), true),
+            (RELAY, Client(9, None), POOL, mac(9), true),
+            (RELAY, Client(1, None), RESERVED, key(1), true),
+        ] {
+            for (form, renewal) in RENEWALS.into_iter().enumerate() {
+                let what = format!("{giaddr} {ip} {form}");
+                let store = new_test_store().await?;
+                let reservations = RuntimeReservations::new();
+                reservations.load([reservation("02:00:00:00:00:07", by_link)]);
+                let server = Server::new(&with_networks(true, ""), store.clone(), &reservations)?;
+                let renew = async |edit: fn(&mut Message)| {
+                    server
+                        .send_from(giaddr, client, T::Request, |msg| {
+                            msg.set_ciaddr(ip);
+                            renewal(msg);
+                            edit(msg);
+                        })
+                        .await
+                };
+                // without an entry
+                assert_eq!(acked(&renew(|_| {}).await, ip), creates, "{what}");
+                assert_eq!(server.entries().await.len(), usize::from(creates), "{what}");
+
+                // with a lease that ends soon, and nothing in the renew cache
+                store.delete(ip.into()).await?;
+                let soon = SystemTime::now() + Duration::from_secs(60);
+                server.lease_to(&id, ip, soon).await;
+                server.leases.cache_remove(&mac(client.0));
+                let before = server.entries().await;
+                let another_server = |msg: &mut Message| {
+                    let id = Ipv4Addr::new(192, 0, 2, 1);
+                    msg.opts_mut().insert(DhcpOption::ServerIdentifier(id));
+                };
+                assert!(renew(another_server).await.is_none(), "{what}");
+                assert_eq!(server.entries().await, before, "{what}");
+                assert!(acked(&renew(|_| {}).await, ip), "{what}");
+                assert_eq!(server.entries().await.len(), 1, "{what}");
+                assert_eq!(server.leased_to(ip).await.as_ref(), Some(&id), "{what}");
+                let end = server.expires_at(ip).await;
+                assert!(end > SystemTime::now() + HOUR / 2, "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// With a server identifier and another requested address than `ciaddr`, a
+    /// DHCPREQUEST is the answer to an offer, although `ciaddr` must be 0 then (RFC 2131
+    /// §4.3.2): the network is that of the interface. An address in another network gets
+    /// no answer, and the leases stay as they are.
+    #[tokio::test]
+    #[traced_test]
+    async fn selecting_with_ciaddr() -> Result<()> {
+        let client = Client(9, None);
+        for (ciaddr, requested, answered) in [(POOL, ON_LINK, true), (ON_LINK, POOL, false)] {
+            let server = Server::with_networks().await?;
+            let soon = SystemTime::now() + Duration::from_secs(60);
+            server.lease_to(&mac(9), ciaddr, soon).await;
+            let before = server.entries().await;
+            let answer = server
+                .renewing_directly(client, ciaddr, |msg| {
+                    let opts = msg.opts_mut();
+                    opts.insert(DhcpOption::RequestedIpAddress(requested));
+                    opts.insert(server_id());
+                })
+                .await;
+            assert_eq!(acked(&answer, requested), answered, "{answer:?}");
+            assert_eq!(answer.is_some(), answered, "{answer:?}");
+            if answered {
+                assert_eq!(server.leased_to(requested).await, Some(mac(9)));
+            } else {
+                assert_eq!(server.entries().await, before);
+            }
+        }
+        Ok(())
+    }
+
+    /// A BOOTP client may fill in `ciaddr` (RFC 1542 §3.3). Without a relay agent, it is
+    /// served from the network of the interface if its address is there. Otherwise it
+    /// gets no answer, with a reservation or without, and nothing is stored.
+    #[tokio::test]
+    #[traced_test]
+    async fn bootp_client_with_an_address() -> Result<()> {
+        let direct = Ipv4Addr::UNSPECIFIED;
+        let by_link = Ipv4Addr::new(127, 0, 0, 200);
+        let reservations = RuntimeReservations::new();
+        reservations.load([reservation("02:00:00:00:00:07", by_link)]);
+        let (pool, reserved) = (Client(9, None), Client(7, None));
+        for (giaddr, client, ciaddr, expected) in [
+            (direct, pool, ON_LINK, Some(ON_LINK)),
+            (direct, reserved, ON_LINK, Some(by_link)),
+            (direct, reserved, by_link, Some(by_link)),
+            (direct, reserved, direct, Some(by_link)),
+            (direct, pool, POOL, None),
+            (direct, reserved, POOL, None),
+            (direct, pool, Ipv4Addr::new(172, 16, 0, 5), None),
+            (RELAY, pool, POOL, Some(POOL)),
+            // the relay agent says where the client is
+            (RELAY, Client(1, None), NEXT_POOL, Some(RESERVED)),
+        ] {
+            let store = new_test_store().await?;
+            let server = Server::new(&with_networks(true, ""), store, &reservations)?;
+            let reply = server
+                .send(client, None, |msg| {
+                    msg.set_giaddr(giaddr);
+                    msg.set_ciaddr(ciaddr);
+                })
+                .await;
+            let what = format!("{giaddr} {} {ciaddr}", client.0);
+            assert_eq!(reply.map(|msg| msg.yiaddr()), expected, "{what}");
+            let entries = usize::from(expected.is_some());
+            assert_eq!(server.entries().await.len(), entries, "{what}");
+        }
+        Ok(())
+    }
+
+    /// Two renewals of one client at once, after its reservation was removed: both are
+    /// answered, whichever moves the lease to the client identifier.
+    #[tokio::test]
+    #[traced_test]
+    async fn two_direct_renewals_at_once() -> Result<()> {
+        let client = Client(9, None);
+        let store = new_test_store().await?;
+        for round in 0..20 {
+            // two servers, so that the renew cache of one doesn't know about the other
+            let reservations = RuntimeReservations::new();
+            let yaml = with_networks(true, "");
+            let servers = [
+                Server::new(&yaml, store.clone(), &reservations)?,
+                Server::new(&yaml, store.clone(), &reservations)?,
+            ];
+            store.delete(POOL.into()).await?;
+            let soon = SystemTime::now() + Duration::from_secs(60);
+            servers[0].lease_to(&key(9), POOL, soon).await;
+            let (a, b) = tokio::join!(
+                servers[0].renewing_directly(client, POOL, |_| {}),
+                servers[1].renewing_directly(client, POOL, |_| {}),
+            );
+            assert!(acked(&a, POOL) && acked(&b, POOL), "{round}: {a:?} {b:?}");
+            assert!(servers[0].has_only(client, POOL).await, "{round}");
+        }
+        Ok(())
+    }
+
+    /// Renewals from another link that get no answer are counted, also if the address is
+    /// in no range.
+    #[tokio::test]
+    #[traced_test]
+    async fn unanswered_direct_renewals_are_counted() -> Result<()> {
+        let server = Server::with_networks().await?;
+        for ip in [POOL, Ipv4Addr::new(192, 168, 0, 60)] {
+            let before = metrics::DHCPV4_DIRECT_RENEWAL_UNANSWERED.get();
+            let answer = server.renewing_directly(Client(9, None), ip, |_| {}).await;
+            assert!(answer.is_none(), "{ip}");
+            // other tests in this process may count as well
+            assert!(
+                metrics::DHCPV4_DIRECT_RENEWAL_UNANSWERED.get() > before,
+                "{ip}"
+            );
+        }
+        assert!(server.entries().await.is_empty());
+        Ok(())
+    }
+
+    /// The link selection of the relay agent (RFC 3527) says which network a relayed
+    /// client is in. If that isn't configured there is no answer, and `giaddr` or option
+    /// 118 don't count instead.
+    #[tokio::test]
+    #[traced_test]
+    async fn link_selection_of_the_relay_agent() -> Result<()> {
+        use v4::relay::{RelayAgentInformation, RelayInfo};
+        for key in ["", "subnet_selection_from: [192.168.0.1/32]"] {
+            let server = Server::new(
+                &with_networks(true, key),
+                new_test_store().await?,
+                &RuntimeReservations::new(),
+            )?;
+            let client = Client(9, None);
+            for (link, known) in [([172, 16, 0, 0], false), ([192, 168, 1, 0], true)] {
+                let edit = |msg: &mut Message| {
+                    let mut info = RelayAgentInformation::default();
+                    info.insert(RelayInfo::LinkSelection(link.into()));
+                    msg.opts_mut()
+                        .insert(DhcpOption::RelayAgentInformation(info));
+                    msg.opts_mut().insert(subnet_selection([127, 0, 0, 0]));
+                };
+                let offer = server.send_from(RELAY, client, T::Discover, edit).await;
+                assert_eq!(offer.is_some(), known, "{key} {link:?}");
+                assert_eq!(server.entries().await.len(), usize::from(known));
+                if let Some(offer) = offer {
+                    assert_eq!(offer.yiaddr().octets()[..3], [192, 168, 1]);
+                    let returned = offer.opts().contains(OptionCode::SubnetSelection);
+                    assert_eq!(returned, !key.is_empty());
+                }
+            }
+        }
         Ok(())
     }
 }

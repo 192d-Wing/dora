@@ -54,6 +54,9 @@ make_static_metric! {
     }
 }
 
+// Registering a metric fails only if its name is invalid or taken. The names here are
+// constants and unique, so the `unwrap()`s hold whatever message a metric is first used
+// for.
 lazy_static! {
     /// When the server started
     pub static ref START_TIME: Instant = Instant::now();
@@ -170,6 +173,11 @@ lazy_static! {
 
     /// replies without the relay agent information option (RFC 3046 §2.2)
     pub static ref DHCPV4_RELAY_INFO_OMITTED: IntCounter = register_int_counter!("dhcpv4_relay_info_omitted_count", "count of DHCPv4 replies sent without option 82 because it did not fit").unwrap();
+
+    /// messages whose option 118 was ignored (RFC 3011 §6)
+    pub static ref DHCPV4_SUBNET_SELECTION_IGNORED: IntCounter = register_int_counter!("dhcpv4_subnet_selection_ignored_count", "count of DHCPv4 messages with option 118 from a sender that may not use it").unwrap();
+    /// renewals sent directly from another link that were not answered
+    pub static ref DHCPV4_DIRECT_RENEWAL_UNANSWERED: IntCounter = register_int_counter!("dhcpv4_direct_renewal_unanswered_count", "count of DHCPv4 renewals sent directly from another link that were not answered, because there is no lease to extend").unwrap();
 
     // client protection metrics
 

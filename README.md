@@ -318,7 +318,7 @@ We _could_ go much faster by keeping leases in memory and appending to the db li
 
 ### Using perfdhcp
 
-[perfdhcp](https://kea.readthedocs.io/en/kea-2.0.1/man/perfdhcp.8.html) can be used to test dora, include `giaddr`, the subnet select option or the relay agent link selection opt, you can use this as a starting point:
+[perfdhcp](https://kea.readthedocs.io/en/kea-2.0.1/man/perfdhcp.8.html) can be used to test dora. You can use this as a starting point:
 
 `perfdhcp` is a component of `kea-admin` so you'll need to install it to get the binary:
 
@@ -326,10 +326,30 @@ Ubuntu/Debian:
 `sudo apt-get install kea-admin`
 
 ```
-sudo perfdhcp -4 -N 9900 -L 9903 -r 1 -xi -t 1 -o 118,C0A80001 -R 100 127.0.0.1
+sudo perfdhcp -4 -N 9900 -L 9903 -r 1 -xi -t 1 -o 118,C0000201 -R 100 127.0.0.1
 ```
 
-This will start perfdhcp using dhcpv4, send messages to `127.0.0.1:9900`, listen on port `9903` at a rate of 1/sec, and using 100 different devices. It includes the subnet select opt (118) with `C0A80001` as a hex encoded value of the integer of `192.168.0.1`. `dora` must be listening on `9900` and have a config with ranges to allocate on the `192.168.0.1` network.
+This will start perfdhcp using dhcpv4, send messages to `127.0.0.1:9900`, listen on port `9903` at a rate of 1/sec, and using 100 different devices. `dora` must be listening on `9900`.
+
+The command includes the subnet selection option (118), with `C0000201` as the hex encoded value of `192.0.2.1`. dora ignores this option unless `giaddr` is set and in `v4.subnet_selection_from`, so the config needs that key, and a network with a range for `192.0.2.1`:
+
+```yaml
+v4:
+    subnet_selection_from:
+        - 127.0.0.1/32
+    networks:
+        192.0.2.0/24:
+            ranges:
+                - start: 192.0.2.100
+                  end: 192.0.2.250
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+```
+
+This assumes that `perfdhcp` puts `127.0.0.1` in `giaddr`, which was not tested. If dora logs `ignored option 118`, the warning shows the `giaddr` that was used. List it only on a test server or for a device that requests addresses for others, never for a relay agent that ordinary clients are behind. See [Which network a DHCPv4 client is on](./docs/rfc_compliance.md#which-network-a-dhcpv4-client-is-on).
 
 ### Setting up dora on the PI
 

@@ -1334,6 +1334,10 @@ Clients can't send option 82 through the relay agent, unless `downstream_relays`
 they can [keep it off their requests](#tell-the-servers-the-interface), so a request without
 it deserves no trust.
 
+**Option 118 (subnet selection) of a client passes through the relay agent.** Whether it
+counts is up to the server. dora ignores it, unless the relay agent's `giaddr` is in
+`v4.subnet_selection_from`. See [Setting up the servers](#setting-up-the-servers).
+
 **`downstream_relays: true` trusts everybody on the link.** They can choose `giaddr`, the
 address the server answers to, and option 82, also with the circuit ID of another of our
 interfaces. A server that goes by the circuit ID alone then takes them for clients of that
@@ -1358,6 +1362,21 @@ DHCPv4, `link_address` for DHCPv6.
   server identifier override. With link selection, `v4.allowed_relays` has to
   contain `v4.upstream_address`, and also the addresses on the client links for requests that
   come without option 82.
+- **dora, `v4.subnet_selection_from`:** which `giaddr` may choose a network with option 118. It
+  is for devices that request addresses for others, such as remote access servers. **Never
+  list a relay agent that ordinary clients are behind**: every client could then choose its
+  network. Its `v4.upstream_address` doesn't belong in the list either: with that address in
+  `giaddr` it sends link selection, which comes before option 118. This list
+  is no access control either, for the same reason as `v4.allowed_relays`.
+- **Relay agents other than `dora-relay`** must drop option 82 that comes from clients (RFC 3046
+  §2.1). The server takes link selection in a relayed message for a statement of the relay
+  agent, and can't tell who wrote it.
+- **Firewall:** let only relay agents, clients on the server's own links, and clients that
+  renew directly send to UDP port 67 of the server. A client that may renew directly can
+  send any other message too, with any `giaddr`. To let only relay agents through, make
+  clients renew through them with [`server_id_override`](#server-identifier-override). dora takes a DHCPv4 message without
+  `giaddr` for one from the link of the receiving interface, also if it came through a
+  router.
 - **Source address:** if this host has several addresses towards the DHCPv6 servers, set
   `v6.source_address`, so that they always see the same one.
 - **Servers with several addresses:** if a server answers from another address than the one

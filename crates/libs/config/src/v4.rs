@@ -50,6 +50,7 @@ pub struct Config {
     bootp_enable: bool,
     rapid_commit: bool,
     allowed_relays: Option<Vec<Ipv4Net>>,
+    subnet_selection_from: Vec<Ipv4Net>,
     flood_threshold: Option<FloodThreshold>,
     cache_threshold: Option<u32>,
     /// used to make a selection on which network or subnet to use
@@ -123,24 +124,12 @@ impl TryFrom<wire::Config> for Config {
             bootp_enable: v4.bootp_enable,
             rapid_commit: v4.rapid_commit,
             allowed_relays: v4.allowed_relays,
+            subnet_selection_from: subnet_selection_from(v4.subnet_selection_from),
             flood_threshold: v4.flood_protection_threshold.map(|f| FloodThreshold {
                 packets: f.packets.get(),
                 period: Duration::from_secs(f.secs.get() as u64),
             }),
-            // error if threshold exists and > 100
-            cache_threshold: {
-                let threshold = v4.cache_threshold;
-                if threshold > 100 {
-                    Some(Err(anyhow::anyhow!(
-                        "cache_threshold must be between 0 and 100"
-                    )))
-                } else if threshold == 0 {
-                    None
-                } else {
-                    Some(Ok(threshold.clamp(0, 100)))
-                }
-            }
-            .transpose()?,
+            cache_threshold: cache_threshold(v4.cache_threshold)?,
             v6: cfg
                 .v6
                 .map(crate::v6::Config::try_from)
@@ -166,6 +155,25 @@ impl Config {
         self.allowed_relays
             .as_ref()
             .is_none_or(|allowed| allowed.iter().any(|net| net.contains(&giaddr)))
+    }
+    /// Whether the requester at `giaddr` may choose the network of its messages with
+    /// option 118. Without `giaddr` there is none: a requester has to put its own
+    /// address there (RFC 3011 §2).
+    pub fn allows_subnet_selection(&self, giaddr: Ipv4Addr) -> bool {
+        !giaddr.is_unspecified()
+            && self
+                .subnet_selection_from
+                .iter()
+                .any(|net| net.contains(&giaddr))
+    }
+    /// Whether `network` is on the link of the interface at `iface_index`: one of the
+    /// interface's addresses belongs to it.
+    pub fn is_on_link(&self, iface_index: u32, network: &Network) -> bool {
+        self.find_interface(iface_index).is_some_and(|int| {
+            int.ips
+                .iter()
+                .any(|ip| matches!(ip, IpNetwork::V4(ip) if network.owns(ip.ip())))
+        })
     }
     pub fn v6(&self) -> Option<&crate::v6::Config> {
         self.v6.as_ref()
@@ -361,6 +369,26 @@ impl Config {
             Err(_err) => Self::yaml(input.as_ref()),
         }
     }
+}
+
+/// The renew threshold in percent of the lease time, `None` if it is off.
+fn cache_threshold(percent: u32) -> Result<Option<u32>> {
+    match percent {
+        0 => Ok(None),
+        1..=100 => Ok(Some(percent)),
+        _ => bail!("cache_threshold must be between 0 and 100"),
+    }
+}
+
+/// The requesters that may use option 118. Warns if that is everyone.
+fn subnet_selection_from(requesters: Vec<Ipv4Net>) -> Vec<Ipv4Net> {
+    if requesters.iter().any(|net| net.prefix_len() == 0) {
+        warn!(
+            "`subnet_selection_from` has a subnet with every address: any relayed client \
+             can choose its network with option 118"
+        );
+    }
+    requesters
 }
 
 /// Look up a named policy's options, erroring if the referenced name is unknown.
@@ -1527,6 +1555,112 @@ v4:
         for foreign in [[10, 0, 1, 2], [10, 0, 2, 9], [0, 0, 0, 0]] {
             assert!(!cfg.is_server_id(foreign.into()), "{foreign:?}");
         }
+    }
+
+    /// Off by default (RFC 3011 §6), and only for a requester that has an address.
+    #[test]
+    fn requesters_that_may_select_a_subnet() {
+        let parse = |key: &str| Config::new(format!("v4:\n    networks: {{}}\n{key}"));
+        for (key, giaddr, allowed) in [
+            ("", [10, 0, 0, 1], false),
+            ("[]", [10, 0, 0, 1], false),
+            ("[10.0.0.1/32]", [10, 0, 0, 1], true),
+            ("[10.0.0.1/32]", [10, 0, 0, 2], false),
+            ("[10.0.0.1/32, 10.1.0.0/24]", [10, 1, 0, 9], true),
+            ("[0.0.0.0/0]", [10, 0, 0, 1], true),
+            ("[0.0.0.0/0]", [0, 0, 0, 0], false),
+            ("[0.0.0.0/32]", [0, 0, 0, 0], false),
+        ] {
+            let line = match key {
+                "" => String::new(),
+                key => format!("    subnet_selection_from: {key}\n"),
+            };
+            let cfg = parse(&line).unwrap();
+            let got = cfg.allows_subnet_selection(giaddr.into());
+            assert_eq!(got, allowed, "{key:?} {giaddr:?}");
+        }
+        for invalid in [
+            "[10.0.0.0/33]",
+            "[relay]",
+            "[\"2001:db8::/32\"]",
+            "10.0.0.1/32",
+        ] {
+            let cfg = parse(&format!("    subnet_selection_from: {invalid}\n"));
+            assert!(cfg.is_err(), "{invalid}");
+        }
+        // the sample has the key as well
+        let cfg = Config::new(V4_JSON).unwrap();
+        assert!(cfg.allows_subnet_selection([192, 0, 2, 1].into()));
+        assert!(!cfg.allows_subnet_selection([192, 0, 2, 2].into()));
+    }
+
+    /// A key with nothing after it is an empty list, which allows nobody. `null` is an
+    /// error.
+    #[test]
+    fn subnet_selection_from_without_a_list() {
+        let parse = |value: &str| {
+            let key = format!("subnet_selection_from:{value}");
+            Config::new(format!("v4:\n    networks: {{}}\n    {key}\n"))
+        };
+        let cfg = parse("").unwrap();
+        assert!(!cfg.allows_subnet_selection([10, 0, 0, 1].into()));
+        for value in [" null", " ~"] {
+            assert!(parse(value).is_err(), "{value:?}");
+        }
+    }
+
+    /// The networks that any address of the interface belongs to are on its link.
+    #[test]
+    fn networks_on_the_link_of_an_interface() {
+        let mut cfg = Config::new(
+            "
+v4:
+  networks:
+    10.0.0.0/8: {}
+    10.0.1.0/24: {}
+    10.0.2.0/24: {}
+    10.0.3.0/24: {}
+    10.0.4.0/24: {}
+",
+        )
+        .unwrap();
+        let int = |index, ips: &[&str]| NetworkInterface {
+            name: format!("eth{index}"),
+            description: String::new(),
+            index,
+            mac: None,
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            flags: 0,
+        };
+        cfg.interfaces = vec![
+            // a second address, and one without its network
+            int(1, &["2001:db8::1/64", "10.0.1.1/24", "10.0.2.1/24"]),
+            int(2, &["10.0.3.1/32"]),
+            // the mask covers networks that this interface has no address in
+            int(3, &["10.9.0.1/8"]),
+            int(4, &["2001:db8::2/64"]),
+        ];
+        for (iface, on_link) in [
+            (1, &["10.0.1.0/24", "10.0.2.0/24"][..]),
+            (2, &["10.0.3.0/24"]),
+            (3, &["10.0.0.0/8"]),
+            (4, &[]),
+            // no such interface
+            (5, &[]),
+        ] {
+            for (subnet, network) in cfg.networks() {
+                let expected = on_link.contains(&subnet.to_string().as_str());
+                assert_eq!(cfg.is_on_link(iface, network), expected, "{iface} {subnet}");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_threshold_is_a_percentage() {
+        for (percent, expected) in [(0, None), (1, Some(1)), (100, Some(100))] {
+            assert_eq!(cache_threshold(percent).unwrap(), expected);
+        }
+        assert!(cache_threshold(101).is_err());
     }
 
     /// No message leads to a client identifier that is also a key of a reservation.

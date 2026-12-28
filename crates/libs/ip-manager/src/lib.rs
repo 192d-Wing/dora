@@ -1167,6 +1167,29 @@ where
             .await?)
     }
 
+    /// [`renew`] the binding of a client that has another identifier now: it is kept
+    /// under `new_id` from then on. Like `renew`, this never creates one: `None` if
+    /// the client has no unexpired binding of `ip`, under `id` or `new_id`.
+    ///
+    /// [`renew`]: IpManager::renew
+    pub async fn renew_as(
+        &self,
+        ip: IpAddr,
+        id: &[u8],
+        expires_at: SystemTime,
+        new_id: &[u8],
+    ) -> Result<Option<IpAddr>, IpError<T::Error>> {
+        let moved = self
+            .store
+            .update_unexpired(ip, IpState::Lease, id, expires_at, Some(new_id))
+            .await?;
+        if moved.is_some() || id == new_id {
+            return Ok(moved);
+        }
+        // another message of the client may have moved it already
+        self.renew(ip, new_id, expires_at).await
+    }
+
     /// Hold a DHCPv4 address `id` has for an offer until `expires_at`. A lease stays
     /// one and never ends earlier than before. `None` if `id` has no unexpired entry
     /// there.

@@ -7,7 +7,7 @@ pub use crate::{
     pnet::datalink::{MacAddr, NetworkInterface},
     pnet::ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network},
     server::{
-        context::{MsgContext, RequestState},
+        context::{MsgContext, RequestState, SelectedSubnet, SubnetSource},
         state::State,
     },
     tokio,

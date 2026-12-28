@@ -1,0 +1,51 @@
+# For tests/wire.rs: the test gives the interface a second address, in the second network.
+# It has none in the third one.
+v4:
+    interfaces:
+        - dhcpsrv
+    networks:
+        192.168.2.0/24:
+            ranges:
+                - start: 192.168.2.100
+                  end: 192.168.2.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+            reservations:
+                - ip: 192.168.2.200
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+                  match:
+                      chaddr: "02:00:00:00:00:21"
+        198.51.100.0/24:
+            ranges:
+                - start: 198.51.100.100
+                  end: 198.51.100.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+            reservations:
+                - ip: 198.51.100.200
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}
+                  match:
+                      chaddr: "02:00:00:00:00:20"
+        203.0.113.0/24:
+            ranges:
+                - start: 203.0.113.100
+                  end: 203.0.113.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values: {}

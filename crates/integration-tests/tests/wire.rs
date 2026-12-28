@@ -584,6 +584,105 @@ fn renewal_without_option_82_redb() {
     renewal_without_option_82(true);
 }
 
+/// A server identifier and the same address in option 50 change nothing in a renewal,
+/// also if the client has a reservation in the network, or only in the first one.
+fn renewal_that_names_the_server(
+    srv: &DhcpServerEnv,
+    client: &Client,
+    [first, second, elsewhere]: [Ipv4Addr; 3],
+) {
+    let reserved = Ipv4Addr::new(198, 51, 100, 200);
+    let pool = Ipv4Addr::new(198, 51, 100, 121);
+    for ip in [reserved, pool] {
+        run_cmd(&format!("ip addr add {ip}/24 dev dhcpcli"));
+    }
+    for with_requested in [false, true] {
+        let renew = |mac, ip| {
+            let renew = message(mac, Some(T::Request), |msg| {
+                msg.set_ciaddr(ip);
+                msg.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+                if with_requested {
+                    msg.opts_mut().insert(requested(ip));
+                }
+            });
+            client.send(&renew, SERVER)
+        };
+        for (mac, ip) in [(30, second), (30, first), (32, reserved), (33, pool)] {
+            let ack = renew(mac, ip).expect("an ack");
+            assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+            assert_eq!(ack.yiaddr(), ip);
+            assert_eq!(leases(srv, ip).len(), 1);
+        }
+        let answer = renew(30, elsewhere);
+        assert!(answer.is_none(), "{answer:?}");
+        assert!(leases(srv, elsewhere).is_empty());
+    }
+}
+
+/// An interface with two addresses. A client without one is served from the network of
+/// the first, but the network of the second is on the link as well: a renewal there gets
+/// a lease that isn't in storage back. In a network that the interface has no address
+/// in, there is no answer and no new lease.
+fn renewal_in_the_network_of_a_second_address(embedded: bool) {
+    let name = "wire_second_address";
+    let config = "wire_second_address.yaml";
+    let srv = DhcpServerEnv::start_with_links(embedded, config, name, || {
+        run_cmd("ip netns exec dora_test ip addr add 198.51.100.1/24 dev dhcpsrv");
+        // for the answer that must not come
+        run_cmd("ip netns exec dora_test ip route add 203.0.113.0/24 dev dhcpsrv");
+    });
+    let first = Ipv4Addr::new(192, 168, 2, 120);
+    let second = Ipv4Addr::new(198, 51, 100, 120);
+    let elsewhere = Ipv4Addr::new(203, 0, 113, 120);
+    for ip in [first, second, elsewhere] {
+        run_cmd(&format!("ip addr add {ip}/24 dev dhcpcli"));
+    }
+    let client = Client::new();
+    let renew = |ip| {
+        let renew = message(30, Some(T::Request), |msg| {
+            msg.set_ciaddr(ip);
+        });
+        client.send(&renew, SERVER)
+    };
+    for ip in [second, first] {
+        assert!(leases(&srv, ip).is_empty());
+        // without an entry, and with one
+        for _ in 0..2 {
+            let ack = renew(ip).expect("an ack");
+            assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+            assert_eq!(ack.yiaddr(), ip);
+            let rows = leases(&srv, ip);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert!(rows[0].contains("\"state\":\"leased\""), "{rows:?}");
+        }
+    }
+    let answer = renew(elsewhere);
+    assert!(answer.is_none(), "{answer:?}");
+    assert!(leases(&srv, elsewhere).is_empty());
+
+    renewal_that_names_the_server(&srv, &client, [first, second, elsewhere]);
+
+    let offer = client.broadcast(message(31, Some(T::Discover), |_| {}));
+    let offer = offer.expect("an offer");
+    assert_eq!(offer.yiaddr().octets()[..3], SERVER.octets()[..3]);
+}
+
+#[test]
+fn renewal_in_the_network_of_a_second_address_postgres() {
+    if !as_root("renewal_in_the_network_of_a_second_address_postgres") {
+        return;
+    }
+    renewal_in_the_network_of_a_second_address(false);
+}
+
+#[test]
+fn renewal_in_the_network_of_a_second_address_redb() {
+    if !as_root("renewal_in_the_network_of_a_second_address_redb") {
+        return;
+    }
+    renewal_in_the_network_of_a_second_address(true);
+}
+
 /// Two servers of one database and two clients with the same reserved address,
 /// all at once: exactly one client gets it. One client that reaches both servers
 /// gets it from both.

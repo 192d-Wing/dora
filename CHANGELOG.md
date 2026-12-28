@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release changes how the DHCPv4 server chooses the network of a request. Read the
+entry marked **Breaking**, then "Upgrading from 0.15.0" below, before you upgrade.
+
+### Changed
+
+- **Breaking: the subnet selection option (option 118) is off by default**, as RFC 3011 §6
+  requires. It counts only in requests whose `giaddr` is in the new list
+  `v4.subnet_selection_from`. From anyone else it is ignored and not returned. This affects
+  devices and tools that request addresses for others and name the network with this option,
+  such as some remote access servers, and `perfdhcp` if you call it with option 118.
+  Ordinary clients and relay agents, `dora-relay` included, need no change.
+- The network of a DHCPv4 request is chosen once, for all parts of the server. With
+  `giaddr`, it is that of the relay agent's link selection, else of an allowed option 118,
+  else of `giaddr`. Without `giaddr`, it is that of the client's address (`ciaddr`) if the
+  client renews its lease, releases it or sends a DHCPINFORM, and otherwise that of the
+  interface.
+- A renewal that comes directly from a client in a network where the receiving interface
+  has no address, as through a router, only extends a lease. If there is none, it gets no
+  answer. dora used to add the lease again or refuse the request (DHCPNAK).
+
+### Added
+
+- `v4.subnet_selection_from`: the requesters that may choose the network with option 118, as
+  subnets that `giaddr` must be in. Never list a relay agent that ordinary clients are
+  behind, because their option 118 would count too. See `example.yaml`.
+- Two metrics: `dhcpv4_subnet_selection_ignored_count` counts messages whose option 118 was
+  ignored, and `dhcpv4_direct_renewal_unanswered_count` renewals from another link that got
+  no answer. For the first, dora also logs a warning with the `giaddr` of a relayed message,
+  at most every 10 minutes. As with all DHCP counters, only `dora-embedded` can show them:
+  `dora-v4` has no metrics endpoint.
+- The forensic log has two new fields for DHCPv4: `subnet_source`, what the network was
+  chosen by, and `ignored_subnet_selection`, the network in an ignored option 118.
+
+### Fixed
+
+- A DHCPv4 client that names the server (option 54) when it renews keeps its lease. It used
+  to be refused if its address came from a range. Such a renewal is now treated like any
+  other, so it is also answered in drain mode, and refused on the wrong network.
+- dora no longer logs the warning `error counting sent metrics` for each message that it
+  doesn't answer, in DHCPv4 and DHCPv6.
+
+### Upgrading from 0.15.0
+
+- **Find out who uses option 118** before you upgrade. Add a class to
+  `v4.client_classes.v4`, with a name such as `uses_option_118`, the condition
+  `assert: "option[118].exists"` and no options. With `forensic_log` on, 0.15.0 then shows
+  the class in `matched_classes`, and in `giaddr` the address to list, unless that is a
+  relay agent of ordinary clients. A packet capture works too.
+- **Add the key before you upgrade**, for example `subnet_selection_from: [192.0.2.1/32]`.
+  0.15.0 ignores it. Write it into the config file or your deployment: the web UI and
+  `GET /v1/config` of 0.15.0 leave it out, so activating a config made from them removes it.
+  If `allowed_relays` is set, the requester has to be in both lists.
+- A requester that isn't listed gets no answer when it renews leases in the network it
+  named, and **these leases run out**. It is offered addresses of the network of its
+  `giaddr` instead, if that is configured. Once it is listed and dora runs with the new
+  config, it can renew the leases that are still running.
+- Option 118 can't be allowed for a sender without `giaddr`. It has to put its own address
+  there, as RFC 3011 requires.
+- **If leases are lost**, for example with the database or because they were deleted through
+  the management API, clients behind a router get them back at the rebinding time, by
+  default after 7/8 of the lease time, when their request comes through the relay agent. It
+  used to be at the renewal time, after half of it. With the Helm chart that is usually
+  every client.
+- If a switch adds link selection (option 82) without setting `giaddr`, it no longer counts:
+  new clients get addresses of the interface's network.
+- A DHCPINFORM through a relay agent, from an address outside the network chosen for it,
+  gets the options of the chosen network, the router included. It used to get those of the
+  network its address is in.
+- With `bootp_enable`, a BOOTP client whose request doesn't come through a relay agent and
+  has an address (`ciaddr`) of another network than that of the interface gets no answer.
+  That includes the network of a second address of the interface. Without an address, or
+  through a relay agent, it is served.
+- During a rolling upgrade, replicas that still run 0.15.0 keep the old rules. The changes
+  hold once all are replaced.
+- Nothing changes in the database. After a rollback, 0.15.0 ignores the new key and follows
+  the old rules again.
+
 ## [0.15.0] - 2026-12-28
 
 ### Added
