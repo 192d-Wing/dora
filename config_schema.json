@@ -677,6 +677,11 @@
                     "type": "array",
                     "items": { "type": "string" }
                 },
+                "subnet_selection_from": {
+                    "description": "requesters that may choose the network of a request with the subnet selection option (option 118, RFC 3011), as CIDR subnets matched against `giaddr`; the option of others is ignored (default: none). Never list a relay agent that ordinary clients are behind: their option would count too",
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
                 "cache_threshold": {
                     "description": "percent (0-100) of lease time during which a renew returns the existing lease rather than extending it (default 0)",
                     "type": "integer",

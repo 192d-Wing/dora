@@ -1779,6 +1779,14 @@ components:
         rapid_commit:
           description: enable v4 rapid commit, RFC 4039 (default false)
           type: boolean
+        subnet_selection_from:
+          description: requesters that may choose the network of a request with the subnet selection option
+            (option 118, RFC 3011), as CIDR subnets matched against `giaddr`; the option of others is ignored
+            (default - none). Never list a relay agent that ordinary clients are behind - their option would
+            count too
+          items:
+            type: string
+          type: array
       type: object
     Cfg_v4_network:
       properties:

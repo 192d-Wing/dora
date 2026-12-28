@@ -4395,6 +4395,25 @@ v4:
         assert!(out.to_string().contains("**REDACTED**"));
     }
 
+    /// The requesters that may use option 118 are no secret, also if there are none.
+    #[test]
+    fn redacted_config_has_subnet_selection_from() -> anyhow::Result<()> {
+        for (raw, expected) in [
+            (
+                "v4: { subnet_selection_from: [192.0.2.10/32] }",
+                &["192.0.2.10/32"][..],
+            ),
+            ("v4: {}", &[]),
+        ] {
+            let cfg = serde_json::to_value(crate::handlers::redact_config(raw)?)?;
+            assert_eq!(
+                cfg["v4"]["subnet_selection_from"],
+                serde_json::json!(expected)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_redact_config_rejects_unparseable() {
         // must error (not echo the raw file) when the config cannot be parsed
