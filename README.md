@@ -54,7 +54,7 @@ dora is split into one binary per service, all in `crates/bins`:
 | `dora-api` | management/observability HTTP API |
 | `dora-migrate` | run-once database schema migrator |
 | `dora-embedded` | v4 + v6 + API in **one process** on an embedded redb file (no PostgreSQL) |
-| `dora-relay` | DHCPv4 and DHCPv6 relay agent for hosts without a DHCP server, with its own config. It can tell the servers about the client with option 82 for DHCPv4, and options 37, 38 and 79 for DHCPv6. It can remember which client has which delegated prefix and, with nftables, drop packets from sources that aren't permitted on a link, but it installs no routes. It has no ready-made binary, deb or rpm ([docs/relay.md](./docs/relay.md)) |
+| `dora-relay` | DHCPv4 and DHCPv6 relay agent for hosts without a DHCP server, with its own config. It tells the servers about the client: with options 79, 37 and 38 for DHCPv6, and if you switch it on, with option 82 for DHCPv4. For delegated prefixes it can install routes to the clients, and nftables filters against forged sources and loops; both are off by default. It has no ready-made binary, deb or rpm ([docs/relay.md](./docs/relay.md)) |
 
 The services, but not `dora-relay`, share the same CLI flags (config path, database URL, listen
 addresses, …). By default a server binds privileged ports, which may require

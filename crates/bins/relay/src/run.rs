@@ -11,7 +11,7 @@ use relay_agent::{
     Config, Relay, RelayV6,
     config::{ClientReply, V4, V6, wire},
     iface::{self, Interface},
-    pd::filter::Settings,
+    pd::{filter::Settings, routes as pd_routes},
     socket::{BUFFER_SIZE, DhcpSocket, PacketSocket, Sockets, needed_wmem_max},
     socket_v6::{ControlBuffer, SocketsV6},
     tap::{READ_INTERVAL, Taps},
@@ -28,7 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     bindings::{self, Bindings, Event},
-    filter,
+    filter, routes,
 };
 
 /// How often the interfaces and their addresses are read again, and an unusable socket
@@ -90,6 +90,12 @@ pub fn main() -> Result<()> {
                 println!("warning: {warning}");
             }
             filter::check(&settings, &interfaces).with_context(invalid)?;
+        }
+        if let Some(settings) = config.v6.as_ref().and_then(pd_routes::Settings::new) {
+            for warning in routes::host_warnings(&settings) {
+                println!("warning: {warning}");
+            }
+            routes::check(&settings).with_context(invalid)?;
         }
         println!("{path} is valid");
         return Ok(());

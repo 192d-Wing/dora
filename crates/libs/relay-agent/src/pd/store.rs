@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use super::{
+    routes::Origin,
     snoop::DUID_LEN,
     table::{Binding, Duid},
 };
@@ -41,6 +42,8 @@ pub struct Snapshot {
     pub wall: SystemTime,
     /// there can be an nftables table of ours
     pub nft_table: bool,
+    /// there can be routes of ours
+    pub routes: Vec<Origin>,
     pub bindings: Vec<Binding>,
 }
 
@@ -69,6 +72,9 @@ struct Contents {
     /// left out if the filters weren't used
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     nft_table: bool,
+    /// left out if there are none of ours
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    routes: Vec<Origin>,
     bindings: Vec<Entry>,
 }
 
@@ -91,6 +97,7 @@ struct Entry {
 pub struct Saved {
     pub written_at: u64,
     pub nft_table: bool,
+    pub routes: Vec<Origin>,
     pub bindings: Vec<SavedBinding>,
 }
 
@@ -180,6 +187,7 @@ fn parse(text: &str) -> Result<Saved, String> {
     Ok(Saved {
         written_at,
         nft_table: contents.nft_table,
+        routes: contents.routes,
         bindings,
     })
 }
@@ -246,6 +254,7 @@ pub fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
         version: VERSION,
         written_at,
         nft_table: snapshot.nft_table,
+        routes: snapshot.routes.clone(),
         bindings: bindings.collect(),
     };
     let text = serde_json::to_vec(&contents)?;

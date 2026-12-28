@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They are only added to messages that come directly from a client, and not to Leasequery
   and Reconfigure-request.
 
-  **It installs no routes for delegated prefixes.** Something else has to route them to
-  the clients.
+  **It installs routes for delegated prefixes only if you configure that**, see below.
+  Otherwise something else has to route them to the clients.
 
   Before you use it for DHCPv6:
   - It can't run on the same host as a DHCPv6 server, such as `dora-v6` or
@@ -61,15 +61,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DHCPv6. It is off by default: add `prefix_delegation` to the config and to the client
   interfaces, see [docs/relay.md](docs/relay.md#delegated-prefixes).
   `dora-relay bindings list` and `dora-relay bindings clear` show and remove what it knows,
-  and a state file keeps it over a restart. **It still installs no routes.** Filters are
-  separate, see the next entry.
+  and a state file keeps it over a restart. By itself this changes nothing in the network.
+  Routes and filters are separate, see the next two entries.
   - Its state file and control socket need directories that belong to the user of the
     relay agent or to root, and that the relay agent can write to. Nobody else may write
     to that of the state file, and that of the socket needs mode 0700. The example unit
     for systemd creates both. For the container, mount a volume at `/var/lib/dora-relay`
     and put the socket there too, see [docs/docker.md](docs/docker.md#delegated-prefixes).
   - Each link needs a pool of its own on the servers: the `allowed` prefixes of two
-    interfaces can't overlap.
+    interfaces can't overlap. A client that takes its prefix to another link isn't
+    remembered there.
   - If a server confirms a prefix for another address on the link, the relay agent first
     asks the old one whether it is still there, and changes the entry only if it isn't.
     That needs `CAP_NET_RAW`. `next_hop_change: follow` doesn't, but then a copied client
@@ -78,9 +79,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     An entry can then end too early, until the client renews again.
   - The state file and the list contain client identifiers and hardware addresses, which
     are personal data.
+- `dora-relay` can install a route in the kernel for each delegated prefix that it
+  remembers, through the client that has it, and removes it when the lifetime ends or the
+  client releases the prefix. It is off by default: add `routes: {}` to the general
+  `prefix_delegation` section. **That also switches on both filters of the next entry**,
+  unless you set them to `false`. `dora-relay bindings list` shows the state of each route.
+  See [docs/relay.md](docs/relay.md#routes-for-delegated-prefixes).
+
+  Before you use it:
+  - It needs `CAP_NET_ADMIN`, and the filters need `/usr/sbin/nft`. Without these the relay
+    agent doesn't start. This host has to forward IPv6, and other routers have to send the
+    pools to it.
+  - **Add an `unreachable` route for each pool to this host**, also for after a boot, such as
+    `ip -6 route add unreachable 2001:db8:4000::/36 table 254`. Without it, packets to the
+    part of a pool that nobody has can go to and fro between this host and its router, and
+    fill the uplink. The relay agent doesn't warn about that. See
+    [docs/relay.md](docs/relay.md#a-route-for-each-pool).
+  - **If clients have prefixes already**, first run it with `prefix_delegation` alone, until
+    `bindings list` shows all of them. Until a client is in the list, it gets no route, and
+    `ingress_filter` blocks it. Then add `routes`. Remove other routes for the same prefixes:
+    they stay in force, the state is `conflict`, and the relay agent's route comes up to a
+    minute after they are gone.
+  - All routes in `table` (254, `main`) with the number `protocol` (87) and a link-local next
+    hop belong to the relay agent. It removes those that it has no binding for. No other
+    program may use that number there.
+  - Set `accept_ra` to 0 on every interface where you don't trust the hosts. Otherwise one of
+    them can have the route of another customer removed by a router advertisement.
+  - If the server gives a prefix to another client while the old one still answers, the old
+    one keeps the traffic, at most until its lifetime ends. `next_hop_change: follow` or
+    `bindings clear` moves it.
+  - **A stop or a crash leaves the routes**, each until its lifetime ends. If the state file
+    is lost, the next start removes them all, until the clients renew.
+  - To switch it off, remove `routes` and restart. That start removes the routes, and needs
+    `CAP_NET_ADMIN` once more. The filters go off with it, unless they are set to `true`. If
+    you remove all of `prefix_delegation` or stop using the relay agent, remove the routes
+    yourself: `ip -6 route flush table 254 proto 87`.
+  - It was tested only with Linux 7, by hand only on aarch64, not with VRFs and not in the
+    container image.
 - `dora-relay` can filter the IPv6 packets that its host forwards from links with
-  `prefix_delegation`, by the prefixes it remembers. Both filters are off by default, and
-  are set in the general `prefix_delegation` section. See
+  `prefix_delegation`, by the prefixes it remembers. Both filters are off by default,
+  but on with `routes`, and are set in the general `prefix_delegation` section. See
   [docs/relay.md](docs/relay.md#filters-for-delegated-prefixes).
   - `ingress_filter` drops packets whose source isn't permitted on the link. Permitted are
     the prefixes delegated there, the networks of the relay agent's own addresses on the
@@ -94,8 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - They need `/usr/sbin/nft`, `CAP_NET_ADMIN` and Linux 5.6 or later. **Without these, the
     relay agent doesn't start**, and relays no DHCP at all. Add the capability to both lines
     of the systemd unit, or start the container with `--cap-add=NET_ADMIN` as well. The image
-    is built with `nft`. Without a filter, neither is needed. They were tested only with
-    Linux 7.2 and nft 1.1.6, on aarch64, and not in the image.
+    is built with `nft`. Without a filter, `nft` isn't needed. They were tested only with
+    Linux 7 and nft 1.1.6, by hand only on aarch64, and not in the image.
   - **`ingress_filter` can block clients that did nothing wrong:** all that are using a
     prefix when you first switch it on, until they renew; prefixes outside `allowed` or
     above a limit; and networks behind another router on the link. Let the relay agent
@@ -115,7 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `nft delete table inet dora_relay`. If your firewall has the table for the time after a
     boot, remove it there first.
   - A container that is started with `NET_ADMIN` or `--privileged` keeps that capability,
-    also without a filter. Give it only if you use one.
+    also without a filter or `routes`. Give it only if you use one of them.
 - `dora-relay` can add option 82 to DHCPv4 requests, and has two features that build on it.
   All are off by default and set for each client interface; the other two need
   `option_82`. Try them with your servers first. dora's support all three. See
@@ -141,8 +179,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A container image for `dora-relay`, `ghcr.io/192d-wing/usg-dora-relay`, for amd64 and
   arm64, and an example of a systemd service, `deploy/examples/dora-relay.service`.
   Started as documented, the relay agent runs without root and with no other capabilities
-  than `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, and for the filters of delegated prefixes
-  `CAP_NET_ADMIN`.
+  than `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, and `CAP_NET_ADMIN` for the routes and
+  filters of delegated prefixes.
 
   What you have to do:
   - Write the config to `/etc/dora-relay/relay.yaml`, writable only by root but readable by

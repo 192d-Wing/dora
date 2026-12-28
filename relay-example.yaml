@@ -54,7 +54,7 @@ v6:
 # Remember which prefix is delegated to which client (RFC 8987), for the interfaces that
 # have `prefix_delegation` under `v6`. Needed if there is one, and refused if there is none;
 # `{}` has these defaults. That only keeps a list, which `dora-relay bindings list` shows.
-# No routes are installed: those to the clients have to come from elsewhere.
+# Without `routes`, those to the clients have to come from elsewhere.
 prefix_delegation:
   # Keeps the list for the next start. It and its directory have to belong to the user of the
   # relay agent or to root, and nobody else may be able to write there. It can be written
@@ -68,15 +68,26 @@ prefix_delegation:
   # has it. `probe`: ask the old address, and move the prefix only if it doesn't answer.
   # That needs CAP_NET_RAW. `follow`: move it at once.
   next_hop_change: probe
+  # Install a route for each delegated prefix, through the client that has it, and remove it
+  # when the lifetime ends or the client releases the prefix. Needs CAP_NET_ADMIN, and this
+  # host has to forward IPv6. `{}` has these defaults, and switches both filters below on.
+  # `protocol` marks the routes: all with that number in `table` belong to the relay agent, and
+  # it removes those without a binding. You have to add an `unreachable` route for each pool
+  # yourself, see docs/relay.md.
+  # routes:
+  #   table: 254
+  #   protocol: 87
+  #   metric: 1024
   # true: on the interfaces with `prefix_delegation`, drop IPv6 packets that this host would
   # forward if their source isn't permitted there. Permitted are the prefixes that are
   # delegated on that interface, the networks of its own addresses, and `allowed_sources`.
   # This and `loop_filter` need /usr/sbin/nft, CAP_NET_ADMIN and Linux 5.6. See docs/relay.md
-  # for what clients can lose by it.
-  ingress_filter: false
+  # for what clients can lose by it. null: true if there is `routes`, otherwise false.
+  ingress_filter: null
   # true: drop packets to a delegated prefix that its own client has sent back here, since it
   # has no route for them. Otherwise they go to and fro until their hop limit ends that.
-  loop_filter: false
+  # null: as above.
+  loop_filter: null
   # Destinations that `loop_filter` ignores, up to 16.
   loop_filter_exclude: []
 

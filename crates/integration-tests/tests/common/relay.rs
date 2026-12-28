@@ -385,7 +385,7 @@ impl RelayProcess {
 
     pub fn spawn(mut command: Command, name: &str) -> Self {
         let log = format!("{}/{name}.log", env!("CARGO_TARGET_TMPDIR"));
-        let out = File::create(&log).unwrap();
+        let out = File::create(&log).unwrap_or_else(|err| panic!("{log}: {err}"));
         command.stdout(out.try_clone().unwrap()).stderr(out);
         let child = command.spawn().unwrap();
         let mut relay = Self { child, log };
@@ -413,9 +413,10 @@ impl RelayProcess {
         self.wait_for_count("dropped a message", count);
     }
 
-    /// Wait until the log contains `text` at least `count` times.
+    /// Wait until the log contains `text` at least `count` times. A slow machine can take more
+    /// than 10 s for a start with a full table, so there is a minute.
     pub fn wait_for_count(&mut self, text: &str, count: usize) {
-        for _ in 0..200 {
+        for _ in 0..600 {
             if self.log().matches(text).count() >= count {
                 return;
             }

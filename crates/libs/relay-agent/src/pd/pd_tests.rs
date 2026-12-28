@@ -40,6 +40,7 @@ fn config() -> V6 {
         control_socket: "/nowhere/control.sock".into(),
         max_bindings: 1000,
         next_hop_change: NextHopChange::Probe,
+        routes: None,
         ingress_filter: false,
         loop_filter: false,
         loop_filter_exclude: vec![],
@@ -127,6 +128,7 @@ impl Test {
         let saved = Saved {
             written_at: store::unix_seconds(saved.wall),
             nft_table: saved.nft_table,
+            routes: saved.routes.clone(),
             bindings: entries.collect(),
         };
         let (problems, expired) = pd.restore(saved, self.now, wall);
@@ -156,6 +158,7 @@ fn entries_for_the_filters() {
     let expected = crate::pd::filter::Entry {
         prefix: P.parse().unwrap(),
         client: 0,
+        next_hop: PEER.parse().unwrap(),
         link_layer: None,
         expires: Some(test.now + 900 * SECOND),
     };
@@ -180,6 +183,24 @@ fn entries_for_the_filters() {
     assert_eq!(count(&mut test), Some(1));
     test.pd.clear(&crate::pd::control::Selector::All).unwrap();
     assert_eq!(count(&mut test), Some(0));
+}
+
+/// The same for the note which routes there can be.
+#[test]
+fn routes_are_noted() {
+    let mut test = Test::new();
+    test.pd.set_routes(vec![]);
+    assert!(test.tick(Neighbor::Unknown).is_none());
+    let origin = crate::pd::routes::Origin {
+        table: 254,
+        protocol: 87,
+    };
+    for origins in [vec![origin], vec![]] {
+        test.pd.set_routes(origins.clone());
+        assert_eq!(test.tick(Neighbor::Unknown).unwrap().routes, origins);
+        test.pd.set_routes(origins);
+        assert!(test.tick(Neighbor::Unknown).is_none());
+    }
 }
 
 /// The note that there is an nftables table is saved once.

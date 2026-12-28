@@ -54,6 +54,7 @@ fn config(ingress_filter: bool, loop_filter: bool) -> V6 {
         control_socket: "/nowhere/control.sock".into(),
         max_bindings: 1000,
         next_hop_change: NextHopChange::Probe,
+        routes: None,
         ingress_filter,
         loop_filter,
         loop_filter_exclude: vec![net("2001:db8:4000:1::/64"), net("2001:db8:4000::/48")],
@@ -117,6 +118,7 @@ impl Test {
         Entry {
             prefix: net(prefix),
             client,
+            next_hop: "fe80::1".parse().unwrap(),
             link_layer: Some(MAC),
             expires: Some(self.now + Duration::from_secs(seconds)),
         }

@@ -50,15 +50,44 @@
                     "enum": ["probe", "follow"],
                     "default": "probe"
                 },
+                "routes": {
+                    "description": "install a route in the kernel for each binding, through the client that has the prefix. Needs CAP_NET_ADMIN, and /usr/sbin/nft unless both filters are switched off",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "table": {
+                            "description": "routing table; 254 is `main`. Not 255, which has the addresses of the host",
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 4294967295,
+                            "not": { "const": 255 },
+                            "default": 254
+                        },
+                        "protocol": {
+                            "description": "number that marks the routes as those of the relay agent. Routes with it that have no binding are removed, so no other program may use it",
+                            "type": "integer",
+                            "minimum": 5,
+                            "maximum": 255,
+                            "not": { "enum": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 42, 84, 99, 186, 187, 188, 189, 192] },
+                            "default": 87
+                        },
+                        "metric": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 4294967295,
+                            "default": 1024
+                        }
+                    }
+                },
                 "ingress_filter": {
-                    "description": "drop forwarded packets from the client interfaces with `prefix_delegation` if their source is neither delegated nor on-link there, nor in `allowed_sources`. Needs /usr/sbin/nft and CAP_NET_ADMIN",
-                    "type": "boolean",
-                    "default": false
+                    "description": "drop forwarded packets from the client interfaces with `prefix_delegation` if their source is neither delegated nor on-link there, nor in `allowed_sources`. Needs /usr/sbin/nft and CAP_NET_ADMIN. Default: true with `routes`, otherwise false",
+                    "type": ["boolean", "null"],
+                    "default": null
                 },
                 "loop_filter": {
-                    "description": "drop packets for a delegated prefix that come from the client that has it. Needs the same",
-                    "type": "boolean",
-                    "default": false
+                    "description": "drop packets for a delegated prefix that come from the client that has it. Needs the same, and has the same default",
+                    "type": ["boolean", "null"],
+                    "default": null
                 },
                 "loop_filter_exclude": {
                     "description": "destinations that `loop_filter` ignores",
@@ -317,7 +346,7 @@
                                 "default": true
                             },
                             "prefix_delegation": {
-                                "description": "learn which prefixes are delegated to clients on this link; no routes are installed",
+                                "description": "learn which prefixes are delegated to clients on this link",
                                 "type": "object",
                                 "required": ["allowed"],
                                 "additionalProperties": false,
