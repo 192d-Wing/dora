@@ -24,9 +24,11 @@ use register_derive::Register;
 use std::{
     fmt::Debug,
     net::{IpAddr, Ipv4Addr},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
-use config::{DhcpConfig, client_classes};
+use config::{DhcpConfig, client_classes::client_classification::DROP_CLASS, v4::Network};
 
 /// The longest DHCPv4 client identifier (option 61) we take, in bytes.
 const MAX_CLIENT_ID_LEN: usize = 255;
@@ -34,6 +36,10 @@ const MAX_CLIENT_ID_LEN: usize = 255;
 /// The longest DHCPv6 client identifier we take: a DUID is a 2 byte type code and
 /// at most 128 bytes (RFC 8415 §11.1).
 pub const MAX_DUID_LEN: usize = 130;
+
+/// How often to warn that option 118 was ignored: a client can put it into every
+/// message.
+const SELECTION_WARNING_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Register)]
 #[register(msg(Message))]
@@ -47,6 +53,8 @@ pub struct MsgType {
     /// dropped here. Defaults to `Normal`; the binary wires in the live handle
     /// via [`MsgType::with_mode`].
     mode: SharedMode,
+    /// when it was last warned that option 118 was ignored
+    selection_warning: Mutex<Option<Instant>>,
 }
 
 impl Debug for MsgType {
@@ -64,6 +72,7 @@ impl MsgType {
             flood: cfg.v4().flood_threshold().map(FloodCache::new),
             cfg,
             mode: SharedMode::default(),
+            selection_warning: Mutex::new(None),
         })
     }
 
@@ -107,6 +116,84 @@ impl MsgType {
         }
         suppressed
     }
+
+    /// Option 118 of a sender that may not use it was ignored: count it, and now and
+    /// then tell the operator which setting is about it. Only for relayed messages,
+    /// because no other sender can be a requester (RFC 3011 §2).
+    fn note_ignored_selection(&self, giaddr: Ipv4Addr, selected: &SelectedSubnet) {
+        let Some(requested) = selected.ignored_selection else {
+            return;
+        };
+        metrics::DHCPV4_SUBNET_SELECTION_IGNORED.inc();
+        debug!(%giaddr, %requested, "ignoring option 118");
+        if giaddr.is_unspecified() || !self.selection_warning_is_due() {
+            return;
+        }
+        warn!(
+            %giaddr,
+            "ignored option 118 (subnet selection) of a relayed message. If this `giaddr` is a \
+             device that requests addresses for others, and not a relay agent of ordinary \
+             clients, it has to be in `subnet_selection_from`"
+        );
+    }
+
+    /// Whether the last warning is long enough ago, which starts the time again.
+    fn selection_warning_is_due(&self) -> bool {
+        let mut last = self
+            .selection_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| last.elapsed() < SELECTION_WARNING_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Answer a DHCPINFORM with the client's local configuration, whether or not a
+    /// range has its address (RFC 2131 §4.3.5). The client already has an address, so
+    /// `yiaddr` stays 0 and there is no lease time (`populate_opts`, not
+    /// `populate_opts_lease`). The options are those of the range or the reservation
+    /// that has the client's address, if it is in `network`, and otherwise those of
+    /// `network`.
+    fn inform(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        mut resp: Message,
+        subnet: Ipv4Addr,
+        network: &Network,
+        matched: Option<Vec<String>>,
+    ) -> Action {
+        // a DROP class silences the client entirely -- INFORM included. (The end of
+        // `handle` runs this check for other message types.)
+        if matched.iter().flatten().any(|class| class == DROP_CLASS) {
+            debug!("DROP class matched");
+            return Action::NoResponse;
+        }
+        resp.opts_mut()
+            .insert(DhcpOption::MessageType(MessageType::Ack));
+        ctx.set_resp_msg(resp);
+        let addr = match ctx.msg().ciaddr() {
+            ciaddr if ciaddr.is_unspecified() => subnet,
+            ciaddr => ciaddr,
+        };
+        let opts = match network.range(addr, matched.as_deref()) {
+            Some(range) => range.opts(),
+            None => {
+                debug!("INFORM address not in any configured range; answering with local config");
+                network
+                    .get_reservations()
+                    .find(|res| res.ip() == addr)
+                    .map_or(network.opts(), |res| res.opts())
+            }
+        };
+        let opts = self.cfg.v4().collect_opts(opts, matched.as_deref());
+        ctx.populate_opts(&opts);
+        if let Some(classes) = matched {
+            ctx.set_local(MatchedClasses(classes));
+        }
+        Action::Respond
+    }
 }
 
 #[async_trait]
@@ -122,24 +209,28 @@ impl Plugin<Message> for MsgType {
             .find_network(meta.ifindex)
             .context("interface message was received on does not exist?")?;
         ctx.set_interface(interface);
+        // and the network, which is chosen here for all of them
+        let giaddr = ctx.msg().giaddr();
+        let selected = ctx.select_subnet(self.cfg.v4().allows_subnet_selection(giaddr))?;
+        let subnet = selected.addr;
 
         let req = ctx.msg();
         let msg_type = req.opts().msg_type();
 
-        let subnet = ctx.subnet()?;
         debug!(
             opcode = ?req.opcode(),
             msg_type = ?msg_type,
             src_addr = %ctx.src_addr(),
             ?subnet,
+            subnet_source = selected.source.as_str(),
             req = %ctx.msg(),
         );
 
-        let giaddr = req.giaddr();
         if !giaddr.is_unspecified() && !self.cfg.v4().is_relay_allowed(giaddr) {
             debug!(%giaddr, "relay agent is not in `allowed_relays`; dropping");
             return Ok(Action::NoResponse);
         }
+        self.note_ignored_selection(giaddr, &selected);
 
         if self.is_suppressed(ctx, msg_type) {
             return Ok(Action::NoResponse);
@@ -199,15 +290,6 @@ impl Plugin<Message> for MsgType {
 
         // evaluate client classes
         let matched = util::client_classes(self.cfg.v4(), ctx)?;
-        let addr = {
-            let ciaddr = ctx.msg().ciaddr();
-            if !ciaddr.is_unspecified() {
-                ciaddr
-            } else {
-                // TODO: when `subnet` is used to select a range, it probably doesn't exist.
-                subnet
-            }
-        };
         let rapid_commit =
             ctx.msg().opts().get(OptionCode::RapidCommit).is_some() && self.cfg.v4().rapid_commit();
 
@@ -233,48 +315,11 @@ impl Plugin<Message> for MsgType {
                 resp.opts_mut()
                     .insert(DhcpOption::MessageType(MessageType::Ack));
             }
-            // INFORM & we are authoritative: answer with the client's local
-            // configuration regardless of pool coverage (RFC 2131 §4.3.5). The
-            // client already holds an address, so yiaddr stays 0 and no lease
-            // time is added (populate_opts, not populate_opts_lease). Options
-            // come from the range containing the client's address if there is
-            // one, otherwise from its reservation or its network.
             Some(MessageType::Inform)
                 if let Some(net) = network
                     && net.authoritative() =>
             {
-                // a DROP class silences the client entirely -- INFORM included.
-                // (The shared tail below runs this check for other message types,
-                // but INFORM returns early, so it must be repeated here.)
-                if matches!(&matched, Some(classes) if classes.iter().any(|c| c == client_classes::client_classification::DROP_CLASS))
-                {
-                    debug!("DROP class matched");
-                    return Ok(Action::NoResponse);
-                }
-                resp.opts_mut()
-                    .insert(DhcpOption::MessageType(MessageType::Ack));
-                ctx.set_resp_msg(resp);
-                let opts = match self.cfg.v4().range(addr, addr, matched.as_deref()) {
-                    Some(range) => self.cfg.v4().collect_opts(range.opts(), matched.as_deref()),
-                    None => {
-                        debug!(
-                            "INFORM address not in any configured range; answering with local config"
-                        );
-                        // a reserved address carries its own options, any other
-                        // gets those of its network
-                        let net = self.cfg.v4().network(addr).unwrap_or(net);
-                        let opts = net
-                            .get_reservations()
-                            .find(|res| res.ip() == addr)
-                            .map_or(net.opts(), |res| res.opts());
-                        self.cfg.v4().collect_opts(opts, matched.as_deref())
-                    }
-                };
-                ctx.populate_opts(&opts);
-                if let Some(classes) = matched {
-                    ctx.set_local(MatchedClasses(classes));
-                }
-                return Ok(Action::Respond);
+                return Ok(self.inform(ctx, resp, subnet, net, matched));
             }
             Some(MessageType::Decline) => {
                 if let Some(DhcpOption::RequestedIpAddress(ip)) =
@@ -299,10 +344,7 @@ impl Plugin<Message> for MsgType {
         }
 
         if let Some(classes) = matched {
-            if classes
-                .iter()
-                .any(|class| class == client_classes::client_classification::DROP_CLASS)
-            {
+            if classes.iter().any(|class| class == DROP_CLASS) {
                 // contains DROP class, drop packet
                 debug!("DROP class matched");
                 return Ok(Action::NoResponse);
@@ -437,8 +479,6 @@ pub mod util {
         let mut msg = dhcproto::v4::Message::new(uns, uns, siaddr, giaddr, &[1, 2, 3, 4, 5, 6]);
         msg.opts_mut().insert(v4::DhcpOption::MessageType(msg_type));
         msg.opts_mut()
-            .insert(v4::DhcpOption::SubnetSelection(giaddr));
-        msg.opts_mut()
             .insert(v4::DhcpOption::ParameterRequestList(vec![
                 v4::OptionCode::SubnetMask,
                 v4::OptionCode::Router,
@@ -563,10 +603,7 @@ impl Plugin<v6::Message> for MsgType {
         };
         if let Some(classes) = &matched_v6 {
             // a DROP class silences the client entirely
-            if classes
-                .iter()
-                .any(|c| c == client_classes::client_classification::DROP_CLASS)
-            {
+            if classes.iter().any(|c| c == DROP_CLASS) {
                 debug!("v6 DROP class matched");
                 return Ok(Action::NoResponse);
             }
@@ -930,6 +967,44 @@ mod tests {
         Ok(())
     }
 
+    /// A renewal that names the server is a renewal in drain and maintenance mode too.
+    /// If it asks for another address than the client has, it is a new acquisition.
+    #[tokio::test]
+    #[traced_test]
+    async fn mode_and_renewal_with_a_server_id() -> Result<()> {
+        use dora_core::mode::{ServerMode, SharedMode};
+        let own = Ipv4Addr::new(192, 168, 0, 2);
+        let other = Ipv4Addr::new(192, 168, 0, 3);
+        for (mode, requested, answered) in [
+            (ServerMode::Drain, None, true),
+            (ServerMode::Drain, Some(own), true),
+            (ServerMode::Drain, Some(other), false),
+            (ServerMode::Maintenance, None, false),
+            (ServerMode::Maintenance, Some(own), false),
+        ] {
+            let cfg = DhcpConfig::parse_str(SAMPLE_YAML)?;
+            let plugin = MsgType::new(Arc::new(cfg))?.with_mode(SharedMode::new(mode));
+            let mut ctx = util::blank_ctx(
+                "192.168.0.1:67".parse()?,
+                "192.168.0.1".parse()?,
+                "192.168.0.1".parse()?,
+                v4::MessageType::Request,
+            )?;
+            let msg = ctx.msg_mut();
+            msg.set_ciaddr(own);
+            let opts = msg.opts_mut();
+            // the `server_id` of a network in the config
+            opts.insert(DhcpOption::ServerIdentifier("192.168.1.1".parse()?));
+            if let Some(ip) = requested {
+                opts.insert(DhcpOption::RequestedIpAddress(ip));
+            }
+            let action = plugin.handle(&mut ctx).await?;
+            let what = format!("{mode:?} {requested:?}");
+            assert_eq!(action != Action::NoResponse, answered, "{what}");
+        }
+        Ok(())
+    }
+
     /// Maintenance takes the server fully out of service: even a REQUEST
     /// (renewal) gets no response.
     #[tokio::test]
@@ -1049,6 +1124,169 @@ v4:
         ] {
             assert_eq!(opts.get(code), Some(&expected));
         }
+        Ok(())
+    }
+
+    /// An INFORM is answered with the options of the network that was chosen for it.
+    /// Those of a range or a reservation are for an address in that network.
+    #[tokio::test]
+    async fn inform_gets_the_options_of_the_chosen_network() -> Result<()> {
+        use v4::{DhcpOption, OptionCode};
+        let dns =
+            |last| format!("options: {{ values: {{ 6: {{ type: ip, value: 9.9.9.{last} }} }} }}");
+        let network = |net: &str, first| {
+            format!(
+                "
+        {net}.0/24:
+            {}
+            ranges:
+                - {{ start: {net}.100, end: {net}.150, {} }}
+            reservations:
+                - {{ ip: {net}.200, match: {{ chaddr: '02:00:00:00:00:01' }}, {} }}",
+                dns(first),
+                dns(first + 1),
+                dns(first + 2),
+            )
+        };
+        let yaml = format!(
+            "v4:\n    networks:{}{}{}\n",
+            network("192.168.0", 10),
+            network("192.168.1", 20),
+            network("127.0.0", 30),
+        );
+        let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(yaml)?))?;
+        for (giaddr, ciaddr, expected) in [
+            // in the network of the relay agent
+            ("192.168.0.1", "192.168.0.60", 10),
+            ("192.168.0.1", "192.168.0.100", 11),
+            ("192.168.0.1", "192.168.0.200", 12),
+            // in another one, in none, and without an address
+            ("192.168.0.1", "192.168.1.60", 10),
+            ("192.168.0.1", "192.168.1.100", 10),
+            ("192.168.0.1", "192.168.1.200", 10),
+            ("192.168.0.1", "172.16.0.5", 10),
+            ("192.168.0.1", "0.0.0.0", 10),
+            // directly from the client, which gets the answer at this address
+            ("0.0.0.0", "192.168.1.60", 20),
+            ("0.0.0.0", "192.168.1.100", 21),
+            ("0.0.0.0", "192.168.1.200", 22),
+            ("0.0.0.0", "0.0.0.0", 30),
+        ] {
+            let what = format!("{giaddr} {ciaddr}");
+            let mut ctx = inform_ctx(ciaddr)?;
+            ctx.msg_mut().set_giaddr(giaddr.parse::<Ipv4Addr>()?);
+            assert_eq!(plugin.handle(&mut ctx).await?, Action::Respond, "{what}");
+            let opts = ctx.resp_msg().unwrap().opts();
+            assert!(opts.has_msg_type(v4::MessageType::Ack), "{what}");
+            let expected = DhcpOption::DomainNameServer(vec![[9, 9, 9, expected].into()]);
+            let got = opts.get(OptionCode::DomainNameServer);
+            assert_eq!(got, Some(&expected), "{what}");
+        }
+        Ok(())
+    }
+
+    /// Option 118 counts for the requesters in the config, and the network is chosen
+    /// for all plugins. For others there is a warning now and then, but only if the
+    /// message was relayed.
+    #[tokio::test]
+    #[traced_test]
+    async fn requesters_in_the_config_select_the_subnet() -> Result<()> {
+        const WARNING: &str = "has to be in `subnet_selection_from`";
+        let selection: Ipv4Addr = "192.168.1.0".parse()?;
+        let (relay, none): (Ipv4Addr, _) = ("192.168.0.1".parse()?, Ipv4Addr::UNSPECIFIED);
+        let loopback: Ipv4Addr = "127.0.0.1".parse()?;
+        for (key, giaddr, expected, source) in [
+            ("[]", none, loopback, SubnetSource::Interface),
+            ("[0.0.0.0/0]", none, loopback, SubnetSource::Interface),
+            (
+                "[192.168.0.1/32]",
+                relay,
+                selection,
+                SubnetSource::SubnetSelection,
+            ),
+            ("[192.168.0.2/32]", relay, relay, SubnetSource::Giaddr),
+        ] {
+            let yaml = SAMPLE_YAML.replacen(
+                "v4:\n",
+                &format!("v4:\n    subnet_selection_from: {key}\n"),
+                1,
+            );
+            let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(yaml)?))?;
+            assert!(!logs_contain(WARNING), "{key} {giaddr}");
+            let mut ctx = relayed_ctx(
+                v4::MessageType::Discover,
+                [DhcpOption::SubnetSelection(selection)],
+            )?;
+            ctx.msg_mut().set_giaddr(giaddr);
+            plugin.handle(&mut ctx).await?;
+            let selected = ctx.selected_subnet()?;
+            assert_eq!(
+                (selected.addr, selected.source),
+                (expected, source),
+                "{key}"
+            );
+            let ignored = source != SubnetSource::SubnetSelection;
+            assert_eq!(
+                selected.ignored_selection,
+                ignored.then_some(selection),
+                "{key}"
+            );
+        }
+        assert!(logs_contain(WARNING));
+        Ok(())
+    }
+
+    /// An ignored option 118 is counted, relayed or not. A requester also has to be in
+    /// `allowed_relays`, if that is set: otherwise its messages are dropped, and there is
+    /// nothing to say about the option.
+    #[tokio::test]
+    #[traced_test]
+    async fn requester_has_to_be_an_allowed_relay() -> Result<()> {
+        let count = || metrics::DHCPV4_SUBNET_SELECTION_IGNORED.get();
+        let selection: Ipv4Addr = "192.168.1.0".parse()?;
+        for (allowed, giaddr, answered) in [
+            ("[192.168.0.1/32]", "192.168.0.1", true),
+            ("[192.168.0.2/32]", "192.168.0.1", false),
+            // the list is about relay agents
+            ("[192.168.0.2/32]", "0.0.0.0", true),
+        ] {
+            for listed in [false, true] {
+                let requesters = if listed { "[192.168.0.1/32]" } else { "[]" };
+                let keys = format!(
+                    "v4:\n    allowed_relays: {allowed}\n    subnet_selection_from: {requesters}\n"
+                );
+                let yaml = SAMPLE_YAML.replacen("v4:\n", &keys, 1);
+                let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(yaml)?))?;
+                let mut ctx = relayed_ctx(
+                    v4::MessageType::Discover,
+                    [DhcpOption::SubnetSelection(selection)],
+                )?;
+                ctx.msg_mut().set_giaddr(giaddr.parse::<Ipv4Addr>()?);
+                let before = count();
+                let action = plugin.handle(&mut ctx).await?;
+                let what = format!("{allowed} {giaddr} {listed}");
+                assert_eq!(action != Action::NoResponse, answered, "{what}");
+                // other tests in this process may count as well
+                if answered && (!listed || giaddr == "0.0.0.0") {
+                    assert!(count() > before, "{what}");
+                }
+                let warned = plugin.selection_warning.lock().unwrap().is_some();
+                let relayed = giaddr != "0.0.0.0";
+                assert_eq!(warned, answered && !listed && relayed, "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_option_is_warned_about_now_and_then() -> Result<()> {
+        let plugin = MsgType::new(Arc::new(DhcpConfig::parse_str(SAMPLE_YAML)?))?;
+        assert!(plugin.selection_warning_is_due());
+        assert!(!plugin.selection_warning_is_due());
+        *plugin.selection_warning.lock().unwrap() =
+            Instant::now().checked_sub(SELECTION_WARNING_INTERVAL);
+        assert!(plugin.selection_warning_is_due());
+        assert!(!plugin.selection_warning_is_due());
         Ok(())
     }
 
@@ -1327,6 +1565,25 @@ v4:
                 [DhcpOption::ServerIdentifier(id.parse()?)],
             )?;
             assert_eq!(answered_with(&cfg, ctx).await?, None, "{id}");
+        }
+        // that holds for a renewal as well, with a relay agent and without
+        let ciaddr = Ipv4Addr::new(192, 168, 0, 2);
+        for direct in [false, true] {
+            for requested in [None, Some(ciaddr)] {
+                for (id, own) in [("192.0.2.1", false), ("192.168.1.1", true)] {
+                    let id: Ipv4Addr = id.parse()?;
+                    let opts = [DhcpOption::ServerIdentifier(id)];
+                    let requested = requested.map(DhcpOption::RequestedIpAddress);
+                    let mut ctx =
+                        relayed_ctx(v4::MessageType::Request, opts.into_iter().chain(requested))?;
+                    ctx.msg_mut().set_ciaddr(ciaddr);
+                    if direct {
+                        ctx.msg_mut().set_giaddr(Ipv4Addr::UNSPECIFIED);
+                    }
+                    let answered = answered_with(&cfg, ctx).await?;
+                    assert_eq!(answered, own.then_some(id), "{direct} {id}");
+                }
+            }
         }
         Ok(())
     }
