@@ -233,7 +233,7 @@ by `dora-core`. Each plugin can answer, mutate, or pass the message along.
 ```mermaid
 flowchart LR
     C["client / relay"] -->|DISCOVER / REQUEST| U["UDP listener<br/>(dora-core)"]
-    U --> MT["MsgType<br/><i>parse, mode gate</i>"]
+    U --> MT["MsgType<br/><i>parse, choose the network,<br/>mode gate</i>"]
     MT --> SA["StaticAddr<br/><i>find reservation</i>"]
     SA --> LE["Leases<br/><i>claim reserved address /<br/>allocate / renew</i>"]
     LE --> IPM["ip-manager"]
@@ -251,6 +251,27 @@ the reply. If the store fails, there is no reply.
 The v6 server uses the same shape with `MsgType → LeasesV6`. `MsgType` consults the
 API-managed **server mode** (normal / maintenance / drain) to decide whether to
 answer at all.
+
+### The network of a DHCPv4 client
+
+`MsgType` also decides which network a DHCPv4 message belongs to. It does so once, and every
+later plugin uses the result (`MsgContext::subnet`):
+
+- **With a relay agent** (`giaddr` set), the relay agent says it: by link selection, else by
+  `giaddr`. Option 118 comes between the two, but only from requesters in
+  `v4.subnet_selection_from`, which is empty by default.
+- **Without one**, it is the network of the receiving interface. Only in a renewal, DHCPINFORM
+  or DHCPRELEASE does the client's own address (`ciaddr`) say it.
+
+A renewal without a relay agent, for a network that the receiving interface has no address
+in, can only extend a lease that is in the store. It never creates one, so `Leases` doesn't
+answer if there is none. All of these fields are claims of the sender, not proof of where it
+is. The rules in full are in
+[rfc_compliance.md](./rfc_compliance.md#which-network-a-dhcpv4-client-is-on).
+
+The forensic log, if enabled, has the network in `subnet`, what decided it in `subnet_source`
+(`link_selection`, `subnet_selection`, `giaddr`, `ciaddr` or `interface`), and an option 118
+that didn't count in `ignored_subnet_selection`.
 
 ## Kubernetes deployment
 
@@ -321,7 +342,8 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
   relay test) as child processes, exercising the real split end-to-end. The
   `embedded` tests spawn `dora-embedded` instead and restart it (SIGTERM and
   SIGKILL) to prove leases persist. The `relay` and `relay_v6` tests put `dora-relay` into a
-  network namespace between client links and a server, `relay_pd` tests the
+  network namespace between client links and a server, `subnet_selection` tests with them which
+  network a DHCPv4 client gets, `relay_pd` tests the
   memory of delegated prefixes, `relay_pd_filter` the filters with real packets and
   `relay_pd_routes` the routes (both need `nft`), and `relay_entrypoint` runs it under the
   entrypoint of the images.

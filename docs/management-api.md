@@ -131,6 +131,10 @@ operations, and prefer running the API over mTLS in production.
   another client. `ddns_cleanup` also removes the DNS records dora
   registered for the lease. Use it for a reserved address that a replaced device
   still holds. Leave `client_id` out to release whatever lease the address has.
+  The client isn't told. If it goes on using a DHCPv4 address and renews through a
+  router, it gets no answer until it broadcasts at its rebinding time and a relay
+  agent forwards that. See
+  [DHCPREQUEST client states](./rfc_compliance.md#dhcprequest-client-states-432).
 - **`trigger-ddns-update`**: performs DNS updates/deletes against the configured
   DDNS servers (v4). Its `client_id` is what the client sent as option 61, or its
   hardware address with `id_type: chaddr`. The `client_id` in the lease list can't be
