@@ -54,7 +54,7 @@ pub mod wire {
         match Option::deserialize(deserializer)? {
             Some(section) => Ok(Some(section)),
             None => Err(D::Error::custom(
-                "`v4`, `v6`, `option_82` or `prefix_delegation` is empty; leave it out, or write `{}` for \
+                "`v4`, `v6`, `option_82`, `prefix_delegation` or `routes` is empty; leave it out, or write `{}` for \
                  the defaults",
             )),
         }
@@ -91,16 +91,30 @@ pub mod wire {
         pub max_bindings: usize,
         #[serde(default)]
         pub next_hop_change: NextHopChange,
+        /// Install a route for each binding. Needs `CAP_NET_ADMIN`.
+        #[serde(default, deserialize_with = "section")]
+        pub routes: Option<Routes>,
         /// Drop packets from client links whose source isn't delegated or on-link there. This
-        /// and the next one need `nft` and `CAP_NET_ADMIN`.
-        #[serde(default)]
-        pub ingress_filter: bool,
-        /// Drop packets for a delegated prefix that its client sends back.
-        #[serde(default)]
-        pub loop_filter: bool,
+        /// and the next one need `nft` and `CAP_NET_ADMIN`. Default: on with `routes`.
+        pub ingress_filter: Option<bool>,
+        /// Drop packets for a delegated prefix that its client sends back. Default: the same.
+        pub loop_filter: Option<bool>,
         /// Destinations that `loop_filter` ignores.
         #[serde(default)]
         pub loop_filter_exclude: Vec<Ipv6Net>,
+    }
+
+    /// Where the routes for delegated prefixes are installed, and how they are recognized.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Routes {
+        #[serde(default = "default_table")]
+        pub table: u32,
+        /// The number that says who made a route. No other program may use it.
+        #[serde(default = "default_protocol")]
+        pub protocol: u8,
+        #[serde(default = "default_metric")]
+        pub metric: u32,
     }
 
     /// What to do when a server confirms a prefix for another client address than the one that
@@ -324,6 +338,20 @@ pub mod wire {
         "/var/lib/dora-relay/bindings.json".into()
     }
 
+    // the table "main"
+    fn default_table() -> u32 {
+        254
+    }
+
+    fn default_protocol() -> u8 {
+        87
+    }
+
+    // what Linux gives to an IPv6 route without one
+    fn default_metric() -> u32 {
+        1024
+    }
+
     fn default_control_socket() -> PathBuf {
         "/run/dora-relay/control.sock".into()
     }
@@ -348,7 +376,7 @@ pub mod wire {
     }
 }
 
-pub use wire::{AllowedPrefix, ClientReply, NextHopChange};
+pub use wire::{AllowedPrefix, ClientReply, NextHopChange, Routes};
 
 /// A config that passed validation. Each protocol has a part of its own, complete in
 /// itself, and at least one is there.
@@ -424,6 +452,7 @@ pub struct PrefixDelegation {
     pub control_socket: PathBuf,
     pub max_bindings: usize,
     pub next_hop_change: NextHopChange,
+    pub routes: Option<Routes>,
     pub ingress_filter: bool,
     pub loop_filter: bool,
     pub loop_filter_exclude: Vec<Ipv6Net>,
@@ -542,6 +571,7 @@ impl Config {
             );
             warn_link_layer(&mut warnings, v6, interfaces);
             warn_bindings(&mut warnings, v6);
+            warn_routes(&mut warnings, v6, interfaces);
             warn_filters(&mut warnings, v6, interfaces);
             // "must have an address of sufficient scope to be reachable by the servers"
             // (RFC 9915 §7.1). The kernel takes one of the outgoing interface.
@@ -641,6 +671,28 @@ fn warn_bindings(warnings: &mut Vec<String>, v6: &V6) {
              clients on some interfaces can use up the room of others",
             general.max_bindings
         ));
+    }
+}
+
+/// The part of [`Config::warnings`] about the routes for delegated prefixes.
+fn warn_routes(warnings: &mut Vec<String>, v6: &V6, interfaces: &[Interface]) {
+    let general = v6.prefix_delegation.as_ref();
+    if general.and_then(|general| general.routes).is_none() {
+        return;
+    }
+    let clients = v6.client_interfaces.iter();
+    let pools = clients.filter_map(|client| client.prefix_delegation.as_ref());
+    for pool in pools.flat_map(|pd| &pd.allowed) {
+        for iface in interfaces {
+            let nets = iface.v6.iter().map(|v6| v6.net.trunc());
+            if let Some(net) = nets.into_iter().find(|net| net.contains(&pool.prefix)) {
+                warnings.push(format!(
+                    "prefix_delegation.routes: {} is in the network {net} of {}. A route for a \
+                     delegated prefix there takes the packets for hosts of that network",
+                    pool.prefix, iface.name
+                ));
+            }
+        }
     }
 }
 
@@ -1241,7 +1293,13 @@ fn check_prefix_delegation(
         &format!("{key}.loop_filter_exclude"),
         &wire.loop_filter_exclude,
     )?;
-    if wire.ingress_filter || wire.loop_filter {
+    if let Some(routes) = &wire.routes {
+        check_routes(&format!("{key}.routes"), routes)?;
+    }
+    // whoever has the routes also has to have the filters (RFC 8987 §4.2, R-3 and R-5)
+    let ingress_filter = wire.ingress_filter.unwrap_or(wire.routes.is_some());
+    let loop_filter = wire.loop_filter.unwrap_or(wire.routes.is_some());
+    if ingress_filter || loop_filter {
         check_names(key, v6)?;
     }
     v6.prefix_delegation = Some(PrefixDelegation {
@@ -1249,10 +1307,40 @@ fn check_prefix_delegation(
         control_socket: wire.control_socket,
         max_bindings: wire.max_bindings,
         next_hop_change: wire.next_hop_change,
-        ingress_filter: wire.ingress_filter,
-        loop_filter: wire.loop_filter,
+        routes: wire.routes,
+        ingress_filter,
+        loop_filter,
         loop_filter_exclude: wire.loop_filter_exclude,
     });
+    Ok(())
+}
+
+/// Protocol numbers of `linux/rtnetlink.h` that belong to the kernel or to other programs.
+fn is_taken(protocol: u8) -> bool {
+    matches!(protocol, 0..=4 | 8..=18 | 42 | 84 | 99 | 186..=189 | 192)
+}
+
+/// No route of another origin may look like ours: those without a binding are removed.
+fn check_routes(key: &str, routes: &Routes) -> Result<(), ConfigError> {
+    if is_taken(routes.protocol) {
+        let reason = format!(
+            "{} belongs to the kernel or to another program, whose routes would be removed",
+            routes.protocol
+        );
+        return invalid(format!("{key}.protocol"), reason);
+    }
+    if matches!(routes.table, 0 | 255) {
+        return invalid(
+            format!("{key}.table"),
+            "0 is no table, and 255 has the addresses of this host",
+        );
+    }
+    if routes.metric == 0 {
+        return invalid(
+            format!("{key}.metric"),
+            "must be 1 at least; Linux takes 0 as 1024",
+        );
+    }
     Ok(())
 }
 
@@ -1760,7 +1848,8 @@ client_interfaces:
             let err = refused("    v4: {}\n", &format!("    v4:{empty}\n"));
             assert!(
                 err.contains(
-                    "client_interfaces[0]: `v4`, `v6`, `option_82` or `prefix_delegation` is empty"
+                    "client_interfaces[0]: `v4`, `v6`, `option_82`, `prefix_delegation` or `routes` is \
+                     empty"
                 ),
                 "{err}"
             );
@@ -1870,6 +1959,7 @@ client_interfaces:
             control_socket: "/run/dora-relay/control.sock".into(),
             max_bindings: 4096,
             next_hop_change: NextHopChange::Probe,
+            routes: None,
             ingress_filter: false,
             loop_filter: false,
             loop_filter_exclude: vec![],
@@ -1906,6 +1996,7 @@ client_interfaces:
             control_socket: "/b/c".into(),
             max_bindings: 16_384,
             next_hop_change: NextHopChange::Follow,
+            routes: None,
             ingress_filter: false,
             loop_filter: false,
             loop_filter_exclude: vec![],
@@ -1963,6 +2054,84 @@ client_interfaces:
                 panic!("{general} {client}: {warnings:?}");
             };
             assert!(warning.contains(expected), "{expected}: {warning}");
+        }
+    }
+
+    #[test]
+    fn routes() {
+        let with = |general: &str| {
+            let yaml = PD.replace("n: {}", &format!("n: {{{general}}}"));
+            parse(&yaml).map(|config| config.v6.unwrap().prefix_delegation.unwrap())
+        };
+        let defaults = Routes {
+            table: 254,
+            protocol: 87,
+            metric: 1024,
+        };
+        // the filters are on with it, unless they are switched off
+        for (general, routes, ingress, loops) in [
+            ("", None, false, false),
+            ("ingress_filter: null", None, false, false),
+            ("ingress_filter: true", None, true, false),
+            ("routes: {}", Some(defaults), true, true),
+            ("routes: {}, loop_filter: null", Some(defaults), true, true),
+            (
+                "routes: {}, loop_filter: false",
+                Some(defaults),
+                true,
+                false,
+            ),
+            (
+                "routes: {}, ingress_filter: false, loop_filter: false",
+                Some(defaults),
+                false,
+                false,
+            ),
+        ] {
+            let config = with(general).unwrap();
+            let found = (config.routes, config.ingress_filter, config.loop_filter);
+            assert_eq!(found, (routes, ingress, loops), "{general}");
+        }
+        let other = with("routes: {table: 256, protocol: 5, metric: 1}").unwrap();
+        let expected = Routes {
+            table: 256,
+            protocol: 5,
+            metric: 1,
+        };
+        assert_eq!(other.routes, Some(expected));
+
+        for (wrong, key) in [
+            ("table: 0", "table"),
+            ("table: 255", "table"),
+            ("metric: 0", "metric"),
+            // the kernel, BIRD, DHCP software, Babel, OVN, BGP and EIGRP
+            ("protocol: 0", "protocol"),
+            ("protocol: 4", "protocol"),
+            ("protocol: 12", "protocol"),
+            ("protocol: 16", "protocol"),
+            ("protocol: 42", "protocol"),
+            ("protocol: 84", "protocol"),
+            ("protocol: 186", "protocol"),
+            ("protocol: 192", "protocol"),
+        ] {
+            let err = with(&format!("routes: {{{wrong}}}")).unwrap_err();
+            let expected = format!("prefix_delegation.routes.{key}: ");
+            assert!(err.to_string().starts_with(&expected), "{wrong}: {err}");
+        }
+    }
+
+    /// Our own network has the pool in it, so routes take packets away from its hosts.
+    #[test]
+    fn routes_in_a_network_of_this_host() {
+        let mut host = host();
+        host[2].v6[1].net = "2001:db8:1::1/33".parse().unwrap();
+        for (general, expected) in [("", 0), ("routes: {}, ingress_filter: false", 1)] {
+            let yaml = PD.replace("n: {}", &format!("n: {{{general}}}"));
+            let warnings = parse(&yaml).unwrap().warnings(&host);
+            let found = warnings
+                .iter()
+                .filter(|w| w.contains("prefix_delegation.routes: 2001:db8:4000::/40 is in"));
+            assert_eq!(found.count(), expected, "{warnings:?}");
         }
     }
 

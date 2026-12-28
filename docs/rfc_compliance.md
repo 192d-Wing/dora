@@ -477,7 +477,7 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
 | 4649 §3, §4 | may | Remote-ID (option 37) | ✅ | `remote_id`, off by default. That it is globally unique is the operator's responsibility; two interfaces can't have the same |
 | 4580 §2, §3 | may | Subscriber-ID (option 38), at least 1 byte | ✅ | `subscriber_id`, off by default |
-| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | ❌ | No routes. The next rows are the parts that are there, with `prefix_delegation`, which is off by default |
+| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | 🟡 | Only with `prefix_delegation` and `routes`, both off by default, and with the deviations below. Without `routes`, the central requirement R-1 isn't met |
 | 8987 §4.1 | MUST | Forward messages in both directions without changing their contents | 🟡 | Every message that is relayed, whether a prefix is remembered or not. Some are dropped: above `rate_limit`, and Relay-forward by default, see below |
 | 8987 §4.1 | MUST | Several prefixes for each IA_PD and each client | ✅ | Each with its own lifetime |
 | 8987 §4.1 | SHOULD | The same DUID on several interfaces | ✅ | These are different clients |
@@ -485,15 +485,17 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 8987 §4.1 | MUST | Configurable limit for each interface | ✅ | `max_bindings` |
 | 8987 §4.1 | MUST | Lifetimes from the messages; expire only at their end | 🟡 | See below for a new next hop, a crash, a suspended host and a clock that is behind |
 | 8987 §4.1 | MUST | A Release of the client ends its leases | 🟡 | At once, but only if interface, address, DUID and IAID match, see below. If the IA_PD names prefixes, only those: the client keeps the others (RFC 9915 §18.2.7) |
-| 8987 §4.2 R-1, R-2 | MUST | Routes for delegated prefixes, with the length of the IA_PD | ❌ | Not implemented. Something else has to route them |
-| 8987 §4.2 R-3 | MUST | Ingress filter that follows the leases, with the length of the IA_PD (BCP 38) | 🟡 | `ingress_filter`, off by default. Only for prefixes with a binding, and about a second behind, see below |
-| 8987 §4.2 R-4 | MAY | Advertise delegated prefixes into a routing protocol | ❌ | Not implemented |
-| 8987 §4.2 R-5 | SHOULD | Policy to drop looping packets, configurable per client or destination | 🟡 | `loop_filter`, off by default, with `loop_filter_exclude` per destination. On Ethernet only if the client's link-layer address is known, see below |
+| 8987 §4.2 R-1 | MUST | Routes that follow the leases and next hops, removed at Release and expiry | 🟡 | `routes`, off by default. Without it something else has to route the prefixes. See below |
+| 8987 §4.2 R-2 | MUST | Routes with the length of the IA_PD | ✅ | With `routes` |
+| 8987 §4.2 R-3 | MUST | Ingress filter that follows the leases, with the length of the IA_PD (BCP 38) | 🟡 | `ingress_filter`, on by default with `routes`, otherwise off. Only for prefixes with a binding, and about a second behind, see below |
+| 8987 §4.2 R-4 | MAY | Advertise delegated prefixes into a routing protocol | ❌ | Not implemented. A routing daemon could select the routes by `routes.protocol`; that wasn't tried |
+| 8987 §4.2 R-5 | SHOULD | Policy to drop looping packets, configurable per client or destination | 🟡 | `loop_filter`, on by default with `routes`, otherwise off, with `loop_filter_exclude` per destination. On Ethernet only if the client's link-layer address is known, see below |
 | 8987 §4.2 R-5; 4443 §3.1 | MAY; SHOULD | ICMPv6 error for dropped packets, configurable | ❌ | Never sent, see below |
 | 8987 §4.3 | SHOULD | Keep the leases over a restart | ✅ | State file. No Bulk Leasequery. A crash can lose renewals of the last minute, see below |
-| 8987 §4.3 | MUST | Keep routes while the client can't be reached | ❌ | There are none. The binding is kept |
-| 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented |
+| 8987 §4.3 S-2 | MUST | Keep routes while the client can't be reached | 🟡 | The binding stays. If the interface is set down, Linux removes the route, and the relay agent installs it again within about 10 seconds after the interface is back |
+| 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented. Two relay agents on one link aren't kept in step, see below |
 | 8987 §4.4 | SHOULD | View the delegated prefixes, and clear them by lease, client or interface | 🟡 | `dora-relay bindings`. It shows only the valid lifetime, not the preferred one |
+| 6603 | — | Prefix Exclude option | ❌ | Relayed unchanged, but not supported with `routes`, see below |
 
 Deviations:
 
@@ -505,10 +507,20 @@ Deviations:
   that isn't link-local, which can have come through a router. The message is relayed without the option. See
   [When it is missing](./relay.md#when-it-is-missing).
 - **Delegated prefixes:** IA_PD messages are relayed like all others. With
-  `prefix_delegation` the relay agent remembers the prefixes, and can filter by them, but
-  installs no routes. The requirements of RFC 8987 as a whole are not met. Something else has to
-  route delegated prefixes to the clients.
-- **The ingress filter** is off by default, and only for packets that this host forwards.
+  `prefix_delegation` the relay agent remembers the prefixes, and can install routes and filters
+  for them. All of that is off by default. Without `routes`, something else has to route the
+  prefixes to the clients.
+- **Routes:** in these cases a client has a lease, but its prefix isn't routed, or not to it. See
+  [relay.md](./relay.md#where-it-differs-from-rfc-8987).
+  - With `next_hop_change: probe`, the default, the old client keeps the route while it answers, at
+    most until its lifetime ends. That is on purpose. `follow` conforms. If the new client was
+    refused, the route ends with the old lifetime.
+  - There is no route on another link, since each link has a pool of its own.
+  - There is none if the prefix is outside `allowed` or above a limit, if there is another route for
+    it, or if this host has an address in it. So the Prefix Exclude option (RFC 6603) can't be used.
+  - There is none for clients behind another relay agent.
+  - New prefixes get none while a filter that is on can't be changed.
+- **The ingress filter** is on by default with `routes`, otherwise off, and only for packets that this host forwards.
   - It blocks a client that has a lease if its prefix has no binding: outside `allowed`, above a
     limit, or behind another relay agent.
   - A released prefix still passes for about a second. If `nft` fails, or the relay agent doesn't
@@ -517,7 +529,7 @@ Deviations:
   - After a boot nothing is filtered until the relay agent has started, unless the firewall has the
     table that [relay.md](./relay.md#before-the-relay-agent-has-started) proposes. Clients are
     blocked then.
-- **The loop filter** is off by default. It compares the source with the link-layer address from
+- **The loop filter** is on by default with `routes`, otherwise off. It compares the source with the link-layer address from
   the client's DHCPv6 request, not with that of the next hop. Without one, loops on Ethernet
   aren't found. On a point-to-point interface with many clients, traffic between them is dropped too.
 - **No ICMPv6 errors** are sent for packets that the filters drop, and that can't be set. The source
@@ -535,11 +547,14 @@ Deviations:
 - **A Release from another address than that of the binding** ends nothing here, although RFC
   8987 §4.1 has a Release end the leases. Every host on the link can send one with a copied
   DUID. If a client has a new link-local address since its last Reply, its binding stays until
-  the lifetime ends.
+  the lifetime ends, and its route too.
 - **The lifetime of a binding can differ from that of the lease.** After a crash, a renewal of
   about the last minute is missing, so the binding can end too early. It can last too long if
   the host was suspended, if its clock is behind at the start, or if the server shortened the
-  lifetime just before a crash. The next Reply corrects it.
+  lifetime just before a crash. The next Reply corrects it. The route ends with the binding.
+- **Two relay agents on one link** each have only the bindings from the messages that pass through
+  them, and nothing keeps them in step (RFC 8987 §4.3 recommends Active Leasequery). One of them can
+  lack a route, or let it end, until a later Reply passes through it.
 - **Relay-forward messages** from a client link are dropped by default. Their sender
   chooses the `link-address`, by which the server selects the network. RFC 6221 §6.1.2
   has the same rule for untrusted ports. `downstream_relays: true` conforms.

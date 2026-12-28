@@ -5,13 +5,16 @@
 //! nothing here waits: what needs the disk or another process gets a copy of the table, see
 //! [`store`] and [`control`].
 //!
-//! What the filters of the kernel need is in [`filter`]. No routes are installed.
+//! What the kernel needs is in [`filter`] and [`routes`].
 
 mod asked;
 pub mod control;
 pub mod filter;
+#[cfg(any(target_os = "linux", test))]
+pub mod netlink;
 #[cfg(target_os = "linux")]
 pub mod probe;
+pub mod routes;
 pub(crate) mod snoop;
 pub mod store;
 pub(crate) mod table;
@@ -29,6 +32,7 @@ use crate::{config::V6, link_layer::Mac};
 use asked::Asked;
 use control::Selector;
 use filter::Entry;
+use routes::Origin;
 use store::{Saved, Snapshot};
 use table::{Binding, Duid, Hop, Neighbor, Outcome, Released, Table};
 
@@ -116,6 +120,8 @@ pub struct Pd {
     unfiltered: bool,
     /// see [`Self::set_nft_table`]
     nft_table: bool,
+    /// see [`Self::set_routes`]
+    routes: Vec<Origin>,
     /// what both clocks were at the last snapshot
     clocks: (Instant, SystemTime),
 }
@@ -148,6 +154,7 @@ impl Pd {
             renewed: false,
             unfiltered: true,
             nft_table: false,
+            routes: Vec::new(),
             clocks: (now, wall),
         })
     }
@@ -372,6 +379,7 @@ impl Pd {
             now,
             wall,
             nft_table: self.nft_table,
+            routes: self.routes.clone(),
             bindings: self.table.bindings().cloned().collect(),
         }
     }
@@ -388,6 +396,13 @@ impl Pd {
     pub fn set_nft_table(&mut self, exists: bool) {
         self.changed |= self.nft_table != exists;
         self.nft_table = exists;
+    }
+
+    /// Which routes there can be of ours. They are saved, so that a start with other settings
+    /// knows what to remove.
+    pub fn set_routes(&mut self, origins: Vec<Origin>) {
+        self.changed |= self.routes != origins;
+        self.routes = origins;
     }
 
     /// Take over what was saved before a restart. Returns a line for each binding that isn't

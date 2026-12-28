@@ -4,16 +4,28 @@
 elsewhere, and the replies back. It runs on a router, or on any Linux host with an
 interface on each client link. It is a process of its own with its own config: no
 database, no management API, and no part of dora's servers. The servers can be dora's or
-others. It relays DHCPv4, DHCPv6 or both.
+others.
 
-What this version doesn't do:
+What it does:
 
-- **It installs no routes for delegated prefixes.** IA_PD works between client and server, but
-  something else has to route the prefix to the client. The relay agent can
-  [remember which client has which prefix](#delegated-prefixes), show that, and
-  [filter by it](#filters-for-delegated-prefixes). The requirements of RFC 8987 as a whole are
-  not met.
-- [Option 82](#option-82) for DHCPv4 is off by default, and isn't authenticated (RFC 4030).
+- **It relays [DHCPv4](#dhcpv4-in-detail), [DHCPv6](#dhcpv6-in-detail) or both**, to up to 8
+  servers for each protocol.
+- **DHCPv4:** it can tell the servers where a request comes from, with [option 82](#option-82).
+  That is off by default.
+- **DHCPv6:** it [tells the servers](#what-dhcpv6-servers-are-told-about-the-client) the hardware
+  address of the client, and if you configure them, a Remote-ID and a Subscriber-ID.
+- **[Delegated prefixes](#delegated-prefixes)**, for DHCPv6: IA_PD is always relayed. If you switch
+  them on, the relay agent also keeps a list of which client has which prefix, installs
+  [routes](#routes-for-delegated-prefixes) to the clients, and
+  [filters](#filters-for-delegated-prefixes) against forged sources and loops. Without its routes,
+  something else has to route the prefixes to the clients.
+
+What it doesn't do:
+
+- It meets the requirements of RFC 8987, for prefix delegation, only in part, also with routes and
+  filters. See [where it differs](#where-it-differs-from-rfc-8987).
+- It has no authentication of its own: neither for option 82 (RFC 4030) nor between relay agent and
+  servers, see [What is trusted](#what-is-trusted).
 - It has no Helm chart, and no ready-made binary, deb or rpm. There is a
   [container image](#as-a-container), and an example of a
   [systemd service](#as-a-systemd-service) for a binary that you build.
@@ -30,6 +42,12 @@ Contents:
 - [DHCPv6 in detail](#dhcpv6-in-detail)
 - [What DHCPv6 servers are told about the client](#what-dhcpv6-servers-are-told-about-the-client)
 - [Delegated prefixes](#delegated-prefixes)
+  - [What is remembered, and until when](#what-is-remembered-and-until-when)
+  - [If another client gets the prefix](#if-another-client-gets-the-prefix)
+  - [The state file](#the-state-file)
+  - [View and clear them](#view-and-clear-them)
+  - [Routes for delegated prefixes](#routes-for-delegated-prefixes)
+  - [Filters for delegated prefixes](#filters-for-delegated-prefixes)
 - [What is trusted](#what-is-trusted)
 - [Setting up the servers](#setting-up-the-servers)
 - [Logs and counters](#logs-and-counters)
@@ -132,10 +150,10 @@ systemctl enable --now dora-relay
 journalctl -u dora-relay
 ```
 
-The service has a user of its own, only the [capabilities](#privileges) for DHCPv4 and
-DHCPv6, and no access to most of the system. The comments in the file say what to take out
-if you relay only DHCPv6 or reply by broadcast. It is tried again every 5 seconds if it
-fails.
+The service has a user of its own, only the [capabilities](#privileges) for DHCPv4 and DHCPv6, and
+no access to most of the system. The comments in the file say what to take out if you relay only
+DHCPv6 or reply by broadcast, and what to add for routes and filters. It is tried again every 5
+seconds if it fails.
 
 ### Options
 
@@ -143,7 +161,7 @@ fails.
 | --- | --- | --- |
 | `-c`, `--config-path` | `DORA_RELAY_CONFIG` | `/etc/dora-relay/relay.yaml` |
 | `--dora-log` | `DORA_LOG` | `info` |
-| `--check` | — | validate the config against the interfaces of this host, then exit with 0 or 1. It prints warnings too; they don't change the exit code. It needs no capability and opens no DHCP socket, so it works while the relay agent runs |
+| `--check` | — | validate the config against the interfaces of this host, then exit with 0 or 1. It prints warnings too; they don't change the exit code. It opens no DHCP socket, so it works while the relay agent runs. It needs no capability, except `CAP_NET_ADMIN` with [routes or filters for delegated prefixes](#privileges), and `nft` with filters |
 
 A `.env` file is not read.
 
@@ -159,7 +177,9 @@ A `.env` file is not read.
 | DHCPv4 clients | the servers, and back | clients renew with the server directly, not through the relay agent. This host has to forward IP for that, or another router has to. With [`server_id_override`](#server-identifier-override) it is needed only for answers to DHCPINFORM, with servers that send them directly |
 | DHCPv6 server | the address this host sends from: `v6.source_address`, or else the one the kernel chooses | replies are sent there |
 | this host | each prefix from which DHCPv6 clients or relay agents send, **through the client interface** | a reply leaves on the client's link or not at all, see below |
-| this host and other routers | delegated prefixes, to the client they were delegated to | nothing here does it, also not with [`prefix_delegation`](#delegated-prefixes) |
+| this host | delegated prefixes, to the client they were delegated to | the relay agent does it with [`prefix_delegation.routes`](#routes-for-delegated-prefixes), and otherwise nothing here |
+| other routers | the pools of delegated prefixes, to this host | nothing here does it |
+| this host | the same pools, as `unreachable` | nothing here does it. Without them, packets to the part of a pool that nobody has [go to and fro](#a-route-for-each-pool) |
 
 DHCPv6 clients that use a link-local address, as is usual, need no route, and this host
 has one for the networks of its own addresses. A route is missing if a client sends from
@@ -207,12 +227,13 @@ names it.
 | DHCPv6 with `client_link_layer_address: false` on every client interface | `CAP_NET_BIND_SERVICE` |
 | the same with `prefix_delegation`, and `next_hop_change: probe`, its default | `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW` |
 | the same with `prefix_delegation`, and `next_hop_change: follow` | `CAP_NET_BIND_SERVICE` |
-| `ingress_filter` or `loop_filter` | `CAP_NET_ADMIN` besides the others. The program `nft` inherits it |
+| `prefix_delegation.routes` | `CAP_NET_ADMIN` besides the others |
+| `ingress_filter` or `loop_filter`, which `routes` switches on | the same. The program `nft` inherits it |
 
 With both protocols, `CAP_NET_RAW` can be left out only if neither needs it.
 
-**A container keeps `NET_ADMIN` if it is started with it**, also without a filter: the entrypoint
-doesn't know the config. `CAP_NET_ADMIN` allows much more than the filters need. So don't use
+**A container keeps `NET_ADMIN` if it is started with it**, also without routes and filters: the
+entrypoint doesn't know the config. `CAP_NET_ADMIN` allows much more than these need. So don't use
 `--privileged`, and give the container only the capabilities in this table.
 
 **Before Linux 5.7, DHCPv6 needs `CAP_NET_RAW` too**, because older kernels ask for it to
@@ -250,6 +271,9 @@ so on. So all interfaces and their addresses have to be there before the start.
 | `max_bindings_per_client` | 1 to 256 |
 | `allowed` | 1 to 16 prefixes for each interface, global or unique local. None may overlap another one, on whatever interface, or contain a server or an address of this host. Lengths up to 64 |
 | `control_socket` | 107 bytes |
+| `routes.table` | 1 to 4294967295, not 255 |
+| `routes.protocol` | 5 to 255, except the numbers that `linux/rtnetlink.h` gives to other programs: 8 to 18, 42, 84, 99, 186 to 189, 192 |
+| `routes.metric` | 1 to 4294967295 |
 | `allowed_sources` of an interface, and `loop_filter_exclude` | up to 16 prefixes each, global or unique local |
 | names of the interfaces with `prefix_delegation`, if there is a filter | printable ASCII without `"`, `*` and `\` |
 
@@ -662,9 +686,9 @@ messages that this host receives through IPsec. Neither was tried.
 ## Delegated prefixes
 
 With `prefix_delegation`, the relay agent remembers which prefix the servers delegated to
-which client. **It installs no routes**, and [filters](#filters-for-delegated-prefixes) only if
-you switch them on: otherwise this is a list for the operator, and nothing in the network
-changes by it. It is off by default.
+which client. It installs [routes](#routes-for-delegated-prefixes) and
+[filters](#filters-for-delegated-prefixes) only if you switch them on: otherwise this is a list
+for the operator, and nothing in the network changes by it. It is off by default.
 
 ```yaml
 upstream_interfaces: [eth0]
@@ -687,7 +711,9 @@ delegated prefix can be.
 can't overlap, so one pool for several links can't be configured here, also not for a VLAN for
 each customer. If a client moves to another link and the server confirms its prefix there, the
 relay agent refuses it on the new link, and the old binding stays until its lifetime ends or
-you clear it. The client gets its prefix anyway.
+you clear it. The client gets its prefix anyway, but with `routes` no route on the new link, so
+the prefix doesn't work there. RFC 8987 doesn't know this limit; without it, a client on one link
+could take over the prefix of a client on another one.
 
 The general section is needed as soon as one interface has its own; `{}` has these defaults:
 
@@ -697,8 +723,9 @@ The general section is needed as soon as one interface has its own; `{}` has the
 | `control_socket` | `/run/dora-relay/control.sock` | for [`dora-relay bindings`](#view-and-clear-them). The directory needs mode 0700 |
 | `max_bindings` | 4096 | prefixes on all interfaces together |
 | `next_hop_change` | `probe` | [what to do if another client gets the prefix](#if-another-client-gets-the-prefix) |
-| `ingress_filter` | `false` | [drop packets from sources that aren't permitted on a link](#filters-for-delegated-prefixes) |
-| `loop_filter` | `false` | [drop packets that a client sends back](#filters-for-delegated-prefixes) |
+| `routes` | none | [install a route for each prefix](#routes-for-delegated-prefixes) |
+| `ingress_filter` | `null` | [drop packets from sources that aren't permitted on a link](#filters-for-delegated-prefixes). `null` is `true` with `routes`, otherwise `false` |
+| `loop_filter` | `null` | [drop packets that a client sends back](#filters-for-delegated-prefixes). `null` as above |
 | `loop_filter_exclude` | none | destinations that `loop_filter` ignores |
 
 Each interface has two limits more: `max_bindings`, 64 by default, and
@@ -768,10 +795,14 @@ host uses a copied DUID, the server confirms it for another one.
 
 So with `probe`, the old client keeps a prefix while it answers, but not beyond the lifetime
 that the server gave it, even if the server has given the prefix to another client. The new
-client keeps what the server gave it, but isn't in the list. **If the log says `the
-server gave it to another client, but the one before still answers`**, the two also have
-different client identifiers. Either the server gave the prefix to somebody else while the
-first client goes on using it, or the server got a Release that didn't come from that client.
+client keeps what the server gave it, but isn't in the list, and with `routes` the traffic goes
+on to the old one. That deviates from RFC 8987, which expects the route to follow the lease. It
+is on purpose: otherwise a host with a copied DUID could take the prefix of another one.
+`follow` lets the server's word win.
+
+**If the log says `the server gave it to another client, but the one before still answers`**, the
+two also have different client identifiers. Either the server gave the prefix to somebody else
+while the first client goes on using it, or the server got a Release that didn't come from that client.
 The relay agent can't tell which, and the state can last until the lifetime of the binding
 ends. To resolve it:
 
@@ -854,7 +885,17 @@ makes a new binding. It is logged with the user id of the caller.
 If the relay agent is stopped or busy, the command says so within 5 seconds. It and the relay
 agent have to be of the same version.
 
-With a [filter](#filters-for-delegated-prefixes), `list` has a column for it (in JSON
+With [routes](#routes-for-delegated-prefixes), `list` has the column `ROUTE` (in JSON `route`):
+
+| State | Meaning |
+| --- | --- |
+| `active` | the kernel has the route, with the lifetime of the binding |
+| `pending` | not yet, or not with the last change. It waits for the filters. If that lasts longer than a few seconds, the log says why |
+| `conflict` | there is another route for the prefix in this table, or this host has an address in it |
+| `no-interface` (in JSON `no_interface`) | the interface is down or missing |
+| `refused` | the kernel says no; the reason is in the log |
+
+With a [filter](#filters-for-delegated-prefixes), it has a column for that (in JSON
 `ingress_filter` and `loop_filter`):
 
 | State | Meaning |
@@ -862,6 +903,199 @@ With a [filter](#filters-for-delegated-prefixes), `list` has a column for it (in
 | `active` | the kernel has the entry for this binding |
 | `pending` | not yet, or not with the last change. If that lasts longer than a few seconds, the log says why |
 | `no-link-layer` (in JSON `no_link_layer`) | only for `loop_filter`: the Ethernet address of the client isn't known |
+
+### Routes for delegated prefixes
+
+```yaml
+prefix_delegation:
+  routes: {}
+```
+
+The relay agent then installs a route for each binding, with exactly its prefix, through the
+link-local address of the client (RFC 8987 §4.2, R-1 and R-2):
+
+```text
+2001:db8:4000::/56 via fe80::c1 dev eth1 proto 87 metric 1024 expires 3599sec
+```
+
+It is removed when the binding [ends](#what-is-remembered-and-until-when): with a Release, with
+a Reply that ends it, with its lifetime, or with `bindings clear`. `{}` has these defaults:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `table` | 254 | the routing table; 254 is `main` |
+| `protocol` | 87 | marks the routes as those of the relay agent |
+| `metric` | 1024 | their metric |
+
+**Both filters are on with it**, unless you set them to `false`. A route is installed only when the
+filters that are on have their entries for the binding, and removed before them.
+
+**What it needs:**
+
+- `CAP_NET_ADMIN`, or the start fails, and so does `--check`. See [Privileges](#privileges);
+- `/usr/sbin/nft` and Linux 5.6 or later, for the filters. With both set to `false`,
+  `nft` isn't needed;
+- this host has to forward IPv6 (`net.ipv6.conf.all.forwarding`). If it doesn't, there is a warning
+  at the start and with `--check`;
+- other routers have to send the pools here, and this host needs
+  [a route for each pool](#a-route-for-each-pool).
+
+**If clients already have prefixes when you switch it on**, the relay agent doesn't know them yet.
+Without a binding there is no route, and `ingress_filter` drops their traffic. So:
+
+1. Start with `prefix_delegation: {}` and `allowed` for each link. Nothing changes in the network.
+   The [directories of the state file and the socket](#the-state-file) have to exist. The example
+   service creates them; `--check` doesn't notice if they are missing.
+2. Wait until `dora-relay bindings list` has all prefixes, at most for the longest lifetime.
+   Clients with an infinite lifetime may never renew: restart them, or have them ask again.
+3. Read [when `ingress_filter` drops the traffic of clients that did nothing wrong](#filters-for-delegated-prefixes).
+4. Add `routes: {}`, and try the config with `--check`.
+5. Remove the routes for these prefixes that something else has set on this host, or they are a
+   `conflict`. Then restart the relay agent at once: until it has started, these prefixes have no
+   route. If you remove them only after the start, that takes up to about a minute; another restart
+   is quicker.
+6. Look at the column `ROUTE` of `bindings list`. It should be `active` everywhere.
+
+**All routes in `table` with the number `protocol` and a link-local next hop belong to the relay
+agent.** It removes those that have no binding. So don't use that number for anything else, and
+not for two relay agents in one network namespace. The numbers that Linux gives to other programs
+are refused, but programs can use others: look into `/etc/iproute2/rt_protos` or
+`/usr/share/iproute2/rt_protos`, and into the documentation of your routing daemon.
+
+**Routes of others are never changed**, with one exception below. If there is another one with the
+same prefix in the table, whatever its metric is, that one stays, the relay agent installs none or
+removes its own, and the state is `conflict`. When the other route is gone, ours comes within about
+a minute. If others have more than 65536 routes in `allowed` in this table, none of ours is
+installed, renewed or removed, and the log says so. Routes for a part of a delegated prefix are no conflict: as everywhere, the longer prefix
+wins. The exception: Linux has no way to replace a route only if it is still a certain one. The
+relay agent looks about a tenth of a second before, or longer before if the table is very large. So
+if another program puts its route in the place of ours in that time, just before ours is renewed,
+that route is lost.
+
+**A neighbour on the link can do harm.** With `routes`, a Release in the name of a client also
+removes its route, also if both filters are off. See
+[what else such a neighbour can do](#filters-for-delegated-prefixes). The next hop is the address
+that the request came from, and the sender chooses that. If it is the address of another router on
+the link that sends the packets back here, they go to and fro there, and `loop_filter` doesn't find
+them. Only a link or an isolated VLAN for each customer prevents that.
+
+**Set `accept_ra` to 0** on every interface where somebody can send whom you don't trust, also on
+those without `prefix_delegation`, and don't let a network manager take addresses from router
+advertisements there. Otherwise a host can advertise a part of the prefix of another customer. This
+host then takes an address in it. Traffic for that part goes to the link of the host that
+advertised it, and **can be read there**. The state is `conflict`, and the customer's route is
+removed, so the rest of the prefix doesn't work either. If `net.ipv6.conf.<interface>.accept_ra` is
+2 on a client interface with DHCPv6, there is a warning at the start and with `--check`.
+
+**The route ends with the lifetime even if the relay agent doesn't run**: the kernel has the time,
+one second less than the binding, so that the route goes before the filter. A stop, or a crash,
+leaves the routes, so clients go on. `infinite` never ends.
+
+- **At the start** the relay agent removes routes that have no binding, and renews the others. If
+  the state file is gone, it has no bindings, so **all routes are removed until the clients renew**.
+- **After a boot** there are no routes until the relay agent has started. If its start fails, there
+  are none for as long as that lasts.
+- **If the link goes down** or the interface disappears, Linux removes its routes. The binding
+  stays, and the route is back within about 10 seconds after the link is.
+- **If somebody deletes a route**, it is back within about 5 seconds, and `restored` counts it.
+- **If the kernel can't be asked**, that is logged once and tried again every 5 seconds. DHCP is
+  relayed all the time.
+- **If the kernel refuses to remove a route**, that is logged once and tried again. The filter entry
+  of the prefix stays as long as the route.
+- **If a client releases a prefix with an `infinite` lifetime and gets it again** while `nft` is still
+  removing its filter entries, its route can be there before the new entries. Until `nft` has
+  written those too, `ingress_filter` drops its traffic, and `loop_filter` doesn't see its loops.
+- **If there is no time left at a stop**, the log says how many routes are missing or too many. The
+  next start does the rest.
+
+**With other values for `table`, `protocol` or `metric`**, the next start removes the routes that
+the last one made: the state file has them. The same goes if you remove `routes`; that start still
+needs `CAP_NET_ADMIN`. If that fails, it logs an error with the command that does it. If you remove
+all of `prefix_delegation`, or don't start the relay agent again, the routes end with their
+lifetimes. To remove them at once, also those that are `infinite`:
+
+```sh
+ip -6 route flush table 254 proto 87
+```
+
+**VRF:** if a client interface belongs to one, `table` has to be the table of the VRF. All client
+interfaces have the same `table`. There is a warning for each interface that belongs to another
+one. That wasn't tried.
+
+#### Where it differs from RFC 8987
+
+In these cases a client has a lease, but its prefix isn't routed, or not to it:
+
+- the old client keeps the traffic as long as it answers, at most until its lifetime ends, see
+  [If another client gets the prefix](#if-another-client-gets-the-prefix). That is on purpose;
+- a client that moves to another link with its prefix gets no route there, see
+  [the beginning of this section](#delegated-prefixes). That is on purpose too;
+- a prefix that gets no binding gets no route: it isn't in `allowed`, a limit is reached, or there
+  is [another reason](#what-is-remembered-and-until-when);
+- there is another route for the prefix, or this host has an address in it: the state is
+  `conflict`. So **the Prefix Exclude option (RFC 6603) can't be used**. With it, this host would
+  have an address in the delegated prefix, and `allowed` can't contain one;
+- a client behind another relay agent or router on the link gets no route here. Somebody has to
+  set it;
+- while a filter that is on can't be changed, because `nft` fails, new prefixes get no route, and
+  the routes of renewed ones keep their old end;
+- the kernel refuses the route, or can't be asked. That is logged;
+- after a crash, a binding can end [up to a minute too early](#the-state-file), and its route with
+  it. If the state file is lost, all routes go until the clients renew;
+- if the interface is set down, Linux removes the routes, while RFC 8987 wants them kept (§4.3,
+  S-2). The binding is kept, so they return with the link.
+
+The other way round, a route can stay although the client has given the prefix back: if its
+Release comes from another address than its last request, until the lifetime ends.
+
+A binding that stays because the new client was refused also keeps its old lifetime. When that
+ends, **the route ends, although the new client has a lease**. The log has `no binding for a
+delegated prefix` with the reason, when a Reply is refused. The next Reply for the new client
+after that makes a binding and a route. To have it sooner, use `bindings clear --prefix`; the route then also
+comes with the next Reply.
+
+The filters differ too: they [send no ICMPv6 errors, and don't find all
+loops](#filters-for-delegated-prefixes). [rfc_compliance.md](./rfc_compliance.md#relay-agent-dora-relay)
+has all requirements, one by one.
+
+#### A route for each pool
+
+**Add an `unreachable` route for each prefix in `allowed`.** Other routers send the whole pool
+here, but there are routes only for the prefixes that a client has. A packet to the rest of the
+pool, or to a prefix that has just ended, follows the default route. That usually leads back to the
+router that sent it, so the packet goes to and fro until its hop limit ends, up to about 250
+times. Anybody who can send to the pool can fill the uplink that way. `loop_filter` doesn't see it,
+since these packets don't come from a client. The relay agent neither sets this route nor warns if
+it is missing.
+
+```sh
+ip -6 route add unreachable 2001:db8:4000::/36 table 254
+```
+
+- Take the `table` of `routes`; 254 is the default. The route has to be there after a boot too, so
+  put it into the network configuration of the host.
+- The routes for the clients are longer, so they win.
+- It is a `conflict` if a client can get exactly the whole pool, that is if `min_length` is the
+  length of the prefix in `allowed`. Then use a prefix that is one bit shorter, if all of that
+  belongs to you.
+- Don't give it the number `protocol` of the relay agent.
+
+This is what RFC 4632 §5.1 asks of a router for which others have one route for many networks.
+
+**If you use a routing protocol, announce the pools**, not the routes for the single prefixes. A
+routing daemon could select those by `protocol`, but that wasn't tried, and it has two effects:
+
+- a client that releases its prefix and asks for it again, over and over, makes all routers of the
+  network work, and they may stop accepting the prefix for a while;
+- if two relay agents on a link learn each other's routes, one has the other's route in its table.
+  That is a `conflict`, so it installs none. If the other one fails, it takes up to about a minute
+  after that route is gone until this one takes over.
+
+#### Counters of the routes
+
+`routes of delegated prefixes` in the log has the counters every 5 minutes, if they changed:
+`active` and `conflicts` are the present numbers, `failures` counts how often the kernel couldn't be
+asked, `restored` how often a route of ours was gone, and `refused` how often the kernel said no.
 
 ### Filters for delegated prefixes
 
@@ -872,7 +1106,8 @@ prefix_delegation:
 ```
 
 Both work on IPv6 packets that this host forwards from the interfaces with
-`prefix_delegation`, and on nothing else. They are off by default.
+`prefix_delegation`, and on nothing else. They are off by default, and on by default with
+[`routes`](#routes-for-delegated-prefixes).
 
 **`ingress_filter`** drops packets whose source isn't permitted on that interface, so that
 clients can't use the addresses of others (RFC 8987 §4.2, R-3). Permitted are
@@ -939,11 +1174,13 @@ entries change at once and these are more than 1/16 of all. Packets that aren't 
 pass meanwhile. Smaller changes lose nothing.
 
 **When `ingress_filter` drops the traffic of clients that did nothing wrong.** Whatever isn't
-known to be permitted is dropped, so check these before you switch it on:
+known to be permitted is dropped, so check these before you switch it on, by itself or with
+`routes`:
 
 - **The first start with prefixes that are in use.** The relay agent learns of them only when
-  clients renew. Let it run without the filter until `bindings list` has all of them, for as
-  long as the longest lifetime.
+  clients renew. Let it run without the filter, and without `routes`, until `bindings list` has all
+  of them, at most for the longest lifetime. Clients with an infinite lifetime may never renew:
+  restart them, or have them ask again.
 - **A prefix that gets no binding**, because it isn't in `allowed`, a limit is reached, or for
   [another reason](#what-is-remembered-and-until-when). The client gets it from the server all the
   same. The log says `no binding for a delegated prefix` with the reason, and `prefixes_refused`
@@ -986,12 +1223,12 @@ known to be permitted is dropped, so check these before you switch it on:
 its lifetime ends, and nothing opens. A lifetime that is `infinite` doesn't end. A network that
 is new on a link isn't permitted then. A boot removes it, see below.
 
-**To switch both off**, set them to `false` or remove them, and restart. The start then deletes
-the table, for which it needs `nft` and `CAP_NET_ADMIN` once more; take the capability away
-after that. If it can't delete it, it logs an error and goes on relaying, but the old table goes
-on dropping. If you remove all of `prefix_delegation`, lose the state file, or don't start the
-relay agent again, delete the table yourself: `nft delete table inet dora_relay`. If your
-firewall has the table of the next section, remove it there first.
+**To switch both off**, set them to `false`, or remove them if there is no `routes`, and restart.
+The start then deletes the table, for which it needs `nft` and `CAP_NET_ADMIN` once more. Take the
+capability away after that, unless there is `routes`. If it can't delete it, it logs an error and
+goes on relaying, but the old table goes on dropping. If you remove all of `prefix_delegation`,
+lose the state file, or don't start the relay agent again, delete the table yourself: `nft delete
+table inet dora_relay`. If your firewall has the table of the next section, remove it there first.
 
 **What they don't see:**
 
@@ -1184,7 +1421,8 @@ but the IPv6 source address of a client can contain its hardware address.
 
 With a [filter](#filters-for-delegated-prefixes), `filters of delegated prefixes` has two counters
 more: `failures`, how often `nft` failed, and `restored`, how often the table had been deleted or
-changed by somebody else. They are logged when they change.
+changed by somebody else. They are logged when they change. Routes have
+[counters of their own](#counters-of-the-routes).
 
 With `prefix_delegation`, changes of bindings are logged at `info`, with the interface and the
 prefix, and refused ones as warnings. Clients can cause them, so there are at most 20 lines of
@@ -1194,7 +1432,8 @@ are logged only at `debug`.
 ## When something changes
 
 - **Config:** restart the process. Clients repeat a message that got no answer. It keeps no
-  state but the [bindings of delegated prefixes](#the-state-file), which are read again.
+  state but the [bindings of delegated prefixes](#the-state-file), which are read again. Their
+  routes and filters stay in the kernel meanwhile.
 - **Interfaces** are read again every 5 seconds. If one disappears, or loses the address
   the relay agent uses, it isn't served until that is back. This is logged. Another
   address is never used instead. An interface may come back with another index; DHCPv6 then
@@ -1208,7 +1447,10 @@ are logged only at `debug`.
 - **A server that is down** isn't noticed. The others still get every message, if the
   [send buffer](#send-buffer) is large enough.
 - **Two relay agents on one link** both forward each request. Clients and servers can
-  handle the duplicates.
+  handle the duplicates. With `prefix_delegation`, each has its own list, from the messages that
+  pass through it, and nothing keeps the two in step. If a Reply passes through only one, the other
+  one has no route for the prefix, or lets it end while the lease goes on, until a later Reply
+  passes through it. Until then, its `ingress_filter` drops the traffic of that client.
 
 ## Limits
 
@@ -1304,6 +1546,10 @@ filters:
 | the whole table, at the start, after a failure, or if the networks of an interface change | 0.7 s, or 2.4 s if all bindings are on one interface |
 | from the start of the process until it relays | 3.5 s, all bindings on one interface |
 
+On slower machines it takes longer: on virtual x86_64 machines, 9 to 13 seconds from the start
+until it relays. If the relay agent is stopped while the whole table is written, `nft` is ended after
+5 seconds and an error is logged. The table stays as it was, and the next start writes it.
+
 After each run the relay agent waits as long as it took, up to a second. While a full table was
 renewed all the time, 99.9 % of the replies took less than 3 ms, also with one CPU for
 everything.
@@ -1351,7 +1597,8 @@ start fails; later this counts as a socket that becomes unusable.
 
 The tests ran on Linux on aarch64 and x86_64, with virtual Ethernet links in network
 namespaces, and with dora's own servers and test programs as servers. A test program also
-stood in for a lightweight relay agent.
+stood in for a lightweight relay agent. The automatic tests of every part run on both. Where it
+says "aarch64 only" below, further tests by hand ran only there.
 
 Option 82 was tested on aarch64 only. With all three features on, clients on two links got,
 renewed and released addresses from dora, with both kinds of storage, although the server had
@@ -1388,6 +1635,15 @@ its services; older kernels and versions of nft; whether the kernel loads its mo
 by itself, since they were loaded; VRFs, bonds, VLAN interfaces and flow tables; how much the
 filters slow down forwarding; the container image with `nft` in it; dora's or other DHCP servers
 together with the filters; and x86_64.
+
+The routes for delegated prefixes were tested on aarch64 only, with Linux 7.2. Test programs were
+server and clients. Routes were installed, renewed, moved and removed, by Release, by their lifetime
+and by `clear`; the relay agent was stopped and killed; links went down and came back; other
+programs added, replaced and deleted routes; and there were up to 16384 of ours and 60000 of others.
+The route for each pool and the steps for clients that already have prefixes were tried too. The
+rules of the example service were tried without systemd. Not tried: VRFs, a clock that is set while there are routes, routing daemons, a
+kernel that doesn't answer, older kernels, dora's or other DHCP servers together with the routes, the
+container image with them, and x86_64.
 
 Not tried yet: physical network cards, VLAN interfaces, multicast routing, real
 LDRAs, other DHCP servers, and Linux before 5.7. Check these on your network before you

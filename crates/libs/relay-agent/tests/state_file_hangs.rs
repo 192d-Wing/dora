@@ -42,6 +42,7 @@ fn snapshot() -> Snapshot {
         now: Instant::now(),
         wall: SystemTime::now(),
         nft_table: false,
+        routes: vec![],
         bindings: Vec::new(),
     }
 }

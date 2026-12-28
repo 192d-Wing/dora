@@ -20,8 +20,8 @@ use std::{
 use common::{
     relay::{NETNS, Port, RelayProcess, Unprivileged, as_root, eventually, mac_in, output, within},
     relay_pd::{
-        CLIENT_1, CLIENT_2, DUID, NEIGHBOUR, Net, P, Pd, Q, R, RELEASE, REPLY, SERVER, ia_pd,
-        message, tunnel,
+        CLIENT_1, CLIENT_2, DUID, NEIGHBOUR, Net, P, Pd, Q, R, RELEASE, REPLY, SERVER, ia_pd, is,
+        message, packet, tunnel,
     },
     relay_v6::{CLIENTS, ENDS, LINK_1, Udp, add_link, configure, ip, run_in},
 };
@@ -42,30 +42,6 @@ fn nft(args: &str) -> String {
 
 fn table() -> String {
     nft("list table inet dora_relay")
-}
-
-/// An IPv6 packet with UDP and a number.
-fn packet(source: &str, destination: &str, id: u32) -> Vec<u8> {
-    let (source, destination) = (ip(source).octets(), ip(destination).octets());
-    let mut udp = [
-        &[0x27, 0x0f, 0x27, 0x0f, 0, 12, 0, 0][..],
-        &id.to_be_bytes(),
-    ]
-    .concat();
-    let summed = [&source[..], &destination, &[0, 0, 0, 12, 0, 0, 0, 17], &udp].concat();
-    let words = summed.chunks(2);
-    let mut sum: u32 = words.map(|w| u32::from(w[0]) << 8 | u32::from(w[1])).sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    udp[6..8].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-    let head = [0x60, 0, 0, 0, 0, 12, 17, 64];
-    [&head[..], &source, &destination, &udp].concat()
-}
-
-/// Whether it is the packet with this number.
-fn is(packet: &[u8], id: u32) -> bool {
-    packet.len() == 52 && packet[6] == 17 && packet[48..] == id.to_be_bytes()
 }
 
 /// The links with packets on them.
@@ -1069,24 +1045,35 @@ fn a_full_table() {
         of(1000)
     );
     assert!(of(1000) < Duration::from_millis(500), "{:?}", of(1000));
-    router.check(1, &[last, "2001:db8:12::99"], &["2001:db8:4040::1"]);
+    // A slow machine can take several times 10 s for the last two writes. A stop during one of
+    // them ends `nft`, which is no ordinary stop.
     let start = Instant::now();
+    let slow = Duration::from_secs(120);
+    let newest = format!("2001:db8:1{rewrites}::99");
+    while !router.passes(1, &newest) {
+        assert!(start.elapsed() < slow, "{}", relay.log());
+    }
     // more than fits into a pipe, so not with `Pd::list`
     let file = pd.0.join("list");
-    let mut command = Command::new(integration_tests::bin_path("dora-relay"));
-    command.args(["bindings", "list", "--json", "-c"]);
-    command
-        .arg(pd.config())
-        .stdout(fs::File::create(&file).unwrap());
-    assert!(command.status().unwrap().success());
-    println!("`list` took {:?}", start.elapsed());
-    let list = fs::read_to_string(file).unwrap();
-    let active = |filter: &str| list.matches(&format!("\"{filter}\": \"active\"")).count();
-    let count = usize::try_from(COUNT).unwrap();
-    // one may have been renewed since the last change
-    for filter in ["ingress_filter", "loop_filter"] {
-        assert!(active(filter) >= count - 1, "{}", active(filter));
+    let active = || {
+        let mut command = Command::new(integration_tests::bin_path("dora-relay"));
+        command.args(["bindings", "list", "--json", "-c"]);
+        command
+            .arg(pd.config())
+            .stdout(fs::File::create(&file).unwrap());
+        assert!(command.status().unwrap().success());
+        let list = fs::read_to_string(&file).unwrap();
+        ["ingress_filter", "loop_filter"]
+            .map(|filter| list.matches(&format!("\"{filter}\": \"active\"")).count())
+    };
+    // the last renewal is only written after that
+    let all = [usize::try_from(COUNT).unwrap(); 2];
+    while active() != all {
+        assert!(start.elapsed() < slow, "{:?}\n{}", active(), relay.log());
+        thread::sleep(Duration::from_millis(200));
     }
+    println!("everything written {:?} later", start.elapsed());
+    router.check(1, &[last, "2001:db8:12::99"], &["2001:db8:4040::1"]);
     let start = Instant::now();
     let log = relay.stop();
     println!("the end took {:?}", start.elapsed());

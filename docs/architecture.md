@@ -25,7 +25,7 @@ processes to a Kubernetes deployment.
 | Management API | `dora-api` | `usg-dora-api` | health, metrics, mode, runtime reservations |
 | Schema migrator | `dora-migrate` | `usg-dora-migrate` | run-once DB migrations |
 | Embedded (all roles) | `dora-embedded` | `usg-dora-embedded` | v4 + v6 + API in one process on a redb file |
-| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; can add option 82, and the DHCPv6 options 37, 38 and 79, and remember delegated prefixes and filter by them |
+| Relay agent | `dora-relay` | `usg-dora-relay` | forwards DHCPv4 and DHCPv6 between client links and servers elsewhere; can add option 82, and the DHCPv6 options 37, 38 and 79, and install routes and filters for delegated prefixes |
 
 The servers and the API are thin `main`s built on the shared
 [`dora-runtime`](../crates/dora-runtime) library; the DHCP datapath itself lives in
@@ -39,17 +39,25 @@ host's network. Its logic is in
 [`relay-agent`](../crates/libs/relay-agent). The two protocols are separate tasks with
 their own sockets, limits and counters. See [relay.md](./relay.md).
 
-With `prefix_delegation` it remembers which client has which prefix, and installs no routes for
-them. The DHCPv6 task owns this table, and learns from a message only after that was
-relayed. Two threads work around it, for the state file and for the control socket. They get
-copies, so while it runs, neither the disk nor a user of the socket can hold up the task. At the
-start the state file is read and written before anything is relayed.
+With `prefix_delegation` it remembers which client has which prefix. The DHCPv6 task owns this
+table, and learns from a message only after that was relayed. Two threads work around it, for the
+state file and for the control socket. They get copies, so while it runs, neither the disk nor a
+user of the socket can hold up the task. At the start the state file is read and written before
+anything is relayed.
 
-If filters are switched on, a third thread writes them into an nftables table of their own, with
-the program `nft`, one run at a time. It gets lists of bindings too, so an `nft` that fails or hangs
-doesn't hold up relaying, but a start without a working `nft` fails. The state file and this table
-are all that `dora-relay` leaves behind when it ends. The table stays in the kernel until a boot,
-and its entries end with the lifetimes of the prefixes.
+Routes and filters for these prefixes are optional, and each have a thread of their own. These get
+lists of bindings too, so neither a slow kernel nor an `nft` that hangs holds up relaying.
+
+- **Routes** are installed by netlink, with messages that `relay-agent` encodes itself. They are
+  marked with a protocol number, and routes of others stay as they are, with
+  [one exception](./relay.md#routes-for-delegated-prefixes). They switch the filters on by default.
+- **Filters** are written into an nftables table of their own, with the program `nft`, one run at a
+  time. A start without a working `nft` fails.
+- **Order:** a prefix gets its route only when its filter entry is there, and loses the route first.
+  So with routes, their thread hands the bindings on to that of the filters.
+
+When `dora-relay` ends, the state file, the routes and the table stay. Routes and table entries end
+with the lifetimes of the prefixes, and a boot removes both.
 
 ## Crate layout
 
@@ -314,5 +322,6 @@ for the full manifests, VIP wiring, and Cilium/BGP prerequisites.
   `embedded` tests spawn `dora-embedded` instead and restart it (SIGTERM and
   SIGKILL) to prove leases persist. The `relay` and `relay_v6` tests put `dora-relay` into a
   network namespace between client links and a server, `relay_pd` tests the
-  memory of delegated prefixes, `relay_pd_filter` the filters with real packets (it needs
-  `nft`), and `relay_entrypoint` runs it under the entrypoint of the images.
+  memory of delegated prefixes, `relay_pd_filter` the filters with real packets and
+  `relay_pd_routes` the routes (both need `nft`), and `relay_entrypoint` runs it under the
+  entrypoint of the images.

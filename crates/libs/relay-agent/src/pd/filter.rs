@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
     fs, io,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -80,6 +81,8 @@ pub struct Entry {
     pub prefix: Ipv6Net,
     /// position in [`V6::client_interfaces`]
     pub client: usize,
+    /// Not for the filters, but for [`super::routes`].
+    pub next_hop: Ipv6Addr,
     pub link_layer: Option<Mac>,
     /// `None` is never
     pub expires: Option<Instant>,
@@ -90,6 +93,7 @@ impl From<&Binding> for Entry {
         Self {
             prefix: binding.prefix,
             client: binding.hop.client,
+            next_hop: binding.hop.address,
             link_layer: binding.link_layer,
             expires: binding.expires,
         }

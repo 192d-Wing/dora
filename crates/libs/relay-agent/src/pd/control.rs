@@ -21,6 +21,7 @@ use tracing::debug;
 
 use super::{
     filter::{Entry, State},
+    routes,
     snoop::DUID_LEN,
     store::{self, Snapshot},
 };
@@ -112,16 +113,28 @@ pub struct Listed {
     pub ingress_filter: Option<State>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_filter: Option<State>,
+    /// Left out if no routes are installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<routes::State>,
+}
+
+/// What the kernel has for a binding, `None` for what is off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct States {
+    pub ingress_filter: Option<State>,
+    pub loop_filter: Option<State>,
+    pub route: Option<routes::State>,
 }
 
 impl Response {
-    /// `states` tells what the ingress filter and the loop filter have for a binding.
-    pub fn bindings(
-        snapshot: &Snapshot,
-        states: impl Fn(&Entry) -> (Option<State>, Option<State>),
-    ) -> Self {
+    /// `states` tells what the kernel has for a binding.
+    pub fn bindings(snapshot: &Snapshot, states: impl Fn(&Entry) -> States) -> Self {
         let bindings = snapshot.bindings.iter().map(|binding| {
-            let (ingress_filter, loop_filter) = states(&binding.into());
+            let States {
+                ingress_filter,
+                loop_filter,
+                route,
+            } = states(&binding.into());
             Listed {
                 prefix: binding.prefix,
                 interface: snapshot.interface(binding).to_owned(),
@@ -132,6 +145,7 @@ impl Response {
                 remaining_lifetime: snapshot.seconds_left(binding),
                 ingress_filter,
                 loop_filter,
+                route,
             }
         });
         Self::Bindings(bindings.collect())
