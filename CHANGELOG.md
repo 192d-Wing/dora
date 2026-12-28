@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-28
+
 This release changes how the DHCPv4 server chooses the network of a request. Read the
 entry marked **Breaking**, then "Upgrading from 0.15.0" below, before you upgrade.
 
@@ -1052,7 +1054,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/192d-Wing/dora/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/192d-Wing/dora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/192d-Wing/dora/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/192d-Wing/dora/compare/v0.13.1...v0.13.2
