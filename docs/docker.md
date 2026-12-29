@@ -74,7 +74,7 @@ workflow they were built from. To check it:
 gh attestation verify oci://ghcr.io/192d-wing/usg-dora-v4:<version> --repo 192d-Wing/dora
 ```
 
-This works for 0.9.0 and later, and for `usg-dora-relay` from its first release on.
+This works for 0.9.0 and later, and for `usg-dora-relay` from 0.15.0 on.
 
 ## The embedded image
 
@@ -104,8 +104,7 @@ The data dir must be on persistent storage: it *is* the lease database. See
 ## The relay agent image
 
 `usg-dora-relay` has nothing to do with the servers: no database, no data dir, and a config
-of its own. It is published from the first release after 0.14.0 on. Before that, build it as
-shown above.
+of its own. It is published from 0.15.0 on.
 
 First [write the config](./relay.md#write-the-config) to `/etc/dora-relay/relay.yaml` on the
 host. Check it:
@@ -135,18 +134,20 @@ are the same for `podman`, as root.
 - **Started like this, it doesn't run as root.** The entrypoint switches to the user `dhcpd`
   of the image and keeps only `NET_BIND_SERVICE` and, if the container has them, `NET_RAW` and
   `NET_ADMIN`. It needs `SETUID`, `SETGID` and `SETPCAP` for that. If it can't switch, it stops
-  with an error, and no setting changes that. This is a guard against mistakes, not against whoever starts
-  the container: `--entrypoint`, another `DORA_SERVICE`, or a command such as `sh` get around
-  it.
+  with an error, and no setting changes that. This is a guard against mistakes, not against
+  whoever starts the container: `--entrypoint`, another `DORA_SERVICE`, or a command such as `sh`
+  get around it.
 - **`NET_RAW`** is needed with the defaults, for DHCPv4 and for DHCPv6. With
   `client_reply: broadcast` and `client_link_layer_address: false`, and `next_hop_change: follow`
   if you use `prefix_delegation`, you can leave it out, see
   [Privileges](./relay.md#privileges) of the relay agent.
-- **`NET_ADMIN`** is needed only for the
-  [filters for delegated prefixes](./relay.md#filters-for-delegated-prefixes): add
-  `--cap-add=NET_ADMIN` then. Otherwise leave it out, and don't use `--privileged`: the relay
-  agent keeps this right even if no filter is on. The image has `nft` for the filters, but they
-  weren't tried in it yet.
+- **`NET_ADMIN`** is needed only for the [routes](./relay.md#routes-for-delegated-prefixes) and
+  [filters](./relay.md#filters-for-delegated-prefixes) for delegated prefixes: add
+  `--cap-add=NET_ADMIN` then. The command above for `--check` has no capabilities, so it fails with
+  them: use the options of the start command and `--cap-add=NET_ADMIN` for that too, with `--rm` in
+  place of `-d`, `--name` and `--restart`. Otherwise leave it out, and don't use `--privileged`:
+  the relay agent keeps this right even without routes and filters. The image has `nft` for the
+  filters. These and the routes were tried in it on aarch64 only, with nft 1.1.5.
 - **The user id of `dhcpd`** is set when the image is built, and can also belong to a service
   of the host. With `--net=host` such a service, if it has `CAP_NET_BIND_SERVICE`, could join
   [port 547](./relay.md#port-547) at the start. If that matters, choose another user with
@@ -195,7 +196,12 @@ docker exec --user dhcpd dora-relay dora-service bindings list
   an update of the image; then change the owner in the volume too, also of the files in it, or
   the start fails with `belongs to another user`.
 - **Without the volume** the start fails with a read-only root, and otherwise the bindings are
-  lost with the container.
+  lost with the container. With [routes](./relay.md#routes-for-delegated-prefixes), the next start
+  then removes all of them until the clients renew.
+- **With Podman on a Mac**, `podman restart` without `-t` killed the relay agent at once in a test,
+  which can lose changes of about the last second. `podman restart -t 10` didn't.
+- **For routes or filters**, add `--cap-add=NET_ADMIN`. With `--net=host` they are those of the
+  host, and stay when the container stops.
 
 What was tried of this, and what wasn't, is in
 [relay.md](./relay.md#what-was-tested).

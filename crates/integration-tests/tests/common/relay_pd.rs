@@ -238,6 +238,30 @@ impl Net {
     }
 }
 
+/// An IPv6 packet with UDP and a number.
+pub fn packet(source: &str, destination: &str, id: u32) -> Vec<u8> {
+    let (source, destination) = (ip(source).octets(), ip(destination).octets());
+    let mut udp = [
+        &[0x27, 0x0f, 0x27, 0x0f, 0, 12, 0, 0][..],
+        &id.to_be_bytes(),
+    ]
+    .concat();
+    let summed = [&source[..], &destination, &[0, 0, 0, 12, 0, 0, 0, 17], &udp].concat();
+    let words = summed.chunks(2);
+    let mut sum: u32 = words.map(|w| u32::from(w[0]) << 8 | u32::from(w[1])).sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    udp[6..8].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let head = [0x60, 0, 0, 0, 0, 12, 17, 64];
+    [&head[..], &source, &destination, &udp].concat()
+}
+
+/// Whether it is the packet with this number.
+pub fn is(packet: &[u8], id: u32) -> bool {
+    packet.len() == 52 && packet[6] == 17 && packet[48..] == id.to_be_bytes()
+}
+
 /// A tunnel with this end in the namespace of the relay agent. The other end is the file: a
 /// read gives an IPv6 packet, or an error if there is none.
 pub fn tunnel(name: &str) -> File {

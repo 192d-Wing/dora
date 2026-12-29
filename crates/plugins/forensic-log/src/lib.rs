@@ -42,6 +42,38 @@ fn format_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// The network a message was assigned to, what that was chosen by, and the network
+/// in option 118 if the sender may not use it. Each is empty if there is none.
+fn subnet_fields(ctx: &MsgContext<v4::Message>) -> (String, &'static str, String) {
+    let Ok(selected) = ctx.selected_subnet() else {
+        return Default::default();
+    };
+    let ignored = selected.ignored_selection.map(|ip| ip.to_string());
+    (
+        selected.addr.to_string(),
+        selected.source.as_str(),
+        ignored.unwrap_or_default(),
+    )
+}
+
+/// Type, address and lease time of the response. There may be none, for RELEASE,
+/// DECLINE and dropped messages.
+fn response_fields(resp: Option<&v4::Message>) -> (String, String, u32) {
+    let Some(resp) = resp else {
+        return (String::from("none"), String::new(), 0);
+    };
+    let resp_type = resp.opts().msg_type().map(|t| format!("{t:?}"));
+    let lease = match resp.opts().get(v4::OptionCode::AddressLeaseTime) {
+        Some(v4::DhcpOption::AddressLeaseTime(t)) => *t,
+        _ => 0,
+    };
+    (
+        resp_type.unwrap_or_default(),
+        resp.yiaddr().to_string(),
+        lease,
+    )
+}
+
 #[async_trait]
 impl PostResponse<v4::Message> for ForensicLog {
     async fn handle(&self, ctx: MsgContext<v4::Message>) {
@@ -92,7 +124,7 @@ impl PostResponse<v4::Message> for ForensicLog {
             .map(|opt| format!("{opt:?}"))
             .unwrap_or_default();
 
-        let subnet = ctx.subnet().map(|s| s.to_string()).unwrap_or_default();
+        let (subnet, subnet_source, ignored_subnet_selection) = subnet_fields(&ctx);
         let src_addr = ctx.src_addr().to_string();
         let dst_addr = ctx.dst_addr().map(|a| a.to_string()).unwrap_or_default();
         let interface = ctx.interface().map(|i| i.to_string()).unwrap_or_default();
@@ -110,30 +142,7 @@ impl PostResponse<v4::Message> for ForensicLog {
             })
             .unwrap_or_default();
 
-        // Extract response fields (may be None for RELEASE/DECLINE/drops)
-        let (resp_type, assigned_ip, lease_duration_secs) = match ctx.resp_msg() {
-            Some(resp) => {
-                let rt = resp
-                    .opts()
-                    .msg_type()
-                    .map(|t| format!("{t:?}"))
-                    .unwrap_or_default();
-                let ip = resp.yiaddr().to_string();
-                let lease = resp
-                    .opts()
-                    .get(v4::OptionCode::AddressLeaseTime)
-                    .map(|opt| {
-                        if let v4::DhcpOption::AddressLeaseTime(t) = opt {
-                            *t
-                        } else {
-                            0
-                        }
-                    })
-                    .unwrap_or(0);
-                (rt, ip, lease)
-            }
-            None => (String::from("none"), String::new(), 0),
-        };
+        let (resp_type, assigned_ip, lease_duration_secs) = response_fields(ctx.resp_msg());
 
         info!(
             target: "forensic_log",
@@ -150,6 +159,8 @@ impl PostResponse<v4::Message> for ForensicLog {
             relay_agent_info,
             hostname,
             subnet,
+            subnet_source,
+            ignored_subnet_selection,
             src_addr,
             dst_addr,
             interface,
@@ -268,9 +279,64 @@ impl PostResponse<v6::Message> for ForensicLog {
 
 #[cfg(test)]
 mod tests {
-    use dora_core::dhcproto::{Decodable, Encodable};
+    use dora_core::{
+        dhcproto::{Decodable, Encodable},
+        pnet::ipnetwork::Ipv4Network,
+    };
+    use message_type::util::blank_ctx;
 
     use super::*;
+
+    /// The log says what the network was chosen by, and which one was asked for with
+    /// option 118 if that didn't count.
+    #[test]
+    fn source_of_the_network_is_logged() {
+        let addr = "192.0.2.1".parse().unwrap();
+        let mut ctx = blank_ctx((addr, 67).into(), addr, addr, v4::MessageType::Discover).unwrap();
+        let fields = |addr: &str, source, ignored: &str| (addr.into(), source, ignored.into());
+        assert_eq!(subnet_fields(&ctx), fields("192.0.2.1", "giaddr", ""));
+
+        ctx.msg_mut()
+            .opts_mut()
+            .insert(v4::DhcpOption::SubnetSelection([198, 51, 100, 0].into()));
+        // of a message that was dropped before a network was chosen as well
+        let ignored = fields("192.0.2.1", "giaddr", "198.51.100.0");
+        assert_eq!(subnet_fields(&ctx), ignored);
+        ctx.select_subnet(false).unwrap();
+        assert_eq!(subnet_fields(&ctx), ignored);
+        ctx.select_subnet(true).unwrap();
+        let used = fields("198.51.100.0", "subnet_selection", "");
+        assert_eq!(subnet_fields(&ctx), used);
+
+        // not relayed
+        let none = [0, 0, 0, 0].into();
+        let mut ctx = blank_ctx((addr, 67).into(), addr, none, v4::MessageType::Discover).unwrap();
+        assert_eq!(subnet_fields(&ctx), fields("", "", ""));
+        ctx.set_interface("192.0.2.1/24".parse::<Ipv4Network>().unwrap());
+        assert_eq!(subnet_fields(&ctx), fields("192.0.2.1", "interface", ""));
+    }
+
+    #[test]
+    fn response_is_logged() {
+        assert_eq!(response_fields(None), ("none".into(), String::new(), 0));
+        let mut resp = v4::Message::default();
+        assert_eq!(
+            response_fields(Some(&resp)),
+            (String::new(), "0.0.0.0".into(), 0)
+        );
+        resp.set_yiaddr([192, 0, 2, 50]);
+        let opts = resp.opts_mut();
+        opts.insert(v4::DhcpOption::MessageType(v4::MessageType::Ack));
+        opts.insert(v4::DhcpOption::AddressLeaseTime(3600));
+        assert_eq!(
+            response_fields(Some(&resp)),
+            (
+                format!("{:?}", v4::MessageType::Ack),
+                "192.0.2.50".into(),
+                3600
+            )
+        );
+    }
 
     /// A message with a longer `hlen` than the field is dropped, which is logged.
     #[test]

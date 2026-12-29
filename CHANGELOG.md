@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-28
+
+This release changes how the DHCPv4 server chooses the network of a request. Read the
+entry marked **Breaking**, then "Upgrading from 0.15.0" below, before you upgrade.
+
+### Security
+
+- DHCPv4 clients could choose the network they are served from, in 0.15.0 and earlier. If
+  one server serves two or more DHCPv4 networks, upgrade soon. See the advisory
+  [GHSA-qhf3-78xr-ffrm](https://github.com/192d-Wing/dora/security/advisories/GHSA-qhf3-78xr-ffrm).
+
+### Changed
+
+- **Breaking: the subnet selection option (option 118) is off by default**, as RFC 3011 §6
+  requires. It counts only in requests whose `giaddr` is in the new list
+  `v4.subnet_selection_from`. From anyone else it is ignored and not returned. This affects
+  devices and tools that request addresses for others and name the network with this option,
+  such as some remote access servers, and `perfdhcp` if you call it with option 118.
+  Ordinary clients and relay agents, `dora-relay` included, need no change.
+- The network of a DHCPv4 request is chosen once, for all parts of the server. With
+  `giaddr`, it is that of the relay agent's link selection, else of an allowed option 118,
+  else of `giaddr`. Without `giaddr`, it is that of the client's address (`ciaddr`) if the
+  client renews its lease, releases it or sends a DHCPINFORM, and otherwise that of the
+  interface.
+- A renewal that comes directly from a client in a network where the receiving interface
+  has no address, as through a router, only extends a lease. If there is none, it gets no
+  answer. dora used to add the lease again or refuse the request (DHCPNAK).
+
+### Added
+
+- `v4.subnet_selection_from`: the requesters that may choose the network with option 118, as
+  subnets that `giaddr` must be in. Never list a relay agent that ordinary clients are
+  behind, because their option 118 would count too. See `example.yaml`.
+- Two metrics: `dhcpv4_subnet_selection_ignored_count` counts messages whose option 118 was
+  ignored, and `dhcpv4_direct_renewal_unanswered_count` renewals from another link that got
+  no answer. For the first, dora also logs a warning with the `giaddr` of a relayed message,
+  at most every 10 minutes. As with all DHCP counters, only `dora-embedded` can show them:
+  `dora-v4` has no metrics endpoint.
+- The forensic log has two new fields for DHCPv4: `subnet_source`, what the network was
+  chosen by, and `ignored_subnet_selection`, the network in an ignored option 118.
+
+### Fixed
+
+- A DHCPv4 client that names the server (option 54) when it renews keeps its lease. It used
+  to be refused if its address came from a range. Such a renewal is now treated like any
+  other, so it is also answered in drain mode, and refused on the wrong network.
+- dora no longer logs the warning `error counting sent metrics` for each message that it
+  doesn't answer, in DHCPv4 and DHCPv6.
+
+### Upgrading from 0.15.0
+
+- **Find out who uses option 118** before you upgrade. Add a class to
+  `v4.client_classes.v4`, with a name such as `uses_option_118`, the condition
+  `assert: "option[118].exists"` and no options. With `forensic_log` on, 0.15.0 then shows
+  the class in `matched_classes`, and in `giaddr` the address to list, unless that is a
+  relay agent of ordinary clients. A packet capture works too.
+- **Add the key before you upgrade**, for example `subnet_selection_from: [192.0.2.1/32]`.
+  0.15.0 ignores it. Write it into the config file or your deployment: the web UI and
+  `GET /v1/config` of 0.15.0 leave it out, so activating a config made from them removes it.
+  If `allowed_relays` is set, the requester has to be in both lists.
+- A requester that isn't listed gets no answer when it renews leases in the network it
+  named, and **these leases run out**. It is offered addresses of the network of its
+  `giaddr` instead, if that is configured. Once it is listed and dora runs with the new
+  config, it can renew the leases that are still running.
+- Option 118 can't be allowed for a sender without `giaddr`. It has to put its own address
+  there, as RFC 3011 requires.
+- **If leases are lost**, for example with the database or because they were deleted through
+  the management API, clients behind a router get them back at the rebinding time, by
+  default after 7/8 of the lease time, when their request comes through the relay agent. It
+  used to be at the renewal time, after half of it. With the Helm chart that is usually
+  every client.
+- If a switch adds link selection (option 82) without setting `giaddr`, it no longer counts:
+  new clients get addresses of the interface's network.
+- A DHCPINFORM through a relay agent, from an address outside the network chosen for it,
+  gets the options of the chosen network, the router included. It used to get those of the
+  network its address is in.
+- With `bootp_enable`, a BOOTP client whose request doesn't come through a relay agent and
+  has an address (`ciaddr`) of another network than that of the interface gets no answer.
+  That includes the network of a second address of the interface. Without an address, or
+  through a relay agent, it is served.
+- During a rolling upgrade, replicas that still run 0.15.0 keep the old rules. The changes
+  hold once all are replaced.
+- Nothing changes in the database. After a rollback, 0.15.0 ignores the new key and follows
+  the old rules again.
+
+## [0.15.0] - 2026-12-28
+
 ### Added
 
 - `dora-relay` also relays DHCPv6, for clients and for prefix delegation, alone or beside
@@ -21,8 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They are only added to messages that come directly from a client, and not to Leasequery
   and Reconfigure-request.
 
-  **It installs no routes for delegated prefixes.** Something else has to route them to
-  the clients.
+  **It installs routes for delegated prefixes only if you configure that**, see below.
+  Otherwise something else has to route them to the clients.
 
   Before you use it for DHCPv6:
   - It can't run on the same host as a DHCPv6 server, such as `dora-v6` or
@@ -61,15 +148,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DHCPv6. It is off by default: add `prefix_delegation` to the config and to the client
   interfaces, see [docs/relay.md](docs/relay.md#delegated-prefixes).
   `dora-relay bindings list` and `dora-relay bindings clear` show and remove what it knows,
-  and a state file keeps it over a restart. **It still installs no routes.** Filters are
-  separate, see the next entry.
+  and a state file keeps it over a restart. By itself this changes nothing in the network.
+  Routes and filters are separate, see the next two entries.
   - Its state file and control socket need directories that belong to the user of the
     relay agent or to root, and that the relay agent can write to. Nobody else may write
     to that of the state file, and that of the socket needs mode 0700. The example unit
     for systemd creates both. For the container, mount a volume at `/var/lib/dora-relay`
     and put the socket there too, see [docs/docker.md](docs/docker.md#delegated-prefixes).
   - Each link needs a pool of its own on the servers: the `allowed` prefixes of two
-    interfaces can't overlap.
+    interfaces can't overlap. A client that takes its prefix to another link isn't
+    remembered there.
   - If a server confirms a prefix for another address on the link, the relay agent first
     asks the old one whether it is still there, and changes the entry only if it isn't.
     That needs `CAP_NET_RAW`. `next_hop_change: follow` doesn't, but then a copied client
@@ -78,9 +166,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     An entry can then end too early, until the client renews again.
   - The state file and the list contain client identifiers and hardware addresses, which
     are personal data.
+- `dora-relay` can install a route in the kernel for each delegated prefix that it
+  remembers, through the client that has it, and removes it when the lifetime ends or the
+  client releases the prefix. It is off by default: add `routes: {}` to the general
+  `prefix_delegation` section. **That also switches on both filters of the next entry**,
+  unless you set them to `false`. `dora-relay bindings list` shows the state of each route.
+  See [docs/relay.md](docs/relay.md#routes-for-delegated-prefixes).
+
+  Before you use it:
+  - It needs `CAP_NET_ADMIN`, and the filters need `/usr/sbin/nft`. Without these the relay
+    agent doesn't start. This host has to forward IPv6, and other routers have to send the
+    pools to it.
+  - **Add an `unreachable` route for each pool to this host**, also for after a boot, such as
+    `ip -6 route add unreachable 2001:db8:4000::/36 table 254`. Without it, packets to the
+    part of a pool that nobody has can go to and fro between this host and its router, and
+    fill the uplink. The relay agent doesn't warn about that. See
+    [docs/relay.md](docs/relay.md#a-route-for-each-pool).
+  - **If clients have prefixes already**, first run it with `prefix_delegation` alone, until
+    `bindings list` shows all of them. Until a client is in the list, it gets no route, and
+    `ingress_filter` blocks it. Then add `routes`. Remove other routes for the same prefixes:
+    they stay in force, the state is `conflict`, and the relay agent's route comes up to a
+    minute after they are gone.
+  - All routes in `table` (254, `main`) with the number `protocol` (87) and a link-local next
+    hop belong to the relay agent. It removes those that it has no binding for. No other
+    program may use that number there.
+  - Set `accept_ra` to 0 on every interface where you don't trust the hosts. Otherwise one of
+    them can have the route of another customer removed by a router advertisement.
+  - If the server gives a prefix to another client while the old one still answers, the old
+    one keeps the traffic, at most until its lifetime ends. `next_hop_change: follow` or
+    `bindings clear` moves it.
+  - **A stop or a crash leaves the routes**, each until its lifetime ends. If the state file
+    is lost, the next start removes them all, until the clients renew.
+  - To switch it off, remove `routes` and restart. That start removes the routes, and needs
+    `CAP_NET_ADMIN` once more. The filters go off with it, unless they are set to `true`. If
+    you remove all of `prefix_delegation` or stop using the relay agent, remove the routes
+    yourself: `ip -6 route flush table 254 proto 87`.
+  - It was tested only with Linux 7, by hand and in the container image only on aarch64, and
+    not with VRFs.
 - `dora-relay` can filter the IPv6 packets that its host forwards from links with
-  `prefix_delegation`, by the prefixes it remembers. Both filters are off by default, and
-  are set in the general `prefix_delegation` section. See
+  `prefix_delegation`, by the prefixes it remembers. Both filters are off by default,
+  but on with `routes`, and are set in the general `prefix_delegation` section. See
   [docs/relay.md](docs/relay.md#filters-for-delegated-prefixes).
   - `ingress_filter` drops packets whose source isn't permitted on the link. Permitted are
     the prefixes delegated there, the networks of the relay agent's own addresses on the
@@ -94,8 +219,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - They need `/usr/sbin/nft`, `CAP_NET_ADMIN` and Linux 5.6 or later. **Without these, the
     relay agent doesn't start**, and relays no DHCP at all. Add the capability to both lines
     of the systemd unit, or start the container with `--cap-add=NET_ADMIN` as well. The image
-    is built with `nft`. Without a filter, neither is needed. They were tested only with
-    Linux 7.2 and nft 1.1.6, on aarch64, and not in the image.
+    is built with `nft`. Without a filter, `nft` isn't needed. They were tested only with
+    Linux 7 and nft 1.1.6, and with nft 1.1.5 in the image; by hand and in the image only on
+    aarch64.
   - **`ingress_filter` can block clients that did nothing wrong:** all that are using a
     prefix when you first switch it on, until they renew; prefixes outside `allowed` or
     above a limit; and networks behind another router on the link. Let the relay agent
@@ -115,7 +241,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `nft delete table inet dora_relay`. If your firewall has the table for the time after a
     boot, remove it there first.
   - A container that is started with `NET_ADMIN` or `--privileged` keeps that capability,
-    also without a filter. Give it only if you use one.
+    also without a filter or `routes`. Give it only if you use one of them.
 - `dora-relay` can add option 82 to DHCPv4 requests, and has two features that build on it.
   All are off by default and set for each client interface; the other two need
   `option_82`. Try them with your servers first. dora's support all three. See
@@ -141,8 +267,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A container image for `dora-relay`, `ghcr.io/192d-wing/usg-dora-relay`, for amd64 and
   arm64, and an example of a systemd service, `deploy/examples/dora-relay.service`.
   Started as documented, the relay agent runs without root and with no other capabilities
-  than `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, and for the filters of delegated prefixes
-  `CAP_NET_ADMIN`.
+  than `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, and `CAP_NET_ADMIN` for the routes and
+  filters of delegated prefixes.
 
   What you have to do:
   - Write the config to `/etc/dora-relay/relay.yaml`, writable only by root but readable by
@@ -155,7 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     [docs/docker.md](docs/docker.md#the-relay-agent-image). Three of them are only for
     giving up root. If that fails, the container stops with an error.
   - systemd: build the binary and install it with the service file, as the comments in it
-    say. There is no ready-made binary, deb or rpm.
+    say. There is no ready-made binary, deb or rpm. With several hundred client interfaces
+    or more, its memory limit has to be raised; its comments say when and to what.
   - If an interface or address in the config is missing, the relay agent exits. The service
     tries again every 5 seconds; a container needs a restart policy. A mistake in the
     config looks the same, so try it with `--check` first.
@@ -193,13 +320,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   given out since then are lost. See [docs/embedded.md](docs/embedded.md).
 - **PostgreSQL:** back up the database. The migration `20261227120000` replaces two
   indexes and changes no leases. While it runs, dora can't read or write leases. That
-  took less than a second in a test with 200,000 addresses for each protocol; clients
-  that get no answer in that time ask again.
+  took less than a second in a test with 200,000 addresses for each protocol, and takes
+  longer the more there are; clients that get no answer in that time ask again.
+- **Order:** the migration comes before the new servers. With the Helm chart,
+  `helm upgrade` is enough: every new pod applies it before it starts. Otherwise run
+  `dora-migrate` of 0.15.0 first, then replace the servers.
 - Servers of 0.14.0 that are already running go on working after the migration. Until
   they are replaced, they choose addresses as before.
 - **Rollback:** new pods of an earlier version don't start on the upgraded database. Undo
   the migration first, as described in
   [deploy/README.md](deploy/README.md#rolling-back).
+- If you ever restore a PostgreSQL backup, run `ANALYZE` afterwards. Without statistics,
+  finding an address is slower.
 - Nothing changes in the management API or the servers' config.
 - `dora-relay` accepts the same DHCPv4 configs as before, and relays DHCPv4 as before.
   Without `v6` in the config it needs neither port 547 nor IPv6.
@@ -928,7 +1060,9 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/192d-Wing/dora/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/192d-Wing/dora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/192d-Wing/dora/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/192d-Wing/dora/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/192d-Wing/dora/compare/v0.13.0...v0.13.1

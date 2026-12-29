@@ -24,6 +24,7 @@ fn listed() -> Listed {
         remaining_lifetime: Some(9),
         ingress_filter: None,
         loop_filter: None,
+        route: None,
     }
 }
 

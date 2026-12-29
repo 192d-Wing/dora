@@ -1,0 +1,33 @@
+# For tests/subnet_selection.rs: like relay_v4_server.yaml, with a requester that may use
+# option 118.
+v4:
+    subnet_selection_from:
+        - 192.0.2.10/32
+    interfaces:
+        - dhcpsrv
+        - relaysrv
+    networks:
+        198.51.100.0/24:
+            ranges:
+                - start: 198.51.100.100
+                  end: 198.51.100.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values:
+                          3:
+                              type: ip
+                              value: 198.51.100.1
+        203.0.113.0/24:
+            ranges:
+                - start: 203.0.113.100
+                  end: 203.0.113.150
+                  config:
+                      lease_time:
+                          default: 3600
+                  options:
+                      values:
+                          3:
+                              type: ip
+                              value: 203.0.113.1

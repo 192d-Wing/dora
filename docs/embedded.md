@@ -85,9 +85,12 @@ disk before the client has it. The costs on flash storage (eMMC, SD):
 every `--redb-flush-ms`. This collapses the write cost to one fsync per
 interval. The trade-off: after a power loss the server forgets whatever was
 committed in the last interval, while those clients still hold their addresses.
-When such a client renews, the server has no binding and treats the request as
-a new one; a *different* client could meanwhile have been offered the same
-address, so a duplicate is possible until one of them backs off. With lease
+When such a client renews, the server has no binding. A client on the server's
+own link, or one that renews through a relay agent, is treated as a new one. A
+DHCPv4 client that renews through a router gets no answer until it broadcasts at
+its rebinding time (about 7/8 of the lease time) and a relay agent forwards
+that. Until a client is served again, a *different* client could be offered the
+same address, so a duplicate is possible until one of them backs off. With lease
 times of hours and a one-second window this is rare, but it is real. Keep
 `immediate` unless flash wear or write latency is a measured problem.
 
@@ -123,7 +126,7 @@ needs the backup taken before the upgrade.
 | --- | --- |
 | 1 | 0.8.0 |
 | 2 | 0.9.0 |
-| 3 | the first release after 0.14.0 |
+| 3 | 0.15.0 |
 
 **The upgrade to version 3 is one-way.** It adds an index of the addresses by expiry,
 built from the stored leases at the first start. 0.14.0 and older can't open the file

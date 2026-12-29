@@ -8,7 +8,10 @@ use std::{
 use super::{MAX_FILE, Saved, Slot, Snapshot, is_ours, load, save, write_all};
 use crate::{
     config::MAX_BINDINGS,
-    pd::table::{Binding, Hop},
+    pd::{
+        routes::Origin,
+        table::{Binding, Hop},
+    },
 };
 
 /// A directory of its own, removed on drop.
@@ -58,6 +61,7 @@ fn snapshot() -> Snapshot {
         now,
         wall: SystemTime::UNIX_EPOCH + Duration::from_millis(5_000_900),
         nft_table: false,
+        routes: vec![],
         bindings: vec![
             binding("2001:db8:1::/56", Some([2, 0, 0, 0, 0, 0xa]), None),
             binding(
@@ -105,6 +109,17 @@ fn saved_and_loaded() {
     };
     save(&path, &filtered).unwrap();
     assert!(load(&path, dir.me()).unwrap().nft_table);
+    assert!(saved.routes.is_empty());
+    let origin = Origin {
+        table: 100,
+        protocol: 87,
+    };
+    let routed = Snapshot {
+        routes: vec![origin],
+        ..snapshot()
+    };
+    save(&path, &routed).unwrap();
+    assert_eq!(load(&path, dir.me()).unwrap().routes, [origin]);
 
     // atomic: another file under the same name
     let before = fs::metadata(&path).unwrap().ino();

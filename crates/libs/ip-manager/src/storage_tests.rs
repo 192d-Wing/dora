@@ -701,6 +701,106 @@ macro_rules! storage_conformance_tests {
         Ok(())
     }
 
+    /// `renew_as` extends a running entry of the client, under its old or its new
+    /// identifier, and keeps it under the new one. It never adds or takes one over.
+    #[tokio::test]
+    async fn renew_as_extends_only_the_clients_own() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let (old, new, other): (&[u8], &[u8], &[u8]) = (&[1], &[2], &[3]);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 16, 20, 1));
+        let now = SystemTime::now();
+        let (hour, minute) = (Duration::from_secs(3600), Duration::from_secs(60));
+        let (lease, offer, probation) = (IpState::Lease, IpState::Reserve, IpState::Probate);
+        for (owner, state, expires_at, extended) in [
+            (old, lease, now + minute, true),
+            (old, offer, now + minute, true),
+            // moved by an earlier message of the client
+            (new, lease, now + minute, true),
+            (old, lease, now - minute, false),
+            (new, lease, now - minute, false),
+            (other, lease, now + minute, false),
+            (other, lease, now - minute, false),
+            (&[], probation, now + minute, false),
+        ] {
+            let what = format!("{owner:?} {state:?} {extended}");
+            db.delete(ip).await?;
+            db.insert(ip, ip, owner, expires_at, Some(state)).await?;
+            let before = mgr.get(ip).await?;
+            let got = mgr.renew_as(ip, old, now + hour, new).await?;
+            assert_eq!(got, extended.then_some(ip), "{what}");
+            let after = mgr.get(ip).await?;
+            if !extended {
+                assert_eq!(after, before, "{what}");
+                continue;
+            }
+            let Some(State::Leased(info)) = after else {
+                panic!("{what}: {after:?}");
+            };
+            assert_eq!(info.id(), Some(new), "{what}");
+            assert!(info.expires_at() > now + hour - minute, "{what}");
+        }
+        // no entry
+        db.delete(ip).await?;
+        for id in [old, new] {
+            assert_eq!(mgr.renew_as(ip, id, now + hour, new).await?, None);
+        }
+        assert!(mgr.select_all().await?.is_empty());
+        Ok(())
+    }
+
+    /// Messages of one client that are handled at once, by several servers: each extends
+    /// the entry, whichever moves it to the new identifier. Other clients that ask for
+    /// the address at the same time don't get it, and there is one entry in the end.
+    #[tokio::test]
+    async fn renew_as_at_once() -> Result<()> {
+        const MESSAGES: u8 = 8;
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let (old, new): (&[u8], &[u8]) = (&[1], &[2]);
+        for expired in [false, true] {
+            db.delete(RESERVED).await?;
+            let end = if expired { SystemTime::now() - Duration::from_secs(10) } else { in_secs(60) };
+            db.insert(RESERVED, RESERVED_NET, old, end, Some(IpState::Lease)).await?;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2 * MESSAGES as usize));
+            let (mut own, mut others) = (Vec::new(), Vec::new());
+            for n in 0..MESSAGES {
+                let (mgr_own, barrier_own) = (mgr.clone(), Arc::clone(&barrier));
+                own.push(tokio::spawn(async move {
+                    barrier_own.wait().await;
+                    mgr_own.renew_as(RESERVED, old, in_secs(3600), new).await
+                }));
+                let (mgr, barrier) = (mgr.clone(), Arc::clone(&barrier));
+                others.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    let id = [100 + n];
+                    let lease = Some(IpState::Lease);
+                    mgr.claim_ip(RESERVED, RESERVED_NET, &id, None, in_secs(3600), lease).await
+                }));
+            }
+            for task in own {
+                let renewed = task.await??;
+                assert_eq!(renewed, (!expired).then_some(RESERVED), "expired: {expired}");
+            }
+            let mut winners = 0;
+            for task in others {
+                match task.await? {
+                    Ok(()) => winners += 1,
+                    Err(IpError::AddrInUse(_)) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            assert_eq!(winners, usize::from(expired));
+            let entries = mgr.select_all().await?;
+            let [State::Leased(info)] = &entries[..] else {
+                panic!("{entries:?}");
+            };
+            assert_eq!(info.id() == Some(new), !expired, "{info:?}");
+            assert_ne!(info.id(), Some(old));
+        }
+        Ok(())
+    }
+
     // IA_PD: delegate /64s from a /56 pool, reuse per client, renew, release
     #[tokio::test]
     #[traced_test]

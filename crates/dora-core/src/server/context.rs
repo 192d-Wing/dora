@@ -107,14 +107,14 @@ impl ServerDecode for v6::Message {
 }
 
 /// The RFC 2131 §4.3.2 client state a DHCPREQUEST was generated in. The state is
-/// inferred from the presence of the server-identifier (opt 54) and requested-ip
-/// (opt 50) options and `ciaddr`, and determines how the server must respond
-/// (notably: an INIT-REBOOT for an unknown client MUST be answered with silence,
-/// not a NAK).
+/// inferred from the server-identifier (opt 54) and requested-ip (opt 50) options
+/// and `ciaddr`, see [`MsgContext::request_state`], and determines how the server
+/// must respond (notably: an INIT-REBOOT for an unknown client MUST be answered with
+/// silence, not a NAK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestState {
     /// Responding to our DHCPOFFER. server-id present (and, validated earlier,
-    /// names us), requested-ip set, `ciaddr` zero.
+    /// names us), requested-ip set, `ciaddr` zero or another address.
     Selecting {
         /// the address from the requested-ip option (opt 50)
         requested: Ipv4Addr,
@@ -125,18 +125,165 @@ pub enum RequestState {
         /// the address from the requested-ip option (opt 50)
         requested: Ipv4Addr,
     },
-    /// Extending a lease, unicast to the leasing server. No server-id, `ciaddr` set.
+    /// Extending a lease, unicast to the leasing server. `ciaddr` set.
     Renewing {
         /// the client's current address, from `ciaddr`
         ciaddr: Ipv4Addr,
     },
-    /// Extending a lease, broadcast to any server. No server-id, `ciaddr` set.
+    /// Extending a lease, broadcast to any server. `ciaddr` set.
     Rebinding {
         /// the client's current address, from `ciaddr`
         ciaddr: Ipv4Addr,
     },
     /// A DHCPREQUEST with no determinable requested address (malformed).
     Unknown,
+}
+
+impl RequestState {
+    /// The address the client asks for, if it names one
+    pub fn address(self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Selecting { requested: ip }
+            | Self::InitReboot { requested: ip }
+            | Self::Renewing { ciaddr: ip }
+            | Self::Rebinding { ciaddr: ip } => Some(ip),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// What the network of a DHCPv4 message was chosen by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubnetSource {
+    /// link selection of the relay agent (option 82, sub-option 5)
+    LinkSelection,
+    /// option 118 of a requester that may use it
+    SubnetSelection,
+    /// the address of the relay agent
+    Giaddr,
+    /// the address the client has
+    Ciaddr,
+    /// the interface the message was received on
+    Interface,
+}
+
+impl SubnetSource {
+    /// the name for the log
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinkSelection => "link_selection",
+            Self::SubnetSelection => "subnet_selection",
+            Self::Giaddr => "giaddr",
+            Self::Ciaddr => "ciaddr",
+            Self::Interface => "interface",
+        }
+    }
+}
+
+/// The network a DHCPv4 message belongs to, see [`MsgContext::select_subnet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedSubnet {
+    /// an address in the network
+    pub addr: Ipv4Addr,
+    /// what `addr` was taken from
+    pub source: SubnetSource,
+    /// the network in option 118, if the sender may not use the option
+    pub ignored_selection: Option<Ipv4Addr>,
+    /// the network in the link selection of a message that no relay agent forwarded
+    pub ignored_link: Option<Ipv4Addr>,
+    /// whether a reply returns option 118
+    returns_selection: bool,
+}
+
+/// Choose the network of `msg`. `interface` is the address of the interface it was
+/// received on, and `allow_subnet_selection` says whether the requester at `giaddr`
+/// may use option 118. `None` if only the interface is left and it has no address.
+///
+/// Relayed, that is with a `giaddr`: the link selection of the relay agent, which
+/// has preference (RFC 3527 §3), then option 118, then `giaddr` (RFC 2131 §4.3.1).
+///
+/// Directly from the client: `ciaddr` where the client has that address, which the
+/// server trusts in a renewal (RFC 2131 §4.3.2), otherwise the interface (§4.3.1). A
+/// relay agent adds link selection when it sets `giaddr` (RFC 3527 §3), and a
+/// requester puts its own address there (RFC 3011 §2), so neither counts without it.
+fn choose_subnet(
+    msg: &v4::Message,
+    interface: Option<Ipv4Addr>,
+    allow_subnet_selection: bool,
+) -> Option<SelectedSubnet> {
+    use dhcproto::v4::{
+        DhcpOption, OptionCode,
+        relay::{RelayCode, RelayInfo},
+    };
+    let giaddr = msg.giaddr();
+    let relayed = !giaddr.is_unspecified();
+    let selection = match msg.opts().get(OptionCode::SubnetSelection) {
+        Some(DhcpOption::SubnetSelection(ip)) => Some(*ip),
+        _ => None,
+    };
+    let link = match msg.opts().get(OptionCode::RelayAgentInformation) {
+        Some(DhcpOption::RelayAgentInformation(info)) => match info.get(RelayCode::LinkSelection) {
+            Some(RelayInfo::LinkSelection(ip)) => Some(*ip),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (allowed, ignored_selection) = if relayed && allow_subnet_selection {
+        (selection, None)
+    } else {
+        (None, selection)
+    };
+
+    let (addr, source) = if relayed {
+        link.map(|ip| (ip, SubnetSource::LinkSelection))
+            .or_else(|| allowed.map(|ip| (ip, SubnetSource::SubnetSelection)))
+            .unwrap_or((giaddr, SubnetSource::Giaddr))
+    } else if has_ciaddr(msg) {
+        (msg.ciaddr(), SubnetSource::Ciaddr)
+    } else {
+        (interface?, SubnetSource::Interface)
+    };
+    Some(SelectedSubnet {
+        addr,
+        source,
+        ignored_selection,
+        ignored_link: link.filter(|_| !relayed),
+        returns_selection: allowed.is_some(),
+    })
+}
+
+/// Whether `ciaddr` says which network the client is in: in a renewal (RFC 2131
+/// §4.3.2), DHCPINFORM and DHCPRELEASE. Any other DHCP message has 0 there (§4.4.1,
+/// table 5). A BOOTP client may fill in an address that it remembers or was
+/// configured with (RFC 1542 §3.3), but it asks for one like a DHCPDISCOVER does, so
+/// it is served from the network it is on.
+fn has_ciaddr(msg: &v4::Message) -> bool {
+    match msg.opts().msg_type() {
+        Some(v4::MessageType::Request) => renewed_address(msg).is_some(),
+        Some(v4::MessageType::Inform | v4::MessageType::Release) => !msg.ciaddr().is_unspecified(),
+        _ => false,
+    }
+}
+
+/// The address whose lease the DHCPREQUEST `msg` extends, if that is what it is for:
+/// `ciaddr`, which is 0 in SELECTING and INIT-REBOOT (RFC 2131 §4.3.2).
+///
+/// A renewing client must send neither a server identifier nor a requested address,
+/// but some do. It is still a renewal, unless the client chooses the offer of a
+/// server and of another address than the one it has.
+fn renewed_address(msg: &v4::Message) -> Option<Ipv4Addr> {
+    let ciaddr = msg.ciaddr();
+    let selects_other = msg.opts().contains(v4::OptionCode::ServerIdentifier)
+        && requested_option(msg).is_some_and(|ip| ip != ciaddr);
+    (!ciaddr.is_unspecified() && !selects_other).then_some(ciaddr)
+}
+
+/// The address in the requested-ip option (opt 50)
+fn requested_option(msg: &v4::Message) -> Option<Ipv4Addr> {
+    match msg.opts().get(v4::OptionCode::RequestedIpAddress) {
+        Some(v4::DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
+        _ => None,
+    }
 }
 
 /// Context is what will be passed to the [handler] traits and mutated by
@@ -547,15 +694,14 @@ impl MsgContext<v4::Message> {
         Ok(())
     }
 
-    /// records metrics for sent DHCP message
+    /// records metrics for sent DHCP message, if there is one: not every message gets
+    /// a response
     pub fn sent_metrics(&self, elapsed: Duration) -> io::Result<()> {
         let elapsed = elapsed.as_secs_f64();
-        match self
-            .resp_msg()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "v4 response not found"))?
-            .opts()
-            .msg_type()
-        {
+        let Some(resp) = self.resp_msg() else {
+            return Ok(());
+        };
+        match resp.opts().msg_type() {
             Some(v4::MessageType::Discover) => {
                 SENT_TYPE_COUNT.discover.inc();
             }
@@ -639,15 +785,20 @@ impl MsgContext<v4::Message> {
     }
 
     /// Copy the options a reply of any type must return unchanged from the
-    /// request: Client Identifier (RFC 6842 §3), Relay Agent Information (RFC
-    /// 3046 §2.2) and Subnet Selection (RFC 3011 §2).
+    /// request: Client Identifier (RFC 6842 §3) and Relay Agent Information (RFC
+    /// 3046 §2.2). Subnet Selection is returned to a requester that may use it, and
+    /// MUST NOT be returned to any other (RFC 3011 §2).
     fn echo_opts(&mut self) -> Option<()> {
+        let selected = self.selected_subnet();
+        let returns_selection = selected.is_ok_and(|subnet| subnet.returns_selection);
         let resp = self.resp_msg.as_mut()?;
         for code in [
             v4::OptionCode::ClientIdentifier,
             v4::OptionCode::RelayAgentInformation,
-            v4::OptionCode::SubnetSelection,
-        ] {
+        ]
+        .into_iter()
+        .chain(returns_selection.then_some(v4::OptionCode::SubnetSelection))
+        {
             if let Some(opt) = self.msg.opts().get(code) {
                 resp.opts_mut().insert(opt.clone());
             }
@@ -682,12 +833,14 @@ impl MsgContext<v4::Message> {
         }
     }
     /// Determine what the requested IP is
-    /// If `ciaddr` is not unspecified, return it
+    /// If `ciaddr` is not unspecified, return it, except in a DHCPDISCOVER, where it
+    /// has no meaning (RFC 2131 §4.4.1)
     /// else if opts has `RequestedIpAddress`, return it,
     /// otherwise return None, there is no requested IP
     pub fn requested_ip(&self) -> Option<Ipv4Addr> {
         let req = self.msg();
-        if !req.ciaddr().is_unspecified() {
+        let discover = req.opts().has_msg_type(v4::MessageType::Discover);
+        if !discover && !req.ciaddr().is_unspecified() {
             // renew or rebind
             Some(req.ciaddr())
         } else if let Some(v4::DhcpOption::RequestedIpAddress(ip)) =
@@ -706,44 +859,32 @@ impl MsgContext<v4::Message> {
     /// can apply the per-state response rules. Distinguished by the server-id
     /// (opt 54) and requested-ip (opt 50) options and `ciaddr`:
     ///
-    /// - server-id present            -> SELECTING (requested address in opt 50)
-    /// - no server-id, `ciaddr` set   -> RENEWING / REBINDING (address in ciaddr)
-    /// - no server-id, opt 50, ciaddr 0 -> INIT-REBOOT
+    /// - `ciaddr` set                 -> RENEWING / REBINDING (address in ciaddr),
+    ///   except with a server-id and another address in opt 50
+    /// - server-id and opt 50         -> SELECTING (requested address in opt 50)
+    /// - no server-id, opt 50         -> INIT-REBOOT
     /// - otherwise                    -> Unknown (malformed)
     ///
-    /// The server-identifier is checked first: it definitively marks a client
-    /// responding to a specific server's OFFER (SELECTING), even if a
-    /// non-conformant client also left a stale `ciaddr` set.
+    /// The network of a message without a relay agent is chosen by the same rule, so
+    /// that a renewal is judged in the network of `ciaddr` and only a renewal is.
     ///
     /// RENEWING vs REBINDING is a best-effort split on the datagram's destination
     /// (a broadcast destination implies REBINDING); the two are handled the same,
     /// so the distinction is informational.
     pub fn request_state(&self) -> RequestState {
         let req = self.msg();
-        let opt50 = match req.opts().get(v4::OptionCode::RequestedIpAddress) {
-            Some(v4::DhcpOption::RequestedIpAddress(ip)) => Some(*ip),
-            _ => None,
-        };
-        // A server-id means the client is responding to a specific OFFER
-        // (SELECTING); the requested address is in opt 50 and ciaddr is (per RFC)
-        // zero.
-        if req.opts().get(v4::OptionCode::ServerIdentifier).is_some() {
-            return match opt50 {
-                Some(requested) => RequestState::Selecting { requested },
-                None => RequestState::Unknown,
-            };
-        }
-        if !req.ciaddr().is_unspecified() {
-            let ciaddr = req.ciaddr();
-            if self.recvd_broadcast() {
+        if let Some(ciaddr) = renewed_address(req) {
+            return if self.recvd_broadcast() {
                 RequestState::Rebinding { ciaddr }
             } else {
                 RequestState::Renewing { ciaddr }
-            }
-        } else if let Some(requested) = opt50 {
-            RequestState::InitReboot { requested }
-        } else {
-            RequestState::Unknown
+            };
+        }
+        let names_server = req.opts().contains(v4::OptionCode::ServerIdentifier);
+        match requested_option(req) {
+            Some(requested) if names_server => RequestState::Selecting { requested },
+            Some(requested) => RequestState::InitReboot { requested },
+            None => RequestState::Unknown,
         }
     }
 
@@ -754,73 +895,41 @@ impl MsgContext<v4::Message> {
         matches!(self.meta.dst_ip, Some(IpAddr::V4(ip)) if ip.is_broadcast())
     }
 
-    /// determine the correct subnet of a DHCP message
-    /// <https://www.rfc-editor.org/rfc/rfc3527.html>
+    /// Choose the network this message belongs to, for everything that handles it
+    /// from here on. `allow_subnet_selection` says whether the requester at `giaddr`
+    /// may choose it with option 118, which has to be off unless it is configured
+    /// (RFC 3011 §6).
     ///
-    /// > In the event that a DHCP server receives a packet that contains both
-    /// >  a subnet-selection option [RFC 3011], as well as a link-selection
-    /// > sub-option, the information contained in the link-selection sub-
-    /// > option MUST be used to control the allocation of an IP address in
-    /// > preference to the information contained in the subnet-selection
-    /// > option.
-    ///
-    /// # Returns
-    /// returns an Err if no link/subnet/giaddr/ciaddr available
-    pub fn relay_subnet(&self) -> io::Result<Ipv4Addr> {
-        use dhcproto::v4::{
-            DhcpOption, OptionCode,
-            relay::{RelayCode, RelayInfo},
-        };
-        // get link-selection relay agent subopt first
-        // OR use subnet-selection option
-        let link = self
-            .msg
-            .opts()
-            .get(OptionCode::RelayAgentInformation)
-            .and_then(|opt| {
-                if let DhcpOption::RelayAgentInformation(info) = opt
-                    && let Some(RelayInfo::LinkSelection(ip)) = info.get(RelayCode::LinkSelection)
-                {
-                    return Some(ip);
-                }
-                None
-            })
-            .or_else(|| match self.msg.opts().get(OptionCode::SubnetSelection) {
-                Some(DhcpOption::SubnetSelection(ip)) => Some(ip),
-                _ => None,
-            });
-        let giaddr = self.msg().giaddr();
-        let ciaddr = self.msg().ciaddr();
+    /// # Errors
+    /// if only the interface could say and it isn't set
+    pub fn select_subnet(&mut self, allow_subnet_selection: bool) -> io::Result<SelectedSubnet> {
+        let selected = self.choose_subnet(allow_subnet_selection)?;
+        self.set_local(selected);
+        Ok(selected)
+    }
 
-        if let Some(ip) = link {
-            Ok(*ip)
-        } else if !giaddr.is_unspecified() {
-            Ok(giaddr)
-        } else if !ciaddr.is_unspecified() {
-            Ok(ciaddr)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "We can't determine which subnet to apply because:
-                 - has no link selection relay info
-                 - has no subnet selection option
-                 - its giaddr is unspecified
-                 - ciaddr is unspecified",
-            ))
+    /// The network chosen by [`Self::select_subnet`]. Before that, the one of a
+    /// sender that may not use option 118.
+    pub fn selected_subnet(&self) -> io::Result<SelectedSubnet> {
+        match self.get_local::<SelectedSubnet>() {
+            Some(selected) => Ok(*selected),
+            None => self.choose_subnet(false),
         }
     }
 
-    /// tries to determine the subnet for this MsgContext. calls `relay_subnet` first,
-    /// and if there is no relay information, falls back on the IP of the interface
-    /// the message was recv'd on
+    /// An address in the network this message belongs to, see
+    /// [`Self::selected_subnet`].
     pub fn subnet(&self) -> io::Result<Ipv4Addr> {
-        self.relay_subnet().or_else(|_| {
-            self.interface().map(|int| int.ip()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no interface set for MsgContext",
-                )
-            })
+        self.selected_subnet().map(|selected| selected.addr)
+    }
+
+    fn choose_subnet(&self, allow_subnet_selection: bool) -> io::Result<SelectedSubnet> {
+        let interface = self.interface().map(|int| int.ip());
+        choose_subnet(self.msg(), interface, allow_subnet_selection).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no interface set for MsgContext",
+            )
         })
     }
 
@@ -1040,14 +1149,14 @@ impl MsgContext<v6::Message> {
         Ok(())
     }
 
-    /// records metrics for sent DHCP message
+    /// records metrics for sent DHCP message, if there is one: not every message gets
+    /// a response
     pub fn sent_metrics(&self, elapsed: Duration) -> io::Result<()> {
         let elapsed = elapsed.as_secs_f64();
-        match self
-            .resp_msg()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "v6 response not found"))?
-            .msg_type()
-        {
+        let Some(resp) = self.resp_msg() else {
+            return Ok(());
+        };
+        match resp.msg_type() {
             v6::MessageType::Solicit => V6_SENT_TYPE_COUNT.solicit.inc(),
             v6::MessageType::Advertise => {
                 V6_SENT_TYPE_COUNT.advertise.inc();
@@ -1251,8 +1360,10 @@ mod tests {
 
     #[test]
     fn nak_echoes_client_id_and_relay_info() -> anyhow::Result<()> {
-        let (msg, echoed) = request_to_echo();
+        let (mut msg, echoed) = request_to_echo();
+        msg.set_giaddr([10, 0, 1, 1]);
         let mut ctx = v4_ctx(&msg)?;
+        ctx.select_subnet(true)?;
         let opts = ctx.resp_msg_mut().unwrap().opts_mut();
         opts.insert(v4::DhcpOption::ServerIdentifier([10, 0, 0, 1].into()));
         opts.insert(v4::DhcpOption::AddressLeaseTime(60));
@@ -1267,16 +1378,39 @@ mod tests {
         Ok(())
     }
 
+    /// Option 118 is returned to a requester that may use it, in every reply, and to
+    /// nobody else (RFC 3011 §2).
     #[test]
-    fn subnet_selection_is_echoed() -> anyhow::Result<()> {
-        let (msg, echoed) = request_to_echo();
-        let mut ctx = v4_ctx(&msg)?;
-        ctx.populate_opts(&v4::DhcpOptions::new()).unwrap();
-        for opt in echoed {
-            assert_opt(&ctx, opt);
+    fn subnet_selection_is_returned_if_allowed() -> anyhow::Result<()> {
+        let (mut msg, [client_id, relay_info, selection]) = request_to_echo();
+        for (giaddr, allowed, returned) in [
+            ([10, 0, 1, 1], Some(true), true),
+            ([10, 0, 1, 1], Some(false), false),
+            // no choice was made
+            ([10, 0, 1, 1], None, false),
+            // no requester
+            ([0, 0, 0, 0], Some(true), false),
+        ] {
+            for nak in [false, true] {
+                msg.set_giaddr(giaddr);
+                let mut ctx = v4_ctx(&msg)?;
+                ctx.set_interface("10.0.0.2/24".parse::<Ipv4Network>()?);
+                if let Some(allowed) = allowed {
+                    ctx.select_subnet(allowed)?;
+                }
+                if nak {
+                    ctx.update_resp_msg(v4::MessageType::Nak).unwrap();
+                } else {
+                    ctx.populate_opts(&v4::DhcpOptions::new()).unwrap();
+                }
+                assert_opt(&ctx, client_id.clone());
+                assert_opt(&ctx, relay_info.clone());
+                let opts = ctx.resp_msg().unwrap().opts();
+                let got = opts.get(v4::OptionCode::SubnetSelection);
+                let expected = returned.then_some(&selection);
+                assert_eq!(got, expected, "{giaddr:?} {allowed:?} {nak}");
+            }
         }
-        // and nothing else
-        assert_eq!(ctx.resp_msg().unwrap().opts().len(), 3);
         Ok(())
     }
 
@@ -1418,77 +1552,251 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_subnet_giaddr() -> anyhow::Result<()> {
-        let (mut msg, addr, state) = blank_msg()?;
-        msg.set_giaddr([1, 2, 3, 4]);
+    const GIADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+    const LINK: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 0);
+    const SELECTION: Ipv4Addr = Ipv4Addr::new(10, 0, 3, 0);
+    const CIADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 4, 50);
+    const REQUESTED: Ipv4Addr = Ipv4Addr::new(10, 0, 5, 50);
+    const OWN: Ipv4Addr = Ipv4Addr::new(10, 0, 6, 1);
 
-        let meta = RecvMeta {
-            addr,
-            ..RecvMeta::default()
-        };
-        let ctx = MsgContext::<v4::Message>::new(
-            SerialMsg::new(Bytes::from(msg.to_vec()?), addr),
-            meta,
-            state,
-        )?;
-        assert_eq!(ctx.relay_subnet()?, Ipv4Addr::new(1, 2, 3, 4));
-        Ok(())
+    /// A kind of message: its type, whether it has `ciaddr`, option 50 and option 54,
+    /// and whether `ciaddr` says where the client is if no relay agent does.
+    type Kind = (Option<v4::MessageType>, bool, bool, bool, bool);
+
+    fn kinds() -> Vec<Kind> {
+        use v4::MessageType as T;
+        let (request, inform) = (Some(T::Request), Some(T::Inform));
+        vec![
+            (Some(T::Discover), false, false, false, false),
+            (Some(T::Discover), true, true, false, false),
+            // SELECTING
+            (request, false, true, true, false),
+            (request, true, true, true, false),
+            // INIT-REBOOT
+            (request, false, true, false, false),
+            // RENEWING and REBINDING, also with an option that doesn't belong there
+            (request, true, false, false, true),
+            (request, true, true, false, true),
+            (request, true, false, true, true),
+            // without any address
+            (request, false, false, false, false),
+            (inform, true, false, false, true),
+            (inform, false, false, false, false),
+            (Some(T::Decline), false, true, true, false),
+            (Some(T::Decline), true, true, true, false),
+            (Some(T::Release), true, false, true, true),
+            (Some(T::Release), false, false, true, false),
+            // BOOTP
+            (None, false, false, false, false),
+            (None, true, false, false, false),
+        ]
     }
 
-    #[test]
-    fn test_subnet_subnet_selection() -> anyhow::Result<()> {
-        let (mut msg, addr, state) = blank_msg()?;
-        msg.opts_mut()
-            .insert(v4::DhcpOption::SubnetSelection([1, 2, 3, 4].into()));
-        let meta = RecvMeta {
-            addr,
-            ..RecvMeta::default()
-        };
-        let ctx = MsgContext::<v4::Message>::new(
-            SerialMsg::new(Bytes::from(msg.to_vec()?), addr),
-            meta,
-            state,
-        )?;
-        assert_eq!(ctx.relay_subnet()?, Ipv4Addr::new(1, 2, 3, 4));
-        Ok(())
+    fn message((msg_type, ciaddr, requested, server_id, _): Kind) -> v4::Message {
+        let mut msg = v4::Message::default();
+        if ciaddr {
+            msg.set_ciaddr(CIADDR);
+        }
+        let opts = msg.opts_mut();
+        if let Some(msg_type) = msg_type {
+            opts.insert(v4::DhcpOption::MessageType(msg_type));
+        }
+        if requested {
+            opts.insert(v4::DhcpOption::RequestedIpAddress(REQUESTED));
+        }
+        if server_id {
+            opts.insert(v4::DhcpOption::ServerIdentifier(OWN));
+        }
+        msg
     }
 
-    #[test]
-    fn test_subnet_relay_link_selection() -> anyhow::Result<()> {
+    fn insert_link(msg: &mut v4::Message, link: Ipv4Addr) {
         use v4::relay::{RelayAgentInformation, RelayInfo};
-        let (mut msg, addr, state) = blank_msg()?;
         let mut info = RelayAgentInformation::default();
-
-        info.insert(RelayInfo::LinkSelection([1, 2, 3, 4].into()));
+        info.insert(RelayInfo::LinkSelection(link));
         msg.opts_mut()
             .insert(v4::DhcpOption::RelayAgentInformation(info));
-        let meta = RecvMeta {
-            addr,
-            ..RecvMeta::default()
-        };
-        let ctx = MsgContext::<v4::Message>::new(
-            SerialMsg::new(Bytes::from(msg.to_vec()?), addr),
-            meta,
-            state,
-        )?;
-        assert_eq!(ctx.relay_subnet()?, Ipv4Addr::new(1, 2, 3, 4));
+    }
+
+    /// Every kind of message, relayed and not, with and without link selection and
+    /// option 118, from a requester that may use option 118 and one that may not.
+    #[test]
+    fn network_of_a_message() {
+        use SubnetSource as S;
+        for kind in kinds() {
+            for case in 0..16u8 {
+                let [relayed, link, selection, allowed] =
+                    [1, 2, 4, 8].map(|bit: u8| case & bit != 0);
+                let mut msg = message(kind);
+                if relayed {
+                    msg.set_giaddr(GIADDR);
+                }
+                if link {
+                    insert_link(&mut msg, LINK);
+                }
+                if selection {
+                    msg.opts_mut()
+                        .insert(v4::DhcpOption::SubnetSelection(SELECTION));
+                }
+                let (addr, source) = match (relayed, link, selection && allowed) {
+                    (true, true, _) => (LINK, S::LinkSelection),
+                    (true, false, true) => (SELECTION, S::SubnetSelection),
+                    (true, false, false) => (GIADDR, S::Giaddr),
+                    (false, ..) if kind.4 => (CIADDR, S::Ciaddr),
+                    (false, ..) => (OWN, S::Interface),
+                };
+                let expected = SelectedSubnet {
+                    addr,
+                    source,
+                    ignored_selection: (selection && !(relayed && allowed)).then_some(SELECTION),
+                    ignored_link: (link && !relayed).then_some(LINK),
+                    returns_selection: relayed && selection && allowed,
+                };
+                let what = format!(
+                    "{kind:?} relayed: {relayed}, link: {link}, selection: {selection}, \
+                     allowed: {allowed}"
+                );
+                let got = choose_subnet(&msg, Some(OWN), allowed);
+                assert_eq!(got, Some(expected), "{what}");
+                // the interface is only needed if nothing else says it
+                let got = choose_subnet(&msg, None, allowed);
+                assert_eq!(got.is_none(), source == S::Interface, "{what}");
+            }
+        }
+    }
+
+    /// An unspecified address is taken as it is, like that of any other network that
+    /// isn't configured: the message belongs to none.
+    #[test]
+    fn unspecified_selection_does_not_fall_back() {
+        let any = Ipv4Addr::UNSPECIFIED;
+        let mut msg = message((Some(v4::MessageType::Discover), false, false, false, false));
+        msg.set_giaddr(GIADDR);
+        msg.opts_mut().insert(v4::DhcpOption::SubnetSelection(any));
+        let got = choose_subnet(&msg, Some(OWN), true).unwrap();
+        assert_eq!((got.addr, got.source), (any, SubnetSource::SubnetSelection));
+        let got = choose_subnet(&msg, Some(OWN), false).unwrap();
+        assert_eq!((got.addr, got.source), (GIADDR, SubnetSource::Giaddr));
+        insert_link(&mut msg, any);
+        let got = choose_subnet(&msg, Some(OWN), false).unwrap();
+        assert_eq!((got.addr, got.source), (any, SubnetSource::LinkSelection));
+    }
+
+    /// The choice is made once. Without one, option 118 doesn't count.
+    #[test]
+    fn network_is_chosen_once() -> anyhow::Result<()> {
+        let mut msg = message((Some(v4::MessageType::Discover), false, false, false, false));
+        let mut ctx = v4_ctx(&msg)?;
+        assert!(ctx.subnet().is_err());
+        assert!(ctx.select_subnet(false).is_err());
+        ctx.set_interface("10.0.6.1/24".parse::<Ipv4Network>()?);
+        assert_eq!(ctx.subnet()?, OWN);
+
+        msg.set_giaddr(GIADDR);
+        msg.opts_mut()
+            .insert(v4::DhcpOption::SubnetSelection(SELECTION));
+        let mut ctx = v4_ctx(&msg)?;
+        assert_eq!(ctx.subnet()?, GIADDR);
+        let selected = ctx.select_subnet(true)?;
+        assert_eq!(selected.addr, SELECTION);
+        assert_eq!(ctx.selected_subnet()?, selected);
+        assert_eq!(ctx.subnet()?, SELECTION);
         Ok(())
     }
 
+    /// The state of a DHCPREQUEST and its network without a relay agent follow the same
+    /// rule: the network is that of `ciaddr` in a renewal, and that of the interface in
+    /// any other. A server identifier or the same address in option 50 is no reason to
+    /// see an answer to an offer in a renewal.
     #[test]
-    fn test_giaddr_unspecified() -> anyhow::Result<()> {
-        let (msg, addr, state) = blank_msg()?;
-        let meta = RecvMeta {
-            addr,
-            ..RecvMeta::default()
-        };
-        let ctx = MsgContext::<v4::Message>::new(
-            SerialMsg::new(Bytes::from(msg.to_vec()?), addr),
-            meta,
-            state,
+    fn state_and_network_of_a_request() -> anyhow::Result<()> {
+        let (none, other) = (Ipv4Addr::UNSPECIFIED, REQUESTED);
+        let selecting = RequestState::Selecting { requested: other };
+        let init_reboot = RequestState::InitReboot { requested: other };
+        let renewing = RequestState::Renewing { ciaddr: CIADDR };
+        for (ciaddr, requested, server_id, expected) in [
+            (none, Some(other), true, selecting),
+            (CIADDR, Some(other), true, selecting),
+            (none, Some(other), false, init_reboot),
+            (CIADDR, None, false, renewing),
+            (CIADDR, None, true, renewing),
+            (CIADDR, Some(CIADDR), true, renewing),
+            (CIADDR, Some(CIADDR), false, renewing),
+            (CIADDR, Some(other), false, renewing),
+            (none, None, true, RequestState::Unknown),
+            (none, None, false, RequestState::Unknown),
+        ] {
+            let request = Some(v4::MessageType::Request);
+            let mut msg = message((request, false, false, server_id, false));
+            msg.set_ciaddr(ciaddr);
+            if let Some(ip) = requested {
+                msg.opts_mut()
+                    .insert(v4::DhcpOption::RequestedIpAddress(ip));
+            }
+            let what = format!("{ciaddr} {requested:?} {server_id}");
+            let mut ctx = v4_ctx(&msg)?;
+            ctx.set_interface("10.0.6.1/24".parse::<Ipv4Network>()?);
+            assert_eq!(ctx.request_state(), expected, "{what}");
+            let renewal = expected == renewing;
+            let network = if renewal { CIADDR } else { OWN };
+            assert_eq!(ctx.subnet()?, network, "{what}");
+            let address = match expected {
+                RequestState::Unknown => None,
+                _ if renewal => Some(CIADDR),
+                _ => Some(other),
+            };
+            assert_eq!(expected.address(), address, "{what}");
+
+            ctx.meta.dst_ip = Some(Ipv4Addr::BROADCAST.into());
+            let broadcast = match expected {
+                RequestState::Renewing { ciaddr } => RequestState::Rebinding { ciaddr },
+                state => state,
+            };
+            assert_eq!(ctx.request_state(), broadcast, "{what}");
+        }
+        Ok(())
+    }
+
+    /// Not every message gets a response, and that is no error.
+    #[test]
+    fn sent_metrics_without_a_response() -> anyhow::Result<()> {
+        let mut ctx = v4_ctx(&request_to_echo().0)?;
+        ctx.update_resp_msg(v4::MessageType::Nak).unwrap();
+        // other tests in this process may count as well
+        let before = SENT_TYPE_COUNT.nak.get();
+        ctx.sent_metrics(Duration::ZERO)?;
+        assert!(SENT_TYPE_COUNT.nak.get() > before);
+        ctx.resp_msg_take();
+        ctx.sent_metrics(Duration::ZERO)?;
+
+        let msg = v6::Message::new(v6::MessageType::Renew);
+        let mut ctx = MsgContext::<v6::Message>::new(
+            SerialMsg::from_msg(&msg, "[fe80::1]:546".parse()?)?,
+            RecvMeta::default(),
+            Arc::new(State::new(10)),
         )?;
-        assert!(ctx.relay_subnet().is_err());
+        ctx.sent_metrics(Duration::ZERO)?;
+        ctx.set_resp_msg(v6::Message::new(v6::MessageType::Reply));
+        let before = V6_SENT_TYPE_COUNT.reply.get();
+        ctx.sent_metrics(Duration::ZERO)?;
+        assert!(V6_SENT_TYPE_COUNT.reply.get() > before);
+        Ok(())
+    }
+
+    /// `ciaddr` is what the client asks for, except in a DISCOVER.
+    #[test]
+    fn requested_address() -> anyhow::Result<()> {
+        use v4::MessageType as T;
+        for (msg_type, ciaddr, requested, expected) in [
+            (Some(T::Discover), true, true, Some(REQUESTED)),
+            (Some(T::Discover), true, false, None),
+            (Some(T::Request), true, true, Some(CIADDR)),
+            (Some(T::Request), false, true, Some(REQUESTED)),
+            (None, true, false, Some(CIADDR)),
+        ] {
+            let msg = message((msg_type, ciaddr, requested, false, false));
+            assert_eq!(v4_ctx(&msg)?.requested_ip(), expected, "{msg_type:?}");
+        }
         Ok(())
     }
 

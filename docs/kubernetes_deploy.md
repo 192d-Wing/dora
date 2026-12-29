@@ -163,10 +163,10 @@ no ASNs or peer addresses are needed here.
   ```yaml
   # in deploy/chart/sites/<site>/values.yaml
   image:
-    tag: 0.14.0
+    tag: 0.16.0
   ```
 
-  Or pass it on the command line: `--set image.tag=0.14.0`
+  Or pass it on the command line: `--set image.tag=0.16.0`
 
 - **Storage class** for the Postgres volume defaults to the cluster default. For
   K3s set `db.storageClass: local-path` in your site values.
@@ -266,7 +266,7 @@ old version can't start. [deploy/README.md](../deploy/README.md#rolling-back)
 describes how to go back.
 
 New pods run the embedded migrations on startup, so schema changes apply
-automatically. The migration that follows 0.14.0 replaces an index on each lease table.
+automatically. The migration of 0.15.0 replaces an index on each lease table.
 Servers can't read or write leases while it runs, which takes longer the more leases
 are stored. Config changes: edit `deploy/chart/sites/<site>/config.yaml`,
 then run the `helm upgrade` command above. The upgrade rolls out new pods that

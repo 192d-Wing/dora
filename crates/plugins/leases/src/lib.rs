@@ -244,20 +244,16 @@ where
             // a previous plugin already assigned an address; leave that ACK alone
             // rather than run it through the lease state machine.
             (Some(MessageType::Request), _) if resp_has_yiaddr => Ok(Action::Continue),
-            (Some(MessageType::Request), Some(net)) if let Some(client) = &reserved => {
-                self.reserved_request(ctx, client, net, classes).await
-            }
             (Some(MessageType::Request), Some(net)) => {
-                match self
-                    .renew_without_relay_info(ctx, &ids, net, classes.as_deref())
-                    .await?
-                {
-                    Some(action) => Ok(action),
-                    None => self.request(ctx, &client_id, net, classes).await,
-                }
+                self.answer_request(ctx, &ids, reserved.as_ref(), net, classes)
+                    .await
             }
             (Some(MessageType::Release), _) => self.release(ctx, &ids).await,
             (Some(MessageType::Decline), Some(net)) => self.decline(ctx, &ids, net).await,
+            (None, Some(net)) if bootp && bootp_is_elsewhere(req, net) => {
+                debug!(ciaddr = ?req.ciaddr(), "BOOTP client has an address of another network");
+                Ok(Action::NoResponse)
+            }
             // if BOOTP enabled and no msg type
             (None, Some(net)) if bootp && let Some(client) = &reserved => {
                 self.reserved_bootp(ctx, client, net, classes).await
@@ -608,6 +604,58 @@ where
         }
     }
 
+    /// Whether the message can only extend a lease: the sender claims an address of
+    /// `network` in `ciaddr`, no relay agent forwarded the message, and `network` is not
+    /// on the link of the interface it was received on. A renewal through a router looks
+    /// like that, and so does the broadcast of a client on that link which has an address
+    /// of another one. Nothing except a lease shows that the sender is on that network.
+    fn extends_only(&self, ctx: &MsgContext<Message>, network: &Network) -> Result<bool> {
+        let by_ciaddr = ctx.selected_subnet()?.source == SubnetSource::Ciaddr;
+        Ok(by_ciaddr && !self.cfg.v4().is_on_link(ctx.meta().ifindex, network))
+    }
+
+    /// Whether the message names another network than `network`, the one it was assigned
+    /// to, by something that didn't count: link selection without a relay agent, or else
+    /// option 118. The other network need not be configured here. With link selection
+    /// that counts, option 118 never does (RFC 3527 §3).
+    fn names_another_network(&self, ctx: &MsgContext<Message>, network: &Network) -> Result<bool> {
+        let selected = ctx.selected_subnet()?;
+        if selected.source == SubnetSource::LinkSelection {
+            return Ok(false);
+        }
+        let named = selected.ignored_link.or(selected.ignored_selection);
+        Ok(named.is_some_and(|ip| {
+            let named = self.cfg.v4().network(ip);
+            named.is_none_or(|named| named.full_subnet() != network.full_subnet())
+        }))
+    }
+
+    /// Answer a DHCPREQUEST from a client with a reservation or without.
+    async fn answer_request(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        ids: &ClientIds,
+        reserved: Option<&ReservedClient<'_>>,
+        network: &Network,
+        classes: Option<Vec<String>>,
+    ) -> Result<Action> {
+        let action = if let Some(client) = reserved {
+            self.reserved_request(ctx, client, network, classes).await?
+        } else if let Some(action) = self
+            .renew_without_relay_info(ctx, ids, network, classes.as_deref())
+            .await?
+        {
+            action
+        } else {
+            self.request(ctx, &ids.client_id, network, classes).await?
+        };
+        if action == Action::NoResponse && self.extends_only(ctx, network)? {
+            metrics::DHCPV4_DIRECT_RENEWAL_UNANSWERED.inc();
+            debug!(ciaddr = ?ctx.msg().ciaddr(), "renewal from another link is not answered");
+        }
+        Ok(action)
+    }
+
     /// Handle a DHCPREQUEST, dispatching on the RFC 2131 §4.3.2 client state.
     /// Each state has distinct response rules; most importantly an INIT-REBOOT
     /// for a client we have no record of MUST be answered with silence, not a
@@ -623,10 +671,7 @@ where
         // An address reserved for another client is never granted, not even as
         // the renewal of a lease older than the reservation. For the exception
         // that isn't one, see `renew_without_relay_info`.
-        if let RequestState::Selecting { requested: ip }
-        | RequestState::InitReboot { requested: ip }
-        | RequestState::Renewing { ciaddr: ip }
-        | RequestState::Rebinding { ciaddr: ip } = ctx.request_state()
+        if let Some(ip) = ctx.request_state().address()
             && self.is_reserved(network, ip)
         {
             return self.nak_or_silent(ctx, network, "address is reserved for another client");
@@ -635,13 +680,15 @@ where
             // Responding to our DHCPOFFER: commit the offered address (creating
             // the lease if needed), or NAK if we can't honor it.
             RequestState::Selecting { requested } => {
-                self.request_lease(ctx, client_id, network, classes, requested)
+                self.request_lease(ctx, client_id, network, classes, requested, true)
                     .await
             }
             // Extending a lease (unicast renew or broadcast rebind): extend an
             // existing binding, or NAK/stay-silent if we can't. Authoritative
             // servers still (re)create the lease so clients survive a server
-            // restart, matching prior behavior.
+            // restart, except for one that isn't on the network as far as the
+            // server can tell: it is served again once a relay agent forwards its
+            // broadcast.
             RequestState::Renewing { ciaddr } | RequestState::Rebinding { ciaddr } => {
                 // The client moved here from another link, as the relay agent (or
                 // subnet selection) shows, where its address is of no use (RFC 2131
@@ -649,7 +696,8 @@ where
                 if !network.full_subnet().contains(&ciaddr) {
                     return self.nak_or_silent(ctx, network, "address is on the wrong network");
                 }
-                self.request_lease(ctx, client_id, network, classes, ciaddr)
+                let create = !self.extends_only(ctx, network)?;
+                self.request_lease(ctx, client_id, network, classes, ciaddr, create)
                     .await
             }
             // Verifying a cached address after reboot. Wrong network -> NAK;
@@ -666,7 +714,7 @@ where
     }
 
     /// SELECTING / RENEWING / REBINDING: commit or extend the lease for `ip`,
-    /// creating a fresh binding when authoritative.
+    /// creating a fresh binding when authoritative, if `create` is set.
     ///
     /// - no pool serves `ip` -> stay silent. We can't build a proper ACK without
     ///   a range, and a client renewing a still-valid address that now falls
@@ -680,13 +728,14 @@ where
         network: &Network,
         classes: Option<&[String]>,
         ip: Ipv4Addr,
+        create: bool,
     ) -> Result<Action> {
         let Some(range) = network.range(ip, classes) else {
             debug!(?ip, "requested IP is not in any range; no response");
             return Ok(Action::NoResponse);
         };
         if self
-            .commit_lease(ctx, client_id, network, classes, ip, range, true)
+            .commit_lease(ctx, client_id, network, classes, ip, range, create)
             .await?
         {
             Ok(Action::Continue)
@@ -805,11 +854,7 @@ where
                 .context("failed to look up lease for renewal")?
                 .is_some()
         };
-        if !granted
-            && !self
-                .take_over(ctx, client_id, network, ip, expires_at)
-                .await?
-        {
+        if !granted && !self.take_over(ctx, client_id, ip, expires_at).await? {
             return Ok(false);
         }
 
@@ -835,12 +880,11 @@ where
     /// reservation, and keep it under `client_id` from then on. That is so if the
     /// address was reserved for the client when it got it, but isn't any more. The
     /// lease of a client with another identifier is not touched, also if both have
-    /// the same hardware address (RFC 2131 §4.2).
+    /// the same hardware address (RFC 2131 §4.2). Never creates a lease.
     async fn take_over(
         &self,
         ctx: &MsgContext<Message>,
         client_id: &[u8],
-        network: &Network,
         ip: Ipv4Addr,
         expires_at: SystemTime,
     ) -> Result<bool> {
@@ -859,22 +903,9 @@ where
         if info.expires_at() <= SystemTime::now() {
             return Ok(false);
         }
-        match self
-            .ip_mgr
-            .claim_ip(
-                ip.into(),
-                network.subnet().into(),
-                client_id,
-                Some(id),
-                expires_at,
-                Grant::Lease.state(),
-            )
-            .await
-        {
-            Ok(()) => Ok(true),
-            Err(IpError::AddrInUse(_)) => Ok(false),
-            Err(err) => Err(err).context("failed to take over a lease"),
-        }
+        let renewed = self.ip_mgr.renew_as(ip.into(), id, expires_at, client_id);
+        let renewed = renewed.await.context("failed to take over a lease")?;
+        Ok(renewed.is_some())
     }
 
     /// NAK when authoritative (tell the client to restart), otherwise stay
@@ -886,14 +917,39 @@ where
         reason: &str,
     ) -> Result<Action> {
         if network.authoritative() {
-            debug!(%reason, "authoritative -> NAK");
-            ctx.update_resp_msg(MessageType::Nak)
-                .context("failed to set msg type")?;
-            Ok(Action::Respond)
+            self.nak(ctx, network, reason)
         } else {
             debug!(%reason, "not authoritative -> no response");
             Ok(Action::NoResponse)
         }
+    }
+
+    /// NAK, unless the client may be entitled to its address all the same:
+    /// - A renewal that can only extend a lease gets no NAK, because the client could
+    ///   have one that was lost here. Sent by unicast, it comes through a router, and
+    ///   the NAK wouldn't reach the client. At the rebinding time it broadcasts, and the
+    ///   relay agent shows where it is. A broadcast without a relay agent comes from the
+    ///   server's own link, but that link can carry a second subnet whose relay agent
+    ///   forwards the same broadcast: the NAK would arrive before the ACK.
+    /// - If the message names another network by an option that didn't count, the client
+    ///   may have got its address there, from this server or another one. Its lease is
+    ///   good until it ends (an exception to RFC 3011 §2, by which the message would be
+    ///   treated as if it had no option 118).
+    fn nak(
+        &self,
+        ctx: &mut MsgContext<Message>,
+        network: &Network,
+        reason: &str,
+    ) -> Result<Action> {
+        let names_another = self.names_another_network(ctx, network)?;
+        if names_another || self.extends_only(ctx, network)? {
+            debug!(%reason, names_another, "network of the client is uncertain -> no response");
+            return Ok(Action::NoResponse);
+        }
+        debug!(%reason, "NAK");
+        ctx.update_resp_msg(MessageType::Nak)
+            .context("failed to set msg type")?;
+        Ok(Action::Respond)
     }
 
     async fn release(&self, ctx: &mut MsgContext<Message>, ids: &ClientIds) -> Result<Action> {
@@ -955,6 +1011,15 @@ where
         );
         Ok(Action::Continue)
     }
+}
+
+/// Whether a BOOTP request that no relay agent forwarded has a `ciaddr` outside
+/// `network`, that of the interface. The client MAY fill in an address that it
+/// remembers or was configured with, and SHOULD adopt the one in the reply (RFC 1542
+/// §3.3), which would be of the wrong network.
+fn bootp_is_elsewhere(req: &Message, network: &Network) -> bool {
+    let ciaddr = req.ciaddr();
+    req.giaddr().is_unspecified() && !ciaddr.is_unspecified() && !network.owns(ciaddr)
 }
 
 /// The addresses of `network`, which its ranges are part of.
@@ -1207,8 +1272,8 @@ mod tests {
         Ok(())
     }
 
-    /// build a DHCPREQUEST context on the 192.168.0.0/24 link (selected via the
-    /// giaddr/subnet-selection blank_ctx sets) with a preset Ack response.
+    /// build a DHCPREQUEST context on the 192.168.0.0/24 link (selected by the
+    /// `giaddr` that blank_ctx sets) with a preset Ack response.
     fn request_ctx() -> Result<MsgContext<Message>> {
         let mut ctx = message_type::util::blank_ctx(
             "192.168.0.1:67".parse()?,

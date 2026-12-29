@@ -161,6 +161,7 @@ fn with_prefixes() -> Test {
             control_socket: "/nowhere/control.sock".into(),
             max_bindings: 2,
             next_hop_change: NextHopChange::Follow,
+            routes: None,
             ingress_filter: false,
             loop_filter: false,
             loop_filter_exclude: vec![],

@@ -22,10 +22,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use relay_agent::{
     iface::Interface,
-    pd::{
-        Pd,
-        filter::{self, Entry, Installed, Outline, Settings, State, Update, Wanted},
-    },
+    pd::filter::{self, Entry, Installed, Outline, Settings, State, Update, Wanted},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -35,6 +32,8 @@ use tokio::{
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
 use tracing::{debug, error, info, warn};
+
+use crate::routes::Filters;
 
 const NFT: &str = "/usr/sbin/nft";
 /// How long one `nft` may take, and a second more for each [`BYTES_PER_SECOND`] of its script.
@@ -58,8 +57,8 @@ const MAX_OUTPUT: u64 = 64 * 1024;
 /// What is logged of an error message.
 const MAX_MESSAGE: usize = 200;
 
-const NEEDS: &str = "prefix_delegation.ingress_filter and loop_filter need /usr/sbin/nft, \
-                     CAP_NET_ADMIN and Linux 5.6";
+const NEEDS: &str = "prefix_delegation.ingress_filter and loop_filter, which `routes` switches \
+                     on, need /usr/sbin/nft, CAP_NET_ADMIN and Linux 5.6";
 
 /// Why `nft` hasn't done its work.
 #[derive(Debug)]
@@ -199,6 +198,11 @@ async fn nft(
     output.map_err(|err| broken("read from", err))
 }
 
+/// Wait until `quit` becomes true. False if there is nobody any more who could say it.
+async fn quits(quit: &mut watch::Receiver<bool>) -> bool {
+    quit.wait_for(|quit| *quit).await.is_ok()
+}
+
 fn runtime() -> io::Result<Runtime> {
     runtime::Builder::new_current_thread().enable_all().build()
 }
@@ -292,7 +296,11 @@ pub struct Filter {
 
 impl Filter {
     /// Create the table. An error if that isn't possible.
-    pub fn start(settings: Settings, interfaces: &[Interface], pd: &mut Pd) -> Result<Self> {
+    pub fn start(
+        settings: Settings,
+        interfaces: &[Interface],
+        entries: Arc<[Entry]>,
+    ) -> Result<Self> {
         for warning in host_warnings(&settings) {
             warn!("{warning}");
         }
@@ -300,7 +308,7 @@ impl Filter {
         let shared = Arc::<Shared>::default();
         let wanted = Wanted {
             links: settings.links(interfaces, &filter::Links::default()),
-            entries: pd.entries_if_changed().unwrap_or_default(),
+            entries,
         };
         let (quit, quitting) = watch::channel(false);
         let mut worker = Worker {
@@ -360,14 +368,21 @@ impl Filter {
         wanted.send_if_modified(|wanted| change(&self.view.settings, wanted));
     }
 
-    /// Take over the bindings if they changed.
-    pub fn update(&mut self, pd: &mut Pd) {
-        if let Some(entries) = pd.entries_if_changed() {
-            self.change(|_, wanted| {
-                wanted.entries = entries;
-                true
-            });
-        }
+    /// For the thread that decides when the bindings get here. The filters end only after this
+    /// is dropped.
+    pub fn input(&self) -> Option<Filters> {
+        let wanted = self.wanted.clone()?;
+        Some(Filters {
+            view: self.view(),
+            wanted,
+        })
+    }
+
+    pub fn update(&mut self, entries: Arc<[Entry]>) {
+        self.change(|_, wanted| {
+            wanted.entries = entries;
+            true
+        });
     }
 
     pub fn update_interfaces(&mut self, interfaces: &[Interface]) {
@@ -401,11 +416,14 @@ impl Filter {
         if self.ended.recv_timeout(left) != Err(sync::RecvTimeoutError::Timeout) {
             return;
         }
-        error!("nft still runs; the last changes of the filters may be missing");
+        error!(
+            "nft still runs, or the kernel is still changing routes; the last changes of the \
+             filters may be missing"
+        );
         // no process stays behind, unless not even SIGKILL ends it
         self.quit.send_replace(true);
         if self.ended.recv_timeout(QUIT) == Err(sync::RecvTimeoutError::Timeout) {
-            error!("nft can't be ended");
+            error!("the thread for nft can't be ended");
         }
     }
 }
@@ -550,6 +568,8 @@ impl Worker {
                     self.check().await;
                     (false, true)
                 }
+                // whoever has the sender of `wanted` can hang
+                true = quits(&mut self.quit) => return,
             };
             self.wanted = wanted.borrow_and_update().clone();
             // after a failure only from time to time, and at the end
@@ -573,7 +593,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         future::{pending, ready},
         sync::{Arc, atomic::Ordering::Relaxed},
@@ -581,13 +601,15 @@ mod tests {
     };
 
     use relay_agent::{
-        config::wire,
+        config::{V6, wire},
         iface::{AddressV6, Interface},
-        pd::filter::{Links, Outline, Settings, Wanted},
+        pd::filter::{Entry, Links, Outline, Settings, Wanted},
     };
     use tokio::sync::watch;
 
-    use super::{Failure, KILLED, LIMIT, Phase, Worker, ended, first_line, limit, nft, runtime};
+    use super::{
+        Failure, KILLED, LIMIT, Phase, Shared, View, Worker, ended, first_line, limit, nft, runtime,
+    };
 
     const CONFIG: &str = "
 upstream_interfaces: [eth0]
@@ -600,7 +622,23 @@ client_interfaces:
         allowed: [{prefix: '2001:db8:4000::/40', min_length: 56, max_length: 56}]
 ";
 
-    fn iface(name: &str, net: &str) -> Interface {
+    /// Filters that have these entries.
+    pub fn view(config: &V6, host: &[Interface], entries: &[Entry]) -> View {
+        let settings = Settings::new(config).unwrap();
+        let wanted = Wanted {
+            links: settings.links(host, &Links::default()),
+            entries: entries.into(),
+        };
+        let installed = settings.complete(&wanted, Instant::now()).installed;
+        let shared = Shared::default();
+        *shared.installed.lock().unwrap() = Arc::new(installed);
+        View {
+            settings: Arc::new(settings),
+            shared: Arc::new(shared),
+        }
+    }
+
+    pub fn iface(name: &str, net: &str) -> Interface {
         Interface {
             name: name.to_owned(),
             index: 1,
@@ -722,8 +760,9 @@ client_interfaces:
             let run = tokio::time::timeout(Duration::from_secs(1), worker.run(changes));
             run.await.unwrap();
         });
-        // only the one in `check`, and the one in `update`
-        assert_eq!(worker.shared.failures.load(Relaxed), 2);
+        // None if it sees `quit` first. Otherwise only the one in `check`, and the one in `update`.
+        let failures = worker.shared.failures.load(Relaxed);
+        assert!([0, 2].contains(&failures), "{failures}");
         drop(quit);
     }
 

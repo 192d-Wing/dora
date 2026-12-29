@@ -80,6 +80,9 @@ pub struct Config {
     /// relay agents (`giaddr`) to answer; any if absent
     #[serde(default)]
     pub allowed_relays: Option<Vec<Ipv4Net>>,
+    /// requesters (`giaddr`) that may choose a network with option 118 (RFC 3011)
+    #[serde(default)]
+    pub subnet_selection_from: Vec<Ipv4Net>,
     /// global DHCPv4 options: applied to every network/range/reservation unless
     /// a more specific level sets the same option code.
     #[serde(default)]
@@ -104,6 +107,7 @@ impl Default for Config {
             bootp_enable: default_bootp_enable(),
             rapid_commit: default_rapid_commit(),
             allowed_relays: None,
+            subnet_selection_from: Vec::new(),
             options: None,
             policies: HashMap::new(),
             networks: HashMap::new(),

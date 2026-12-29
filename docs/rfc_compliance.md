@@ -40,7 +40,7 @@ Upgrading from 0.9.0 changes what some clients see:
 | DHCPREQUEST → DHCPACK/DHCPNAK | ✅ | Classified by §4.3.2 client state (SELECTING / INIT-REBOOT / RENEWING / REBINDING) in `plugins/leases`. If storage fails, there is no reply. Exceptions: [Known deviations](#known-deviations) |
 | DHCPDECLINE (address probation) | ✅ | `Leases::decline`, IP put on probation for `probation_period`, reserved addresses included; for those a warning is logged |
 | DHCPRELEASE (no reply) | ✅ | `Leases::release` returns `NoResponse`. Works for reserved addresses too |
-| DHCPINFORM | ✅ | Authoritative networks answer with the options of the range, the config-file reservation or the network, regardless of pool coverage; yiaddr 0, no lease time (§4.3.5) |
+| DHCPINFORM | ✅ | Authoritative networks answer with the options of the range, the config-file reservation or the network, regardless of pool coverage; yiaddr 0, no lease time (§4.3.5). See [DHCPINFORM](#dhcpinform-435) |
 | Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with an ACK that carries option 80. It has the full lease time, or what is left of it if the client has a lease in the renew cache (`cache_threshold`) |
 | BOOTP (RFC 951 / 1542) | 🟡 | Supported when `bootp_enable` is set (off by default), for requests with the RFC 1497 magic cookie. Replies carry the configured ones of options 1 to 18, 28 and 42, and are padded to the 300-byte minimum (`encode_v4_response`). See [Known deviations](#known-deviations) |
 | Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` (off by default). A reserved address is probed only on DISCOVER, and only if another client had it last. An address the client already has a lease of is offered without a probe, since the client itself may answer |
@@ -49,31 +49,80 @@ Upgrading from 0.9.0 changes what some clients see:
 | Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr`. A NAK without a relay is broadcast; one to a relay has the broadcast flag set (§4.3.2) |
 | Renew/rebind lease-extension | ✅ | Renew threshold cache in `plugins/leases`. It isn't used for the ACK that confirms an OFFER, which has the full lease time (§3.1) |
 
+### Which network a DHCPv4 client is on
+
+`message-type` chooses the network of a message once (`MsgContext::select_subnet`), and
+all plugins use it. The first line that applies decides:
+
+| Message | Network |
+| --- | --- |
+| Relayed (`giaddr` set) | 1. The one in the relay agent's link selection (option 82, sub-option 5) |
+| | 2. The one in option 118 (subnet selection), if `giaddr` is in `v4.subnet_selection_from` |
+| | 3. That of `giaddr` |
+| Without `giaddr`: renewal, DHCPINFORM or DHCPRELEASE with `ciaddr` | That of `ciaddr` |
+| Without `giaddr`: any other | That of the first IPv4 address of the receiving interface |
+
+- If link selection, or option 118 of a listed requester, names a network that isn't
+  configured, there is no answer. dora doesn't fall back to another network.
+- Without `giaddr`, link selection and option 118 don't count. The rest of option 82 does:
+  client classes and reservations can match on it, and it is returned.
+- `v4.subnet_selection_from` is empty by default, so option 118 is off (RFC 3011 §6). A
+  requester that isn't listed doesn't get the option back, and is treated as if it hadn't
+  sent it, except that it can get [no reply instead of a NAK](#client-states). If
+  `v4.allowed_relays` is set, a requester has to be in both lists.
+- **Never list a relay agent that ordinary clients are behind.** It passes their option 118
+  on, so each of them could choose its network.
+- **The list is no access control.** `giaddr` and option 82 are not authenticated: whoever can
+  send to the server can write any value. See
+  [Setting up the servers](./relay.md#setting-up-the-servers).
+
+A network is *on the server's link* if one of the receiving interface's IPv4 addresses,
+not only the first, belongs to it. dora goes by the interface, not by the sender: a message
+without `giaddr` that comes through a router counts as received on that link.
+
 ### DHCPREQUEST client states (§4.3.2)
 
 `MsgContext::request_state()` classifies each DHCPREQUEST from the server-id
 (opt 54) and requested-ip (opt 50) options and `ciaddr`, and `Leases::request`
 applies the per-state rules:
 
-- **SELECTING** (server-id present) — commit the offered address, creating the lease
-  if there is none and the network is `authoritative`. If it can't be honored: NAK
-  on an `authoritative` network, otherwise no reply. If no range has the address,
-  there is no reply either way.
+- **SELECTING** (server-id and opt 50, `ciaddr` 0 or another address, which is ignored) —
+  commit the offered address, creating the lease if there is none and the network is
+  `authoritative`. If it can't be honored: NAK on an `authoritative` network, otherwise
+  no reply. If no range has the address, there is no reply either way.
 - **INIT-REBOOT** (no server-id, opt 50, `ciaddr` 0) — verify a cached address:
   NAK only when the address is positively on the wrong network; **stay silent**
   when the client is unknown (RFC 2131 §4.3.2, for coexistence of
   non-communicating servers); never create a new lease. An address that is
   reserved for another client gets a NAK as well, if the network is
   `authoritative`.
-- **RENEWING / REBINDING** (no server-id, `ciaddr` set) — extend the lease. If the
-  address is not in the subnet of the client's link, as the relay agent shows it, or
-  can't be leased to this client: NAK on an `authoritative` network, otherwise no
-  reply. If the address is in the subnet but in no range, there is no reply. The two
-  states are split best-effort on the datagram's destination and handled the same.
+- **RENEWING / REBINDING** (`ciaddr` set) — extend the lease. A client must send neither
+  server-id nor opt 50 here. If it does, the message is still a renewal, unless it has a
+  server-id and an opt 50 that differs from `ciaddr`. If the address is not in the subnet
+  of the client's link, as the relay agent shows it, or can't be leased to this client: NAK
+  on an `authoritative` network, otherwise no reply. If the address is in the subnet but in
+  no range, there is no reply. The two states are split best-effort on the datagram's
+  destination and handled the same.
+
+**Renewals from another link are only extended.** This is about renewals without `giaddr`
+for a network that is not on the server's link, as clients behind a router send them. Only
+a lease in storage shows that the client belongs there:
+
+- If the client has a running lease of the address, it is extended.
+- Otherwise there is no reply, neither ACK nor NAK, and nothing is stored, whether the
+  network is `authoritative` or not. That is so if the lease has ended, was released or
+  lost, or if another client has the address. At its rebinding time (about 7/8 of the
+  lease time) the client broadcasts, the relay agent adds `giaddr`, and the client is
+  served or refused like any relayed one.
+
+`dhcpv4_direct_renewal_unanswered_count` counts the renewals without a reply. Like all
+DHCPv4 counters it belongs to the server process: the metrics routes show it with
+`dora-embedded`, but not those of a separate `dora-api`.
 
 A client with a reservation gets a NAK if it asks for another address while the
 reserved one is free for it, also on a network that is not `authoritative`: it is
-a client the server knows.
+a client the server knows. A renewal from another link gets no reply instead, and
+the client gets its reserved address after it has rebound through the relay agent.
 
 ### Reservations
 
@@ -86,7 +135,7 @@ storage before an OFFER or ACK, so two clients never hold it at once.
 
 - While another client holds a lease of the address, the client it is reserved for
   is served from the pool, or not at all if the network has no range it can use. The
-  other client's next renewal is refused, and the reserved client gets the address
+  other client's renewals are no longer accepted, and the reserved client gets the address
   once that lease has ended.
 - If one address is reserved for two hardware addresses, for example the wired and
   the wireless interface of a laptop, only one of them has it at a time. The other
@@ -109,7 +158,8 @@ the port: the client keeps it for as long as it renews. If a device is replaced,
 the new one gets a pool address, or none without a pool, until the lease of the old
 one ends. `POST /v1/actions/release-lease` ends it at once. If the reservation is
 changed to another option 82 value, the client gets a NAK at its next renewal and
-starts over.
+starts over. A [renewal from another link](#dhcprequest-client-states-432) gets no reply;
+such a client gets the NAK when it rebinds through the relay agent.
 
 #### Declined reserved addresses
 
@@ -156,9 +206,21 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 - SELECTING for an address that is in no range any more: no reply instead of a NAK.
 - RENEWING and REBINDING for an address of the right subnet that is in no range any
   more: no reply. The client keeps the address until its lease ends.
-- A client that has moved to another directly attached network and broadcasts a
-  renewal (REBINDING) of its old address is not told that it is wrong. Behind a
-  relay agent it gets a NAK, if the network is `authoritative`.
+- A client that has moved to the server's own link and broadcasts a renewal
+  (REBINDING) of an address of another network is not told that it is wrong. Its lease is
+  extended if it still has one; otherwise there is no reply. Behind a relay agent it gets a
+  NAK, if the network is `authoritative`.
+- A renewal from another link that can't be extended gets no reply instead of a NAK, see
+  [above](#dhcprequest-client-states-432).
+- Option 118 that doesn't count is ignored (RFC 3011 §2), except that it can prevent a NAK. A
+  DHCPREQUEST whose option 118 names a network other than the chosen one gets no reply where
+  it would get a NAK, because the client can have a lease there, also from another server. It
+  doesn't matter whether that network is configured. If link selection decided, the NAK is
+  sent.
+- Link selection without `giaddr` is ignored, though RFC 3527 §3 doesn't mention this case. A
+  switch that adds it must set `giaddr` as well, or its clients get addresses of the
+  receiving interface's network. If it names another network than the chosen one, there is
+  no NAK either.
 - A returning client whose lease has expired gets its previous address again only in
   some cases (§4.3.1). It has to use the same client identifier, and the address must
   not have gone to another client. Ranges are tried in order, so an earlier range that
@@ -170,7 +232,8 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
   gets that time when the client requests the address.
 - The config can't say that several DHCPv4 subnets are on one link. If a relay agent
   there uses an address of one subnet as `giaddr` for a client with an address of
-  another, the client gets a NAK when it rebinds or reboots, and starts over. If
+  another, the client gets a NAK when it rebinds or reboots, and starts over. This
+  is so also if the renewal names the server (option 54). If
   another DHCP server serves the other subnet, set `authoritative: false` on this
   one.
 
@@ -178,8 +241,9 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 
 - A range or a reservation in the config of the outer network can have addresses that
   belong to a nested one. dora warns about it at the start. A renewal that reaches
-  dora without a relay agent then goes to the nested network, which refuses or ignores
-  it, or renews the address with its own options. Exclude those addresses from the
+  dora without a relay agent then goes to the nested network. That renews the address with
+  its own options or ignores the message; it refuses it only if the receiving interface has
+  an address in the nested network. Exclude those addresses from the
   range with `except`, and move the reservations to the nested network.
 - INIT-REBOOT, or a renewal through a relay agent, on the outer network for an
   address of the nested one: no reply instead of a NAK. If a range of the outer
@@ -202,6 +266,10 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 
 - A request without the RFC 1497 magic cookie is dropped.
 - `ciaddr` is 0 in replies, and a server name in the request is ignored.
+- `ciaddr` doesn't choose the network. Without `giaddr`, a request with a `ciaddr` outside the
+  network of the receiving interface's first IPv4 address gets no answer, and nothing is
+  stored, also if the interface has a second address in the network of `ciaddr`. Such a
+  client has to leave `ciaddr` 0 or be behind a relay agent.
 - A BOOTP lease is stored for 3360 days, about 9 years, and then ends. With a
   reservation on an option other than 61 it is stored for the reservation's
   `lease_time`.
@@ -213,9 +281,12 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 ### DHCPINFORM (§4.3.5)
 
 An `authoritative` network answers INFORM with the client's local configuration
-regardless of pool coverage: options come from the range containing the client's
-address if there is one, otherwise from the config-file reservation of that address
-or from its network, plus those of matching classes. Options of a reservation made
+regardless of pool coverage. Only the [chosen network](#which-network-a-dhcpv4-client-is-on)
+counts: options come from its range containing the client's address if there is one,
+otherwise from its config-file reservation of that address or from the network itself, plus
+those of matching classes. So a relayed client with an address of another network gets the
+options of the network that was chosen for the relayed message, by default that of
+`giaddr`. Options of a reservation made
 through the management API are not used. The reply sets `yiaddr = 0` and never
 includes a lease time (opt 51). A non-authoritative network still ignores INFORM (intentional, for coexistence).
 
@@ -231,8 +302,8 @@ includes a lease time (opt 51). A non-authoritative network still ignores INFORM
 | 3396 | Long options in several parts | 🟡 | Parts are joined if they follow each other. If they don't, only the last part is used, except for a partial name in option 81, which is joined |
 | 1497 | BOOTP vendor extensions | ✅ | |
 | 3046 | Relay Agent Information (opt 82) echo | ✅ | Echoed in every reply, NAKs included, as the last option of the main field (`echo_opts`, `encode_v4_response`). If the client's message size leaves no room for it, the reply is sent without it (§2.2) and counted in `dhcpv4_relay_info_omitted_count`. The option is encoded again: sub-options come back in the order of their codes, and of a repeated one only one is kept. If a sub-option is malformed, it and those after it are lost or misread, so the reply can have sub-options that the relay agent didn't send |
-| 3011 | Subnet Selection option | ✅ | `relay_subnet`; returned in every reply (`echo_opts`) |
-| 3527 | Link Selection sub-option (precedence over 3011) | ✅ | `relay_subnet` |
+| 3011 | Subnet Selection option (118) | 🟡 | Off by default (§6). Honoured only from requesters whose `giaddr` is in `v4.subnet_selection_from`, and returned only to them, in every reply, NAKs included (`choose_subnet`, `echo_opts`). Ignored from all others and counted in `dhcpv4_subnet_selection_ignored_count`; for relayed messages there is also a warning with the `giaddr`, at most every 10 minutes. The network must be configured. See [Which network a DHCPv4 client is on](#which-network-a-dhcpv4-client-is-on) and [Known deviations](#client-states) |
+| 3527 | Link Selection sub-option (precedence over 3011) | 🟡 | `choose_subnet`. Counts only in relayed messages (`giaddr` set), see [Known deviations](#client-states) |
 | 4578 | Client System Architecture / PXE options | 🟡 | Usable in client classes and reservations. Options 93, 94 and 97 of the request are not returned |
 | 6842 | Client Identifier echo | ✅ | `echo_opts` copies opt 61 into every reply, NAKs included. Without option 61 the hardware address identifies the client; an option 61 of 6 bytes that isn't the sender's own hardware address is kept apart from those. An empty option 61 counts as none, and is not returned. A message with neither a usable option 61 nor a hardware address is dropped, BOOTP included, except for a DHCPINFORM, which needs no lease. An identifier longer than 255 bytes: dropped |
 | 5107 | Server Identifier Override sub-option | 🟡 | `resp_server_id`: used in the reply to every relayed message (`giaddr` set) that carries it. It is not remembered for later messages without it (§4): a client that then reaches dora directly gets dora's own address |
@@ -477,7 +548,7 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 6221 | — | Relay agents behind an LDRA follow §19.1.2 | ✅ | `link-address` is ours, as the LDRA keeps the link-local source of the client |
 | 4649 §3, §4 | may | Remote-ID (option 37) | ✅ | `remote_id`, off by default. That it is globally unique is the operator's responsibility; two interfaces can't have the same |
 | 4580 §2, §3 | may | Subscriber-ID (option 38), at least 1 byte | ✅ | `subscriber_id`, off by default |
-| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | ❌ | No routes. The next rows are the parts that are there, with `prefix_delegation`, which is off by default |
+| 8987 | MUST | Requirements for relay agents where prefixes are delegated, as a whole | 🟡 | Only with `prefix_delegation` and `routes`, both off by default, and with the deviations below. Without `routes`, the central requirement R-1 isn't met |
 | 8987 §4.1 | MUST | Forward messages in both directions without changing their contents | 🟡 | Every message that is relayed, whether a prefix is remembered or not. Some are dropped: above `rate_limit`, and Relay-forward by default, see below |
 | 8987 §4.1 | MUST | Several prefixes for each IA_PD and each client | ✅ | Each with its own lifetime |
 | 8987 §4.1 | SHOULD | The same DUID on several interfaces | ✅ | These are different clients |
@@ -485,15 +556,17 @@ RFC 9915 replaces RFC 8415, which the sections about the servers still name.
 | 8987 §4.1 | MUST | Configurable limit for each interface | ✅ | `max_bindings` |
 | 8987 §4.1 | MUST | Lifetimes from the messages; expire only at their end | 🟡 | See below for a new next hop, a crash, a suspended host and a clock that is behind |
 | 8987 §4.1 | MUST | A Release of the client ends its leases | 🟡 | At once, but only if interface, address, DUID and IAID match, see below. If the IA_PD names prefixes, only those: the client keeps the others (RFC 9915 §18.2.7) |
-| 8987 §4.2 R-1, R-2 | MUST | Routes for delegated prefixes, with the length of the IA_PD | ❌ | Not implemented. Something else has to route them |
-| 8987 §4.2 R-3 | MUST | Ingress filter that follows the leases, with the length of the IA_PD (BCP 38) | 🟡 | `ingress_filter`, off by default. Only for prefixes with a binding, and about a second behind, see below |
-| 8987 §4.2 R-4 | MAY | Advertise delegated prefixes into a routing protocol | ❌ | Not implemented |
-| 8987 §4.2 R-5 | SHOULD | Policy to drop looping packets, configurable per client or destination | 🟡 | `loop_filter`, off by default, with `loop_filter_exclude` per destination. On Ethernet only if the client's link-layer address is known, see below |
+| 8987 §4.2 R-1 | MUST | Routes that follow the leases and next hops, removed at Release and expiry | 🟡 | `routes`, off by default. Without it something else has to route the prefixes. See below |
+| 8987 §4.2 R-2 | MUST | Routes with the length of the IA_PD | ✅ | With `routes` |
+| 8987 §4.2 R-3 | MUST | Ingress filter that follows the leases, with the length of the IA_PD (BCP 38) | 🟡 | `ingress_filter`, on by default with `routes`, otherwise off. Only for prefixes with a binding, and about a second behind, see below |
+| 8987 §4.2 R-4 | MAY | Advertise delegated prefixes into a routing protocol | ❌ | Not implemented. A routing daemon could select the routes by `routes.protocol`; that wasn't tried |
+| 8987 §4.2 R-5 | SHOULD | Policy to drop looping packets, configurable per client or destination | 🟡 | `loop_filter`, on by default with `routes`, otherwise off, with `loop_filter_exclude` per destination. On Ethernet only if the client's link-layer address is known, see below |
 | 8987 §4.2 R-5; 4443 §3.1 | MAY; SHOULD | ICMPv6 error for dropped packets, configurable | ❌ | Never sent, see below |
 | 8987 §4.3 | SHOULD | Keep the leases over a restart | ✅ | State file. No Bulk Leasequery. A crash can lose renewals of the last minute, see below |
-| 8987 §4.3 | MUST | Keep routes while the client can't be reached | ❌ | There are none. The binding is kept |
-| 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented |
+| 8987 §4.3 S-2 | MUST | Keep routes while the client can't be reached | 🟡 | The binding stays. If the interface is set down, Linux removes the route, and the relay agent installs it again within about 10 seconds after the interface is back |
+| 8987 §4.3 | SHOULD | Active Leasequery (RFC 7653) | ❌ | Not implemented. Two relay agents on one link aren't kept in step, see below |
 | 8987 §4.4 | SHOULD | View the delegated prefixes, and clear them by lease, client or interface | 🟡 | `dora-relay bindings`. It shows only the valid lifetime, not the preferred one |
+| 6603 | — | Prefix Exclude option | ❌ | Relayed unchanged, but not supported with `routes`, see below |
 
 Deviations:
 
@@ -505,10 +578,20 @@ Deviations:
   that isn't link-local, which can have come through a router. The message is relayed without the option. See
   [When it is missing](./relay.md#when-it-is-missing).
 - **Delegated prefixes:** IA_PD messages are relayed like all others. With
-  `prefix_delegation` the relay agent remembers the prefixes, and can filter by them, but
-  installs no routes. The requirements of RFC 8987 as a whole are not met. Something else has to
-  route delegated prefixes to the clients.
-- **The ingress filter** is off by default, and only for packets that this host forwards.
+  `prefix_delegation` the relay agent remembers the prefixes, and can install routes and filters
+  for them. All of that is off by default. Without `routes`, something else has to route the
+  prefixes to the clients.
+- **Routes:** in these cases a client has a lease, but its prefix isn't routed, or not to it. See
+  [relay.md](./relay.md#where-it-differs-from-rfc-8987).
+  - With `next_hop_change: probe`, the default, the old client keeps the route while it answers, at
+    most until its lifetime ends. That is on purpose. `follow` conforms. If the new client was
+    refused, the route ends with the old lifetime.
+  - There is no route on another link, since each link has a pool of its own.
+  - There is none if the prefix is outside `allowed` or above a limit, if there is another route for
+    it, or if this host has an address in it. So the Prefix Exclude option (RFC 6603) can't be used.
+  - There is none for clients behind another relay agent.
+  - New prefixes get none while a filter that is on can't be changed.
+- **The ingress filter** is on by default with `routes`, otherwise off, and only for packets that this host forwards.
   - It blocks a client that has a lease if its prefix has no binding: outside `allowed`, above a
     limit, or behind another relay agent.
   - A released prefix still passes for about a second. If `nft` fails, or the relay agent doesn't
@@ -517,7 +600,7 @@ Deviations:
   - After a boot nothing is filtered until the relay agent has started, unless the firewall has the
     table that [relay.md](./relay.md#before-the-relay-agent-has-started) proposes. Clients are
     blocked then.
-- **The loop filter** is off by default. It compares the source with the link-layer address from
+- **The loop filter** is on by default with `routes`, otherwise off. It compares the source with the link-layer address from
   the client's DHCPv6 request, not with that of the next hop. Without one, loops on Ethernet
   aren't found. On a point-to-point interface with many clients, traffic between them is dropped too.
 - **No ICMPv6 errors** are sent for packets that the filters drop, and that can't be set. The source
@@ -535,11 +618,14 @@ Deviations:
 - **A Release from another address than that of the binding** ends nothing here, although RFC
   8987 §4.1 has a Release end the leases. Every host on the link can send one with a copied
   DUID. If a client has a new link-local address since its last Reply, its binding stays until
-  the lifetime ends.
+  the lifetime ends, and its route too.
 - **The lifetime of a binding can differ from that of the lease.** After a crash, a renewal of
   about the last minute is missing, so the binding can end too early. It can last too long if
   the host was suspended, if its clock is behind at the start, or if the server shortened the
-  lifetime just before a crash. The next Reply corrects it.
+  lifetime just before a crash. The next Reply corrects it. The route ends with the binding.
+- **Two relay agents on one link** each have only the bindings from the messages that pass through
+  them, and nothing keeps them in step (RFC 8987 §4.3 recommends Active Leasequery). One of them can
+  lack a route, or let it end, until a later Reply passes through it.
 - **Relay-forward messages** from a client link are dropped by default. Their sender
   chooses the `link-address`, by which the server selects the network. RFC 6221 §6.1.2
   has the same rule for untrusted ports. `downstream_relays: true` conforms.
@@ -623,7 +709,7 @@ Back up the database first. For `dora-embedded` see also
 - **Choice of address.** 0.9.0 gave a client the lowest address of a range that had
   expired or was its own. Now a client whose lease has expired gets its own address
   again, if it is still free, and others get released addresses first, then the one that
-  expired first. This applies to DHCPv4 and to DHCPv6 addresses. It came after 0.14.0.
+  expired first. This applies to DHCPv4 and to DHCPv6 addresses. It came with 0.15.0.
 
 ### While 0.9.0 and the new version run side by side
 
