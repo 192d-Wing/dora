@@ -47,6 +47,7 @@ Upgrading from 0.9.0 changes what some clients see:
 | Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors a requested lease time (opt 51) within the configured `min` and `max`. If only `default` is set, both are equal to it, and every client gets that time |
 | Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK. A client may name any address of the configured interfaces or any network's `server_id`, and gets it back; a message that names another server is ignored |
 | Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr`. A NAK without a relay is broadcast; one to a relay has the broadcast flag set (§4.3.2) |
+| Replies larger than the MTU | 🟡 | Without a relay agent, options go into `sname` and `file` if that makes the reply fit. Otherwise it is sent in fragments (`fit_reply` in `dora-core`), which not every client or relay agent can receive. See [DHCPv4 replies larger than the MTU](#dhcpv4-replies-larger-than-the-mtu) |
 | Renew/rebind lease-extension | ✅ | Renew threshold cache in `plugins/leases`. It isn't used for the ACK that confirms an OFFER, which has the full lease time (§3.1) |
 
 ### Which network a DHCPv4 client is on
@@ -257,6 +258,11 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 - A NAK has no `message` option (56); the reason is in the debug log.
 - Options are sent in the order of their codes, not in the order the client asked
   for.
+- If options go into `file` or `sname` (option 52) and fill the field to the last byte,
+  there is no End option in it, which §4.1 requires.
+- Options go into the main field in the order of their codes. Each one that has no room
+  there must fit whole into `file` (128 bytes) or `sname` (64 bytes). If one doesn't,
+  neither field is used, even if moving other options would make enough room.
 - Router and Static Routes, if configured, are sent also to clients that get
   Classless Static Routes (RFC 3442).
 - A configured option whose value doesn't fit its type is left out without an
@@ -290,6 +296,38 @@ options of the network that was chosen for the relayed message, by default that 
 through the management API are not used. The reply sets `yiaddr = 0` and never
 includes a lease time (opt 51). A non-authoritative network still ignores INFORM (intentional, for coexistence).
 
+### DHCPv4 replies larger than the MTU
+
+**Keep replies below the MTU**, above all for clients behind relay agents. Some clients and
+relay agents can't receive fragments. They drop them, and the client gets no answer,
+although dora counts the reply as sent. With an MTU of 1500, a DHCP message of up to 1472
+bytes fits into one packet: the IP and UDP headers take 28 bytes. If a reply is larger,
+configure fewer or shorter options.
+
+| Reply above the MTU of the outgoing interface | What dora does |
+| --- | --- |
+| Without a relay agent (`giaddr` 0), renewals included | Puts options into `file` and `sname` (option 52) if that makes the reply fit, also if the client sent no option 57. Otherwise it sends the reply in fragments and logs a warning |
+| The same, but to a BOOTP client, or with `server_name` or `file_name` set | Sends it in fragments and logs a warning |
+| To a relay agent | Sends it in fragments and logs a warning. Options go into `file` and `sname` only because of the client's option 57 |
+| Larger than 65,507 bytes, the most that UDP can carry | Doesn't send it, and logs an error |
+
+The warning says "larger than the MTU and was sent in fragments", with the length of the
+reply. There are at most about 10 such lines per 10 seconds; with the log level `debug`, the
+others are logged too.
+
+There are fragments **without the warning, and without an attempt to make the reply fit**,
+mainly in these cases:
+
+- **Two or more interfaces, and a client or relay agent behind a router.** dora then can't
+  tell which interface the reply leaves by. With only one, it assumes that one. Without the
+  `interfaces` setting, every interface counts that is up and has an IPv4 address when dora
+  starts, except loopback. If dora only has to serve one, name it under `interfaces`.
+- **An MTU below 576.** Replies of up to 548 bytes are not checked.
+- **The MTU can't be read.** A warning says so.
+
+Only the MTU of the server's own interface counts. dora doesn't notice a smaller one further
+on. Replies don't have the Don't Fragment bit, so routers may fragment them.
+
 ---
 
 ## DHCPv4 options — RFC 2132 and extensions
@@ -297,11 +335,11 @@ includes a lease time (opt 51). A non-authoritative network still ignores INFORM
 | RFC | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | 2132 | Standard options, Parameter Request List (opt 55) | ✅ | `populate_opts` sends what the client asks for, if it is configured, and always subnet mask and router. A client without a request list gets the configured ones of: subnet mask (1), router (3), DNS servers (6), host name (12), domain name (15), broadcast address (28), NTP servers (42). No router is sent unless one is configured. The mask comes from the network, and a requested broadcast address from the interface, if not configured |
-| 2132 | Option Overload (opt 52) | ✅ | Incoming `sname`/`file` overload decoded (dhcproto); outgoing options spill into `sname`/`file` when needed (`encode_v4_response`) |
-| 2132 | Maximum DHCP Message Size (opt 57) | 🟡 | Response bounded by the client's opt 57, using option overload to fit (`encode_v4_response`). Values below 576 count as 576. The limit is applied without the 28 bytes of IP and UDP headers. There is none if the client sends no option 57, and it can be exceeded if `server_name` or `file_name` is set or overload isn't enough |
+| 2132 | Option Overload (opt 52) | ✅ | Incoming `sname`/`file` overload decoded (dhcproto); outgoing options spill into `sname`/`file` if the reply is larger than the client's option 57 allows, or without a relay agent larger than [the MTU](#dhcpv4-replies-larger-than-the-mtu) (`encode_v4_response`, `fit_link`). Not if `server_name` or `file_name` is set, and not for BOOTP clients to fit the MTU. See [Known deviations](#fields-and-options-of-replies) |
+| 2132 | Maximum DHCP Message Size (opt 57) | 🟡 | Response bounded by the client's opt 57, using option overload to fit (`encode_v4_response`). Values below 576 count as 576. The limit is applied without the 28 bytes of IP and UDP headers. Without option 57 the client sets no limit. In replies without a relay agent, dora also tries to stay within [the MTU](#dhcpv4-replies-larger-than-the-mtu), for which the 28 bytes do count. The limit of option 57 can be exceeded if `server_name` or `file_name` is set or overload isn't enough; the client may then drop the reply |
 | 3396 | Long options in several parts | 🟡 | Parts are joined if they follow each other. If they don't, only the last part is used, except for a partial name in option 81, which is joined |
 | 1497 | BOOTP vendor extensions | ✅ | |
-| 3046 | Relay Agent Information (opt 82) echo | ✅ | Echoed in every reply, NAKs included, as the last option of the main field (`echo_opts`, `encode_v4_response`). If the client's message size leaves no room for it, the reply is sent without it (§2.2) and counted in `dhcpv4_relay_info_omitted_count`. The option is encoded again: sub-options come back in the order of their codes, and of a repeated one only one is kept. If a sub-option is malformed, it and those after it are lost or misread, so the reply can have sub-options that the relay agent didn't send |
+| 3046 | Relay Agent Information (opt 82) echo | ✅ | Echoed in every reply, NAKs included, as the last option of the main field (`echo_opts`, `encode_v4_response`). If the client's message size (option 57) leaves no room for it, the reply is sent without it (§2.2). The same goes for a reply without `giaddr`, as when a switch adds the option, that fits [the MTU](#dhcpv4-replies-larger-than-the-mtu) only without it. `dhcpv4_relay_info_omitted_count` counts such replies once they are sent. An empty option 82 is not returned, and not counted. The option is encoded again: sub-options come back in the order of their codes, and of a repeated one only one is kept. If a sub-option is malformed, it and those after it are lost or misread, so the reply can have sub-options that the relay agent didn't send |
 | 3011 | Subnet Selection option (118) | 🟡 | Off by default (§6). Honoured only from requesters whose `giaddr` is in `v4.subnet_selection_from`, and returned only to them, in every reply, NAKs included (`choose_subnet`, `echo_opts`). Ignored from all others and counted in `dhcpv4_subnet_selection_ignored_count`; for relayed messages there is also a warning with the `giaddr`, at most every 10 minutes. The network must be configured. See [Which network a DHCPv4 client is on](#which-network-a-dhcpv4-client-is-on) and [Known deviations](#client-states) |
 | 3527 | Link Selection sub-option (precedence over 3011) | 🟡 | `choose_subnet`. Counts only in relayed messages (`giaddr` set), see [Known deviations](#client-states) |
 | 4578 | Client System Architecture / PXE options | 🟡 | Usable in client classes and reservations. Options 93, 94 and 97 of the request are not returned |
@@ -752,8 +790,9 @@ working. Keep this time short:
    pool coverage.
 4. ~~**BOOTP 300-byte packet padding**~~ and ~~**Option Overload (52) /
    Maximum Message Size (57)**~~ — **done** (RFC 951 / 1542 / 2132,
-   `encode_v4_response` in `dora-core`): responses are padded to 300 bytes and,
-   when the client advertises opt 57, options spill into `sname`/`file`.
+   `encode_v4_response` in `dora-core`): responses are padded to 300 bytes, and
+   options spill into `sname`/`file` to meet the client's opt 57, or without a
+   relay agent the MTU.
 5. **DHCPv6 follow-ups** — IA_TA and Reconfigure (both niche; likely won't-do
    unless a deployment needs them). ~~Neighbor-Solicitation DAD~~ — **done**
    (RFC 4861, `libs/icmp-ping` + `ip-manager`): prefers NS, falls back to echo.

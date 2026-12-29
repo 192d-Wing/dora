@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::env::{DhcpServerEnv, run_cmd};
+use common::{
+    env::{DhcpServerEnv, run_cmd},
+    relay::{BROADCAST_MAC, Packet, Port},
+};
 use dora_core::{
     dhcproto::{
         Decodable, Decoder, Encodable,
@@ -96,7 +99,7 @@ fn socket(addr: &str) -> UdpSocket {
 /// The next answer to `xid`, if one comes within a second.
 fn receive(socket: &UdpSocket, xid: u32) -> Option<(Message, Vec<u8>)> {
     let end = Instant::now() + Duration::from_secs(1);
-    let mut buf = [0; 2048];
+    let mut buf = vec![0; 65_536];
     while let Some(left) = end.checked_duration_since(Instant::now()) {
         socket
             .set_read_timeout(Some(left.max(Duration::from_millis(1))))
@@ -423,49 +426,270 @@ fn nak_is_broadcast() {
     );
 }
 
-/// A reply that the system refuses to send, here because it is larger than the MTU,
-/// is not counted as sent. Once it fits, the client gets it and it is counted.
+/// The value of a counter; `name` has the labels as well. 0 if it isn't there yet.
+fn metric(srv: &DhcpServerEnv, name: &str) -> f64 {
+    let text = srv.api_get("/metrics-text");
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    line.map_or(0.0, |value| value.trim().parse().unwrap())
+}
+
+/// The offers and the bytes that were sent.
+fn sent_offers(srv: &DhcpServerEnv) -> (f64, f64) {
+    (
+        metric(srv, "sent_type_counts{message_type=\"offer\"}"),
+        metric(srv, "dhcpv4_bytes_sent"),
+    )
+}
+
+/// The options of `wire_large.yaml` and their lengths
+const LARGE_OPTIONS: [(u8, usize); 10] = [
+    (224, 240),
+    (225, 240),
+    (226, 240),
+    (227, 240),
+    (228, 240),
+    (229, 240),
+    (230, 240),
+    (231, 240),
+    (232, 100),
+    (233, 40),
+];
+
+/// A message of the client that asks for all options of `wire_large.yaml`.
+fn large(mac: u8, msg_type: T, edit: impl FnOnce(&mut Message)) -> Message {
+    message(mac, Some(msg_type), |msg| {
+        let codes = LARGE_OPTIONS.map(|(code, _)| OptionCode::from(code));
+        msg.opts_mut()
+            .insert(DhcpOption::ParameterRequestList(codes.to_vec()));
+        edit(msg);
+    })
+}
+
+fn assert_large_options(msg: &Message) {
+    for (code, len) in LARGE_OPTIONS {
+        let option = v4::UnknownOption::new(code.into(), vec![code; len]);
+        assert_eq!(
+            msg.opts().get(code.into()),
+            Some(&DhcpOption::Unknown(option)),
+            "{code}"
+        );
+    }
+}
+
+/// The first frame of the reply to `xid`, as it arrives at the client's interface.
+fn first_frame(port: &Port, xid: u32) -> Packet {
+    port.receive(Duration::from_secs(5), |packet| {
+        packet.source_port == 67 && packet.payload[4..8] == xid.to_be_bytes()
+    })
+    .expect("a reply")
+}
+
+/// A reply that is larger than the MTU is broadcast in fragments, and counted once, with
+/// its whole length.
 #[test]
-fn reply_above_the_mtu_is_not_counted() {
-    if !as_root("reply_above_the_mtu_is_not_counted") {
+fn broadcast_reply_above_the_mtu() {
+    if !as_root("broadcast_reply_above_the_mtu") {
         return;
     }
-    let srv = start(true, "wire_unsent", &["0.0.0.0:67"]);
-    let metric = |name: &str| {
-        let text = srv.api_get("/metrics-text");
-        let line = text.lines().find_map(|line| line.strip_prefix(name));
-        line.map_or(0.0, |value| value.trim().parse::<f64>().unwrap())
-    };
-    let counts = || {
-        (
-            metric("recv_type_counts{message_type=\"discover\"}"),
-            metric("sent_type_counts{message_type=\"offer\"}"),
-            metric("dhcpv4_bytes_sent"),
-        )
-    };
+    let srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
     let client = Client::new();
-    assert_eq!(counts(), (0.0, 0.0, 0.0));
+    let port = Port::open("dhcpcli");
+    assert_eq!(sent_offers(&srv), (0.0, 0.0));
 
-    // the DISCOVER has 293 bytes with its headers, the OFFER 328 or more
+    let discover = large(1, T::Discover, |msg| {
+        msg.set_flags(v4::Flags::default().set_broadcast());
+    });
+    let bytes = discover.to_vec().unwrap();
+    client.0.send_to(&bytes, (Ipv4Addr::BROADCAST, 67)).unwrap();
+    let (offer, bytes) = receive(&client.0, discover.xid()).expect("an offer");
+    assert!(bytes.len() > 2200, "{}", bytes.len());
+    assert_eq!(offer.yiaddr(), RESERVED);
+    assert_large_options(&offer);
+
+    let frame = first_frame(&port, discover.xid());
+    assert!(frame.fragmented);
+    assert_eq!(frame.to_mac, BROADCAST_MAC);
+    assert_eq!(frame.destination, Ipv4Addr::BROADCAST);
+    assert!(bytes.starts_with(&frame.payload));
+    assert_eq!(sent_offers(&srv), (1.0, bytes.len() as f64));
+}
+
+/// The same to the address that the client gets, at its hardware address, and to the one
+/// that it has.
+#[test]
+fn unicast_reply_above_the_mtu() {
+    if !as_root("unicast_reply_above_the_mtu") {
+        return;
+    }
+    let _srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
+    let client = Client::new();
+    let port = Port::open("dhcpcli");
+    let from_us = |msg_type, edit: &dyn Fn(&mut Message)| {
+        large(40, msg_type, |msg| {
+            msg.set_chaddr(&port.mac);
+            edit(msg);
+        })
+    };
+    let check = |xid, ip| {
+        let frame = first_frame(&port, xid);
+        assert!(frame.fragmented);
+        assert_eq!((frame.to_mac, frame.destination), (port.mac, ip));
+    };
+
+    // the socket doesn't get this one: the address isn't on the interface yet
+    let discover = from_us(T::Discover, &|_| {});
+    let answer = client.send(&discover, Ipv4Addr::BROADCAST);
+    assert!(answer.is_none(), "{answer:?}");
+    let offer = first_frame(&port, discover.xid());
+    let ip = offer.destination;
+    assert_eq!(offer.payload[16..20], ip.octets());
+    assert!(offer.fragmented);
+    assert_eq!(offer.to_mac, port.mac);
+
+    run_cmd(&format!("ip addr add {ip}/32 dev dhcpcli"));
+    let request = from_us(T::Request, &|msg| {
+        msg.opts_mut().insert(requested(ip));
+        msg.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+    });
+    let renew = from_us(T::Request, &|msg| {
+        msg.set_ciaddr(ip);
+    });
+    for (request, to) in [(request, Ipv4Addr::BROADCAST), (renew, SERVER)] {
+        let ack = client.send(&request, to).expect("an ack");
+        assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+        assert_eq!(ack.yiaddr(), ip);
+        assert_large_options(&ack);
+        check(request.xid(), ip);
+    }
+}
+
+/// The same to a relay agent, with option 82 at the end.
+#[test]
+fn relayed_reply_above_the_mtu() {
+    if !as_root("relayed_reply_above_the_mtu") {
+        return;
+    }
+    let _srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
+    let relay = socket(&format!("{TEST_SIDE}:67"));
+    let port = Port::open("dhcpcli");
+    let mut info = RelayAgentInformation::default();
+    info.insert(RelayInfo::AgentCircuitId(b"port 7".to_vec()));
+    let discover = large(1, T::Discover, |msg| {
+        msg.set_giaddr(TEST_SIDE);
+        msg.opts_mut()
+            .insert(DhcpOption::RelayAgentInformation(info));
+    });
+    let bytes = discover.to_vec().unwrap();
+    relay.send_to(&bytes, (SERVER, 67)).unwrap();
+    let (offer, bytes) = receive(&relay, discover.xid()).expect("an offer");
+    assert_eq!(offer.yiaddr(), RESERVED);
+    assert_large_options(&offer);
+    assert!(bytes.ends_with(b"\x52\x08\x01\x06port 7\xff"));
+    let frame = first_frame(&port, discover.xid());
+    assert!(frame.fragmented);
+    assert_eq!((frame.to_mac, frame.destination), (port.mac, TEST_SIDE));
+}
+
+/// A reply that fits the MTU is one packet, also if it fits to the byte.
+#[test]
+fn reply_that_fits_is_one_packet() {
+    if !as_root("reply_that_fits_is_one_packet") {
+        return;
+    }
+    let _srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
+    let client = Client::new();
+    let port = Port::open("dhcpcli");
+    let exchange = |codes: std::ops::Range<u8>| {
+        let discover = message(1, Some(T::Discover), |msg| {
+            msg.set_flags(v4::Flags::default().set_broadcast());
+            let codes = codes.map(OptionCode::from).collect();
+            msg.opts_mut()
+                .insert(DhcpOption::ParameterRequestList(codes));
+        });
+        let bytes = discover.to_vec().unwrap();
+        client.0.send_to(&bytes, (Ipv4Addr::BROADCAST, 67)).unwrap();
+        let (_, bytes) = receive(&client.0, discover.xid()).expect("an offer");
+        (first_frame(&port, discover.xid()), bytes)
+    };
+    let (frame, small) = exchange(224..225);
+    assert!(!frame.fragmented);
+    assert_eq!(frame.payload, small);
+
+    let (frame, bytes) = exchange(224..227);
+    assert!(!frame.fragmented);
     let mtu = |mtu| {
         run_cmd(&format!(
             "ip netns exec dora_test ip link set dhcpsrv mtu {mtu}"
         ))
     };
-    mtu(300);
-    assert!(
-        client
-            .broadcast(message(1, Some(T::Discover), |_| {}))
-            .is_none()
-    );
-    assert_eq!(counts(), (1.0, 0.0, 0.0));
+    mtu(bytes.len() + 28);
+    let (at_limit, same) = exchange(224..227);
+    // but for the transaction ID
+    assert_eq!(at_limit.payload[8..], frame.payload[8..]);
+    assert_eq!(same.len(), bytes.len());
+    assert!(!at_limit.fragmented);
+}
 
-    mtu(1500);
-    let offer = client.broadcast(message(1, Some(T::Discover), |_| {}));
-    assert_eq!(offer.expect("an offer").yiaddr(), RESERVED);
-    let (received, sent, bytes) = counts();
-    assert_eq!((received, sent), (2.0, 1.0));
-    assert!(bytes >= 300.0, "{bytes}");
+/// A reply that is a little larger than the MTU has options in `sname` and `file`, because
+/// the client may not be able to receive fragments. That is the same for a renewal.
+#[test]
+fn reply_is_overloaded_to_fit_the_link() {
+    if !as_root("reply_is_overloaded_to_fit_the_link") {
+        return;
+    }
+    let _srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
+    let client = Client::new();
+    let port = Port::open("dhcpcli");
+    let mtu = |mtu| {
+        run_cmd(&format!(
+            "ip netns exec dora_test ip link set dhcpsrv mtu {mtu}"
+        ))
+    };
+    // this end only has to take what the server sends
+    run_cmd("ip link set dhcpcli mtu 9000");
+    mtu(9000);
+    let discover = || {
+        let discover = large(1, T::Discover, |msg| {
+            msg.set_flags(v4::Flags::default().set_broadcast());
+        });
+        let bytes = discover.to_vec().unwrap();
+        client.0.send_to(&bytes, (Ipv4Addr::BROADCAST, 67)).unwrap();
+        let (offer, bytes) = receive(&client.0, discover.xid()).expect("an offer");
+        assert_eq!(offer.yiaddr(), RESERVED);
+        assert_large_options(&offer);
+        (first_frame(&port, discover.xid()), bytes)
+    };
+    let (frame, whole) = discover();
+    assert!(!frame.fragmented);
+    assert_ne!(whole[240], 52);
+
+    // one byte too little, and as much as the two fields can make up for
+    for less in [1, 120] {
+        mtu(whole.len() + 28 - less);
+        let (frame, bytes) = discover();
+        assert!(!frame.fragmented);
+        assert_eq!(frame.payload, bytes);
+        assert!(bytes.len() <= whole.len() - less, "{}", bytes.len());
+        assert_eq!(bytes[240..242], [52, 1]);
+    }
+    // too much for them
+    mtu(whole.len() + 28 - 200);
+    let (frame, bytes) = discover();
+    assert!(frame.fragmented);
+    assert_eq!((bytes.len(), bytes[240]), (whole.len(), whole[240]));
+
+    mtu(whole.len() + 28 - 100);
+    assert!(!discover().0.fragmented);
+    run_cmd(&format!("ip addr add {RESERVED}/32 dev dhcpcli"));
+    let renew = large(1, T::Request, |msg| {
+        msg.set_ciaddr(RESERVED);
+    });
+    let ack = client.send(&renew, SERVER).expect("an ack");
+    assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+    assert_large_options(&ack);
+    let frame = first_frame(&port, renew.xid());
+    assert!(!frame.fragmented);
+    assert_eq!(frame.payload[240..242], [52, 1]);
 }
 
 /// The DHCPNAK to a client with a reservation behind a relay agent that uses the

@@ -16,13 +16,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their number in `left_out`. With the log level `debug`, those left out are logged too.
 - A DHCPv4 DECLINE of an address that the client doesn't hold is no longer logged as a
   warning, only at the log level `debug`. As before, it changes nothing and gets no answer.
+- DHCPv4 replies no longer have the Don't Fragment bit in the IP header, whatever their size.
+- `dhcpv4_relay_info_omitted_count` counts only replies that were sent. The warning for
+  them now reads "relay agent information does not fit; replied without it" and has the
+  message ID and the source address. There are at most about 10 such lines per 10 seconds,
+  the others are logged at `debug`.
 
 ### Fixed
 
+- DHCPv4 replies larger than the MTU of the interface are now sent. They used to be dropped
+  on every attempt, so the client got no answer.
+  - Without a relay agent, options go into the fields `sname` and `file` (option 52) if that
+    makes the reply fit into one packet, also for renewals and if the client sent no
+    option 57. If a switch added option 82 without setting `giaddr`, and the reply fits only
+    without that option, it is left out.
+  - Otherwise, and for relay agents always, a reply above the MTU is sent in fragments. dora
+    logs a warning with its length, at most about 10 per 10 seconds. Another one, with the
+    same limit, says if dora can't read the MTU.
+  - If dora serves two or more interfaces, loopback not counted, replies above the MTU to
+    clients and relay agents behind a router are sent in fragments without an attempt to
+    make them fit and without a warning.
+  - **Some clients and relay agents can't receive fragments.** Keep replies below the MTU,
+    above all for clients behind relay agents. See
+    [DHCPv4 replies larger than the MTU](docs/rfc_compliance.md#dhcpv4-replies-larger-than-the-mtu).
 - A request that takes longer than `--timeout` to handle now leaves a line in the log. It
   used to be dropped silently.
 - A DHCPv4 reply that the system refuses to send is now logged with the reason, for example
-  because it is too large for the link. Most of these errors used to be lost.
+  because it is larger than the 65,507 bytes that UDP can carry. Most of these errors used
+  to be lost.
 - DHCPv4 and DHCPv6 replies that were prepared but not sent, because handling failed or
   timed out or the reply could not be encoded or sent, are no longer counted in
   `sent_type_counts`, `v6_sent_type_counts`, `dhcpv4_bytes_sent`, `dhcpv6_bytes_sent`,

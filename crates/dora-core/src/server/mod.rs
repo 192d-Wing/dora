@@ -4,6 +4,7 @@
 //! the handlers/plugins to completion
 use anyhow::{Context, Result};
 use dhcproto::{Decodable, Encodable, Encoder, error::EncodeResult, v4, v6};
+use nix::sys::socket::setsockopt;
 use pnet::datalink::NetworkInterface;
 use tokio::{sync::mpsc, time};
 use tokio_stream::StreamExt;
@@ -17,6 +18,7 @@ use std::{
     future::Future,
     io,
     marker::Send,
+    net::SocketAddr,
     os::unix::prelude::{FromRawFd, IntoRawFd},
     sync::Arc,
     time::{Duration, Instant},
@@ -26,6 +28,7 @@ mod codec_compat;
 pub mod context;
 mod failure;
 pub mod ioctl;
+mod link;
 pub mod msg;
 pub mod relay;
 pub mod state;
@@ -39,6 +42,7 @@ use crate::{
     server::{
         context::MsgContext,
         failure::{Failure, FailureLog},
+        link::MtuDiscover,
         msg::SerialMsg,
         udp::UdpStream,
     },
@@ -229,8 +233,8 @@ struct RunInner<T> {
 
 /// Serialize a v4 response for the wire.
 ///
-/// When the client advertised a Maximum DHCP Message Size (option 57, passed as
-/// `max_len`), options that don't fit within it are spilled into the `sname` and
+/// When there is a limit, `max_len` (the client's Maximum DHCP Message Size, option 57,
+/// or what fits the link), options that don't fit within it are spilled into the `sname` and
 /// `file` header fields via option overload (RFC 2131 §4.1 / RFC 2132 §9.3) —
 /// unless those fields carry boot-server/boot-file names, which overload would
 /// clobber. If the message still doesn't fit we fall back to an un-overloaded
@@ -240,7 +244,7 @@ struct RunInner<T> {
 ///
 /// The relay agent information (option 82) is always the last option of the main
 /// options field. If it is what makes the message too large, the reply is sent
-/// without it (RFC 3046 §2.2).
+/// without it (RFC 3046 §2.2). [`codec_compat::lacks_relay_info`] tells.
 fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<u8>> {
     // Option overload reuses the `sname`/`file` header fields to carry options,
     // which would clobber the boot-server / boot-file names when those are in
@@ -272,11 +276,6 @@ fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<
         codec_compat::append_relay_info(&mut buf, &relay_info);
         buf
     } else if let Some(buf) = max_len.and_then(encode) {
-        metrics::DHCPV4_RELAY_INFO_OMITTED.inc();
-        warn!(
-            len = relay_info.len(),
-            "relay agent information does not fit; replying without it"
-        );
         buf
     } else {
         // no limit, or it didn't fit even with overload; send it un-overloaded
@@ -287,6 +286,26 @@ fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<
     };
     buf.resize(buf.len().max(v4::MIN_PACKET_SIZE), 0);
     Ok(buf)
+}
+
+/// Have a reply that is larger than `limit` fit, with options in `sname` and `file`.
+/// Returns the reply, and whether it is still larger: then it is the one passed in.
+fn fit_link(resp: &v4::Message, bytes: Vec<u8>, limit: usize) -> (Vec<u8>, bool) {
+    if bytes.len() <= limit {
+        return (bytes, false);
+    }
+    // a BOOTP client doesn't know about options in these fields
+    let is_dhcp = resp.opts().msg_type().is_some();
+    let shorter = is_dhcp
+        // an error can't be about `resp`, which is encoded already, and is no reason not
+        // to send that
+        .then(|| encode_v4_response(resp, Some(limit)).ok())
+        .flatten()
+        .filter(|shorter| shorter.len() <= limit);
+    match shorter {
+        Some(shorter) => (shorter, false),
+        None => (bytes, true),
+    }
 }
 
 /// Serialize a v6 response for the wire. If the request was relayed, it is wrapped
@@ -357,7 +376,7 @@ impl RunInner<v4::Message> {
         }
 
         let res = match service.run_handlers(&mut self.ctx).await {
-            Ok(true) => self.respond(&interface.name).await,
+            Ok(true) => self.respond(interface).await,
             res => res,
         };
         if self.settle(res) {
@@ -368,8 +387,68 @@ impl RunInner<v4::Message> {
         service.run_post_response_handler(self.ctx).await;
     }
 
+    /// Have a reply fit the link if it is too large for one packet. Returns the reply, and
+    /// whether it is still too large as far as that is known, and so sent in fragments.
+    ///
+    /// Many clients read whole packets from the link and can't put fragments together, some
+    /// of them also while they have an address. That is why options go into `sname` and
+    /// `file` first. What a relay agent gets stays as it is: the limit of the link to the
+    /// client isn't known here.
+    fn fit_reply(
+        &self,
+        resp: &v4::Message,
+        bytes: Vec<u8>,
+        limit: Option<usize>,
+    ) -> (Vec<u8>, bool) {
+        let relayed = !self.ctx.msg().giaddr().is_unspecified();
+        match limit {
+            Some(limit) if relayed => {
+                let in_fragments = bytes.len() > limit;
+                (bytes, in_fragments)
+            }
+            Some(limit) => fit_link(resp, bytes, limit),
+            None => (bytes, false),
+        }
+    }
+
+    /// The longest reply that is sent in one packet. `None` if it isn't known, or if `len`
+    /// is so small that it doesn't matter.
+    fn link_limit(
+        &self,
+        interface: &NetworkInterface,
+        source: &Source,
+        dst_addr: SocketAddr,
+        len: usize,
+    ) -> Option<usize> {
+        if len <= link::SMALL {
+            return None;
+        }
+        let served = &self.service.interfaces;
+        let interface = link::reply_interface(served, interface, source, dst_addr.ip())?;
+        link::max_message(&interface.name)
+            .inspect_err(|err| {
+                let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
+                let failures = &self.service.failures;
+                failures.log_unknown_mtu(&interface.name, err, id, src_addr);
+            })
+            .ok()
+    }
+
+    /// Count and log what is special about a reply that was sent.
+    fn record_sent(&self, len: usize, in_fragments: bool, lacks_relay_info: bool) {
+        metrics::DHCPV4_BYTES_SENT.inc_by(len as u64);
+        let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
+        if lacks_relay_info {
+            metrics::DHCPV4_RELAY_INFO_OMITTED.inc();
+            self.service.failures.log_relay_info_omitted(id, src_addr);
+        }
+        if in_fragments {
+            self.service.failures.log_fragments(len, id, src_addr);
+        }
+    }
+
     /// Send the response, if there is one. Returns whether it was sent.
-    async fn respond(&mut self, iname: &str) -> Result<bool, Failure> {
+    async fn respond(&mut self, interface: &NetworkInterface) -> Result<bool, Failure> {
         let dst_addr = self.ctx.resp_addr(
             self.service.config.is_default_port_v4(),
             socket2::SockRef::from(&*self.soc),
@@ -381,8 +460,6 @@ impl RunInner<v4::Message> {
         // overload, and pad to the 300-byte BOOTP minimum
         let max_len = self.ctx.max_message_size();
         let bytes = encode_v4_response(resp, max_len).map_err(Failure::Encode)?;
-        let len = bytes.len();
-        let msg = SerialMsg::new(bytes.into(), dst_addr);
         // https://github.com/imp/dnsmasq/blob/master/src/forward.c#L70
         // set source IP to the same IP that was used in recv'd destination (ipi_spec_dst)
         // otherwise use iface idx
@@ -390,13 +467,18 @@ impl RunInner<v4::Message> {
         let packet_src = meta
             .dst_local_ip
             .map_or(Source::Interface(meta.ifindex), Source::Ip);
+        let limit = self.link_limit(interface, &packet_src, dst_addr, bytes.len());
+        let (bytes, in_fragments) = self.fit_reply(resp, bytes, limit);
+        let lacks_relay_info = codec_compat::lacks_relay_info(resp, &bytes);
+        let len = bytes.len();
+        let msg = SerialMsg::new(bytes.into(), dst_addr);
         let transmit = Transmit::new(dst_addr, msg.msg()).src_ip(packet_src);
 
         debug!(
             opcode = ?resp.opcode(),
             msg_type = ?resp.opts().msg_type(),
             ?dst_addr,
-            ?iname,
+            iname = ?interface.name,
             source = ?packet_src,
             len,
             %resp,
@@ -404,7 +486,7 @@ impl RunInner<v4::Message> {
         send_v4(&self.soc, &self.udpstate, transmit, len)
             .await
             .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
-        metrics::DHCPV4_BYTES_SENT.inc_by(len as u64);
+        self.record_sent(len, in_fragments, lacks_relay_info);
         self.ctx.set_dst_addr(dst_addr);
         Ok(true)
     }
@@ -666,6 +748,12 @@ impl Service<v4::Message> {
             unix_udp_sock::UdpSocket::bind(addr).await?
         };
         soc.set_broadcast(true).context("failed to set_broadcast")?;
+        // `UdpSocket` is set up not to send what is larger than the MTU. Have the kernel
+        // send it in fragments. This mode takes the MTU of the interface: the others that
+        // fragment also go by the path MTU, which ICMP messages can lower, and would then
+        // fragment replies that fit the link.
+        setsockopt(&soc, MtuDiscover, &libc::IP_PMTUDISC_OMIT)
+            .context("failed to allow fragments")?;
         Ok(soc)
     }
 }
@@ -919,18 +1007,16 @@ mod encode_tests {
     }
 
     #[test]
-    fn relay_info_that_does_not_fit_is_omitted_and_counted() {
+    fn relay_info_that_does_not_fit_is_omitted() {
         // 300 bytes: header, message type, option 82 and End
         let bytes = encode_v4_response(&ack_with(vec![relay_info(54)]), Some(300)).unwrap();
         assert_eq!(bytes.len(), 300);
         assert_eq!(bytes[243..245], [82, 54]);
         assert_eq!(bytes[299], 255);
 
-        let before = metrics::DHCPV4_RELAY_INFO_OMITTED.get();
         let bytes = encode_v4_response(&ack_with(vec![relay_info(55)]), Some(300)).unwrap();
         assert_eq!(bytes.len(), 300);
         assert_eq!(bytes[240..244], [53, 1, 5, 255]);
-        assert!(metrics::DHCPV4_RELAY_INFO_OMITTED.get() > before);
 
         // the same without any other option
         let mut msg = Message::default();
@@ -950,6 +1036,102 @@ mod encode_tests {
         let bytes = encode_v4_response(&msg, Some(300)).unwrap();
         assert!(bytes[108..].starts_with(b"pxelinux.0"));
         assert!(bytes.ends_with(&[82, 6, 1, 4, 0xc1, 0xc1, 0xc1, 0xc1, 255]));
+    }
+
+    fn private(code: u8, len: usize) -> DhcpOption {
+        DhcpOption::Unknown(v4::UnknownOption::new(code.into(), vec![code; len]))
+    }
+
+    /// Exact limits: what fits stays as it is, what is a little larger is overloaded, and
+    /// what can't fit stays as it is too.
+    #[test]
+    fn overload_makes_the_reply_fit_the_link() {
+        // the last option fits in `file`
+        let msg = ack_with((224..230).map(|code| private(code, 120)).collect());
+        let bytes = encode_v4_response(&msg, None).unwrap();
+        let len = bytes.len();
+        assert_eq!(len, 240 + 3 + 6 * 122 + 1);
+        for limit in [len, len + 1, 65_507] {
+            assert_eq!(fit_link(&msg, bytes.clone(), limit), (bytes.clone(), false));
+        }
+
+        let (shorter, in_fragments) = fit_link(&msg, bytes.clone(), len - 1);
+        assert!(!in_fragments);
+        assert!(shorter.len() < len, "{}", shorter.len());
+        assert_eq!(shorter[240..243], [52, 1, 1]);
+        let decoded = Message::from_bytes(&shorter).unwrap();
+        for code in 224..230 {
+            let code = OptionCode::from(code);
+            assert_eq!(decoded.opts().get(code), msg.opts().get(code), "{code:?}");
+        }
+
+        // more than both fields can take
+        let limit = len - 64 - 128 - 1;
+        assert_eq!(fit_link(&msg, bytes.clone(), limit), (bytes, true));
+
+        // the fields are in use, or the client doesn't know option 52
+        let mut boot = msg.clone();
+        boot.set_fname_str("pxelinux.0");
+        let mut bootp = msg.clone();
+        bootp.opts_mut().remove(OptionCode::MessageType);
+        for msg in [boot, bootp] {
+            let bytes = encode_v4_response(&msg, None).unwrap();
+            let limit = bytes.len() - 1;
+            assert_eq!(fit_link(&msg, bytes.clone(), limit), (bytes, true));
+        }
+    }
+
+    /// Wherever the limit of the link falls: a reply that is said to fit does, with all
+    /// options but perhaps option 82, which is in the main field or left out. Otherwise it
+    /// is the original.
+    #[test]
+    fn every_limit_of_the_link() {
+        let options: Vec<_> = (224..230).map(|code| private(code, 100)).collect();
+        let info = relay_info(40);
+        for with_info in [false, true] {
+            let mut msg = ack_with(options.clone());
+            if with_info {
+                msg.opts_mut().insert(info.clone());
+            }
+            let whole = encode_v4_response(&msg, None).unwrap();
+            let (mut fitted, mut without_info) = (0, 0);
+            for limit in 300..=whole.len() + 1 {
+                let (bytes, in_fragments) = fit_link(&msg, whole.clone(), limit);
+                if in_fragments {
+                    assert_eq!(fitted, 0, "{limit}: a smaller limit was enough");
+                    assert_eq!(bytes, whole);
+                    continue;
+                }
+                assert!(bytes.len() <= limit, "{limit}: {}", bytes.len());
+                assert_eq!(bytes == whole, limit >= whole.len(), "{limit}");
+                fitted += 1;
+                let decoded = Message::from_bytes(&bytes).unwrap();
+                for option in &options {
+                    assert_eq!(decoded.opts().get(option.into()), Some(option), "{limit}");
+                }
+                let main = v4::DhcpOptions::decode(&mut Decoder::new(&bytes[240..])).unwrap();
+                let code = OptionCode::RelayAgentInformation;
+                assert_eq!(main.get(code), decoded.opts().get(code));
+                match main.get(code) {
+                    Some(found) => assert!(with_info && *found == info),
+                    None => without_info += usize::from(with_info),
+                }
+            }
+            assert!(fitted > 90, "{fitted}");
+            assert_eq!(without_info > 0, with_info);
+        }
+    }
+
+    /// The limit of the client can be larger than that of the link.
+    #[test]
+    fn link_limit_is_below_the_limit_of_the_client() {
+        let msg = ack_with((224..236).map(|code| private(code, 120)).collect());
+        let bytes = encode_v4_response(&msg, Some(1800)).unwrap();
+        assert_eq!(bytes, encode_v4_response(&msg, None).unwrap());
+        let limit = bytes.len() - 100;
+        let (shorter, in_fragments) = fit_link(&msg, bytes, limit);
+        assert!(!in_fragments && shorter.len() <= limit);
+        assert_eq!(shorter[240..243], [52, 1, 1]);
     }
 
     /// Exact bytes: names in a DHCPv6 message are not compressed (RFC 8415 §10),
@@ -1009,7 +1191,7 @@ mod encode_tests {
 mod run_tests {
     use super::*;
     use crate::{config::cli::Parser, metrics::*};
-    use std::{net::SocketAddr, sync::Mutex};
+    use std::sync::Mutex;
     use unix_udp_sock::RecvMeta;
 
     /// how the test plugin ends, after it has prepared a reply
@@ -1079,11 +1261,15 @@ mod run_tests {
         }
     }
 
+    /// Held by the tests that compare the counters of sent bytes, which all replies share.
+    static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     macro_rules! run_test {
         ($name:ident, $t:ty, $request:expr, $reply:expr, ($unencodable:expr, $cause:literal), $localhost:literal,
          $sent:expr, $bytes:expr, $duration:expr) => {
             #[tokio::test]
             async fn $name() -> Result<()> {
+                let _counters = COUNTERS.lock().await;
                 let (lines, _guard) = Lines::capture();
                 let client = tokio::net::UdpSocket::bind($localhost).await?;
                 let client_addr = client.local_addr()?;
@@ -1095,10 +1281,7 @@ mod run_tests {
                 // nothing can be sent to port 0
                 let mut no_addr = client_addr;
                 no_addr.set_port(0);
-                let lo = pnet::datalink::interfaces()
-                    .into_iter()
-                    .find(|int| int.is_loopback())
-                    .context("no loopback interface")?;
+                let lo = loopback()?;
                 let counts = || ($sent.get(), $duration.get_sample_count(), $bytes.get());
 
                 for (what, reply, end, addr, expected) in [
@@ -1221,6 +1404,33 @@ mod run_tests {
         msg
     }
 
+    /// The socket as the server opens it, on a free port of 127.0.0.1.
+    async fn v4_socket(interfaces: Vec<NetworkInterface>) -> Result<UdpSocket> {
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let service = Server::<v4::Message>::new(config, interfaces)?.into_service()?;
+        service.create_socket().await
+    }
+
+    fn loopback() -> Result<NetworkInterface> {
+        pnet::datalink::interfaces()
+            .into_iter()
+            .find(|int| int.is_loopback())
+            .context("no loopback interface")
+    }
+
+    /// `UdpSocket` sets another mode when it is made, in both ways to make it.
+    #[tokio::test]
+    async fn v4_socket_fragments_and_ignores_the_path_mtu() -> Result<()> {
+        let lo = loopback()?;
+        for interfaces in [vec![], vec![lo.clone()], vec![lo.clone(), lo]] {
+            let count = interfaces.len();
+            let soc = v4_socket(interfaces).await?;
+            let mode = nix::sys::socket::getsockopt(&soc, MtuDiscover)?;
+            assert_eq!(mode, libc::IP_PMTUDISC_OMIT, "{count} interfaces");
+        }
+        Ok(())
+    }
+
     /// `send_msg` returns no error for these. The reason has to be the one of this
     /// datagram, not of an earlier system call.
     #[tokio::test]
@@ -1228,24 +1438,239 @@ mod run_tests {
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let addr = client.local_addr()?;
         let no_addr = SocketAddr::new(addr.ip(), 0);
-        let soc = UdpSocket::bind("127.0.0.1:0").await?;
+        let soc = v4_socket(vec![]).await?;
         let state = unix_udp_sock::UdpState::new();
-        // the last one is more than a UDP datagram can have
+        // a UDP datagram can have 65,507 bytes
         for (len, addr, expected) in [
             (300, addr, None),
             (300, no_addr, Some(libc::EINVAL)),
             (65_508, addr, Some(libc::EMSGSIZE)),
             (300, no_addr, Some(libc::EINVAL)),
-            (301, addr, None),
+            (65_507, addr, None),
         ] {
             let transmit = Transmit::new(addr, bytes::Bytes::from(vec![0; len]));
             let res = send_v4(&soc, &state, transmit, len).await;
             assert_eq!(res.err().and_then(|err| err.raw_os_error()), expected);
         }
-        let mut buf = [0; 1500];
-        for len in [300, 301] {
+        let mut buf = vec![0; 65_536];
+        for len in [300, 65_507] {
             let received = time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
             assert_eq!(received, len);
+        }
+        Ok(())
+    }
+
+    /// Fragments have their limit too: a reply that is larger than any UDP datagram is
+    /// still an error, and not counted.
+    #[tokio::test]
+    async fn reply_above_the_udp_limit_is_logged_and_not_counted() -> Result<()> {
+        let _counters = COUNTERS.lock().await;
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let lo = loopback()?;
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let (tx, mut seen) = mpsc::channel(1);
+        let mut reply = v4_msg(v4::MessageType::Offer);
+        let data = vec![7; 70_000];
+        reply
+            .opts_mut()
+            .insert(v4::DhcpOption::Unknown(v4::UnknownOption::new(
+                224.into(),
+                data,
+            )));
+        assert!(encode_v4_response(&reply, None)?.len() > 70_000);
+        let mut server = Server::<v4::Message>::new(config, vec![lo.clone()])?;
+        server.plugin::<TestPlugin<v4::Message>, _>(TestPlugin(reply, End::Reply));
+        server.postresponse::<TestLog, _>(TestLog(tx));
+        let service = server.into_service()?;
+        let request = SerialMsg::from_msg(&v4_msg(v4::MessageType::Discover), addr)?;
+        let meta = RecvMeta {
+            addr,
+            dst_local_ip: Some("127.0.0.1".parse()?),
+            ifindex: lo.index,
+            ..RecvMeta::default()
+        };
+        service.state.inc_live_msgs().await;
+        let inner = RunInner {
+            ctx: MsgContext::new(request, meta, service.state.clone())?,
+            service: service.plugins.clone(),
+            soc: Arc::new(service.create_socket().await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        };
+        let duration = DHCPV4_REPLY_DURATION.with_label_values(&["offer"]);
+        let counts = || {
+            (
+                SENT_TYPE_COUNT.offer.get(),
+                duration.get_sample_count(),
+                DHCPV4_BYTES_SENT.get(),
+            )
+        };
+        let before = counts();
+        lines.take();
+        inner.run().await;
+        assert_eq!(counts(), before);
+        assert_eq!(service.state.live_msgs(), 0);
+        assert_eq!(seen.recv().await, Some((false, None)));
+        assert!(client.try_recv_from(&mut [0; 1500]).is_err());
+        let logged = lines.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        for text in ["ERROR", "failed to send the reply", "Message too long"] {
+            assert!(logged[0].contains(text), "{text}: {logged:?}");
+        }
+        Ok(())
+    }
+
+    /// A request from `addr` that gets `reply`, on a socket as the server opens it.
+    async fn v4_inner(
+        request: &v4::Message,
+        reply: v4::Message,
+        addr: SocketAddr,
+    ) -> Result<RunInner<v4::Message>> {
+        let lo = loopback()?;
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let mut server = Server::<v4::Message>::new(config, vec![lo.clone()])?;
+        server.plugin::<TestPlugin<v4::Message>, _>(TestPlugin(reply, End::Reply));
+        let service = server.into_service()?;
+        let meta = RecvMeta {
+            addr,
+            ifindex: lo.index,
+            ..RecvMeta::default()
+        };
+        service.state.inc_live_msgs().await;
+        Ok(RunInner {
+            ctx: MsgContext::new(
+                SerialMsg::from_msg(request, addr)?,
+                meta,
+                service.state.clone(),
+            )?,
+            service: service.plugins.clone(),
+            soc: Arc::new(service.create_socket().await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        })
+    }
+
+    /// The limit is for large replies. Only those without a relay agent are overloaded.
+    #[tokio::test]
+    async fn link_limit_and_overload_only_without_a_relay_agent() -> Result<()> {
+        let lo = loopback()?;
+        let max = link::max_message(&lo.name)?;
+        let addr = "127.0.0.1:68".parse()?;
+        let mut reply = v4_msg(v4::MessageType::Offer);
+        for code in 224..230 {
+            let option = v4::UnknownOption::new(code.into(), vec![code; 120]);
+            reply.opts_mut().insert(v4::DhcpOption::Unknown(option));
+        }
+        let bytes = encode_v4_response(&reply, None)?;
+        let len = bytes.len();
+        let (none, some) = ([0, 0, 0, 0], [192, 0, 2, 9]);
+        for (giaddr, ciaddr) in [(none, none), (none, some), (some, none), (some, some)] {
+            let what = format!("{giaddr:?} {ciaddr:?}");
+            let mut request = v4_msg(v4::MessageType::Discover);
+            request.set_giaddr(giaddr).set_ciaddr(ciaddr);
+            let inner = v4_inner(&request, reply.clone(), addr).await?;
+            let source = Source::Interface(lo.index);
+            for (len, expected) in [(548, None), (549, Some(max)), (70_000, Some(max))] {
+                let limit = inner.link_limit(&lo, &source, addr, len);
+                assert_eq!(limit, expected, "{what} {len}");
+            }
+
+            for limit in [None, Some(len)] {
+                let same = inner.fit_reply(&reply, bytes.clone(), limit);
+                assert_eq!(same, (bytes.clone(), false), "{what}");
+            }
+            let (fitted, in_fragments) = inner.fit_reply(&reply, bytes.clone(), Some(len - 1));
+            assert_eq!(in_fragments, giaddr == some, "{what}");
+            assert_eq!(fitted == bytes, giaddr == some, "{what}");
+        }
+        Ok(())
+    }
+
+    /// If the MTU can't be read, there is no limit, and a line that says why.
+    #[tokio::test]
+    async fn unknown_mtu_is_logged() -> Result<()> {
+        let addr = "127.0.0.1:68".parse()?;
+        let msg = v4_msg(v4::MessageType::Discover);
+        let inner = v4_inner(&msg, msg.clone(), addr).await?;
+        let mut gone = loopback()?;
+        gone.name = "no-such-if".to_owned();
+        let source = Source::Interface(gone.index);
+        let (lines, _guard) = Lines::capture();
+        assert_eq!(inner.link_limit(&gone, &source, addr, 548), None);
+        assert_eq!(lines.take(), Vec::<String>::new());
+        for _ in 0..12 {
+            assert_eq!(inner.link_limit(&gone, &source, addr, 549), None);
+        }
+        let logged = lines.take();
+        assert_eq!(logged.len(), 10, "{logged:?}");
+        for text in ["WARN", "\"no-such-if\"", "No such file or directory"] {
+            assert!(logged[0].contains(text), "{text}: {logged:?}");
+        }
+        Ok(())
+    }
+
+    /// A reply that has no room for option 82 is counted and logged once it is sent.
+    #[tokio::test]
+    async fn omitted_relay_info_is_counted_when_sent() -> Result<()> {
+        use v4::relay::{RelayAgentInformation, RelayInfo};
+        let _counters = COUNTERS.lock().await;
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let no_addr = SocketAddr::new(addr.ip(), 0);
+        let mut request = v4_msg(v4::MessageType::Discover);
+        request
+            .opts_mut()
+            .insert(v4::DhcpOption::MaxMessageSize(576));
+        let info = |len| {
+            let mut info = RelayAgentInformation::default();
+            info.insert(RelayInfo::AgentCircuitId(vec![0xc1; len]));
+            v4::DhcpOption::RelayAgentInformation(info)
+        };
+        // as they are read from a request: of length 0, and with a sub-option that is cut off
+        let empty = |data: &[u8]| -> Result<v4::DhcpOption> {
+            let mut bytes = v4_msg(v4::MessageType::Discover).to_vec()?;
+            assert_eq!(bytes.pop(), Some(255));
+            bytes.extend([&[82, data.len() as u8][..], data, &[255]].concat());
+            let msg = <v4::Message as Decodable>::from_bytes(&bytes)?;
+            let info = msg.opts().get(v4::OptionCode::RelayAgentInformation);
+            let info = info.context("no option 82")?.clone();
+            assert!(info.to_vec()?.is_empty());
+            Ok(info)
+        };
+        for (info, addr, omitted, line) in [
+            (info(20), addr, 0, None),
+            (empty(&[])?, addr, 0, None),
+            (empty(&[1, 9, 0xc1])?, addr, 0, None),
+            (
+                info(250),
+                addr,
+                1,
+                Some("relay agent information does not fit"),
+            ),
+            (info(250), no_addr, 0, Some("failed to send the reply")),
+        ] {
+            let mut reply = v4_msg(v4::MessageType::Offer);
+            let data = v4::UnknownOption::new(224.into(), vec![7; 200]);
+            reply.opts_mut().insert(v4::DhcpOption::Unknown(data));
+            reply.opts_mut().insert(info.clone());
+            let inner = v4_inner(&request, reply, addr).await?;
+            lines.take();
+            let before = DHCPV4_RELAY_INFO_OMITTED.get();
+            inner.run().await;
+            assert_eq!(DHCPV4_RELAY_INFO_OMITTED.get() - before, omitted);
+            let logged = lines.take();
+            assert_eq!(logged.len(), usize::from(line.is_some()), "{logged:?}");
+            assert!(line.is_none_or(|line| logged[0].contains(line)));
+            if addr != no_addr {
+                let mut buf = [0; 1500];
+                let received =
+                    time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
+                let msg = <v4::Message as Decodable>::from_bytes(&buf[..received])?;
+                let found = msg.opts().get(v4::OptionCode::RelayAgentInformation);
+                let expected = omitted == 0 && !info.to_vec()?.is_empty();
+                assert_eq!(found, expected.then_some(&info));
+            }
         }
         Ok(())
     }

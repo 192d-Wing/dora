@@ -1,4 +1,5 @@
-//! Requests that get no reply because something went wrong, and how they are logged.
+//! Requests that get no reply because something went wrong, or one that may not arrive,
+//! and how they are logged.
 use std::{
     fmt,
     net::SocketAddr,
@@ -47,6 +48,9 @@ pub(crate) struct FailureLog {
     handler: LineLimit,
     encode: LineLimit,
     send: LineLimit,
+    fragments: LineLimit,
+    relay_info: LineLimit,
+    mtu: LineLimit,
 }
 
 impl FailureLog {
@@ -64,11 +68,7 @@ impl FailureLog {
             debug!(msg_id, %src_addr, "request not answered: {failure}");
             return;
         };
-        let note = if last {
-            format!("; leaving out further lines of this kind for up to {WINDOW:?}")
-        } else {
-            String::new()
-        };
+        let note = note(last);
         match failure {
             Failure::Timeout(_) | Failure::Handler(_) => {
                 warn!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
@@ -77,6 +77,45 @@ impl FailureLog {
                 error!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
             }
         }
+    }
+
+    /// Log, with the same limit, that a reply of `len` bytes was sent in fragments.
+    pub(crate) fn log_fragments(&self, len: usize, msg_id: usize, src_addr: SocketAddr) {
+        let text = format!(
+            "reply of {len} bytes is larger than the MTU and was sent in fragments, which not \
+             every client or relay agent can receive"
+        );
+        self.fragments.warn(&text, msg_id, src_addr);
+    }
+
+    /// Log, with the same limit, that a reply was sent without option 82.
+    pub(crate) fn log_relay_info_omitted(&self, msg_id: usize, src_addr: SocketAddr) {
+        let text = "relay agent information does not fit; replied without it";
+        self.relay_info.warn(text, msg_id, src_addr);
+    }
+
+    /// Log, with the same limit, that it isn't known whether a reply fits the link.
+    pub(crate) fn log_unknown_mtu(
+        &self,
+        iname: &str,
+        err: &anyhow::Error,
+        msg_id: usize,
+        src_addr: SocketAddr,
+    ) {
+        let text = format!(
+            "can't read the MTU of interface {iname:?}, so the reply may be sent in \
+             fragments: {err:#}"
+        );
+        self.mtu.warn(&text, msg_id, src_addr);
+    }
+}
+
+/// What the last line of a kind in a window adds.
+fn note(last: bool) -> String {
+    if last {
+        format!("; leaving out further lines of this kind for up to {WINDOW:?}")
+    } else {
+        String::new()
     }
 }
 
@@ -104,6 +143,16 @@ struct Line {
 }
 
 impl LineLimit {
+    /// Log `text` as a warning, or at `debug` level above the limit.
+    fn warn(&self, text: &str, msg_id: usize, src_addr: SocketAddr) {
+        match self.next_line(Instant::now()) {
+            Some(Line { left_out, last }) => {
+                warn!(msg_id, %src_addr, left_out, "{text}{}", note(last));
+            }
+            None => debug!(msg_id, %src_addr, "{text}"),
+        }
+    }
+
     /// The line that may be logged now, if any.
     fn next_line(&self, now: Instant) -> Option<Line> {
         // the counters are valid whatever happened to another holder
@@ -182,6 +231,33 @@ mod tests {
             assert_eq!(logged.len(), 1, "{failure}: {logged:?}");
             assert!(logged[0].contains(level), "{logged:?}");
             assert!(logged[0].contains("left_out=0"), "{logged:?}");
+        }
+
+        let err = err();
+        let warnings: [(&dyn Fn(usize), &str); 3] = [
+            (
+                &|id| log.log_fragments(2000, id, addr),
+                "reply of 2000 bytes",
+            ),
+            (
+                &|id| log.log_relay_info_omitted(id, addr),
+                "relay agent information does not fit",
+            ),
+            (
+                &|id| log.log_unknown_mtu("eth7", &err, id, addr),
+                "MTU of interface \"eth7\"",
+            ),
+        ];
+        for (log_it, text) in warnings {
+            for id in 0..12 {
+                log_it(id);
+            }
+            let logged = lines.take();
+            assert_eq!(logged.len(), 10, "{logged:?}");
+            for text in ["WARN", text, "msg_id=9", "leaving out"] {
+                assert!(logged[9].contains(text), "{text}: {logged:?}");
+            }
+            assert!(!logged[8].contains("leaving out"), "{logged:?}");
         }
 
         // as if the window had passed: the first line has the number of those left out

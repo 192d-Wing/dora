@@ -900,6 +900,7 @@ dependencies = [
  "hickory-proto",
  "lazy_static",
  "libc",
+ "nix",
  "pin-project",
  "pnet",
  "prometheus",
