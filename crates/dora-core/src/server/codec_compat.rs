@@ -148,10 +148,12 @@ pub(crate) fn append_relay_info(msg: &mut Vec<u8>, info: &[u8]) {
 }
 
 /// Whether the encoded message `bytes` was made from `msg` without its Relay Agent
-/// Information option.
+/// Information option. An option without sub-options isn't missing: it is encoded as
+/// nothing.
 pub(crate) fn lacks_relay_info(msg: &v4::Message, bytes: &[u8]) -> bool {
     let code = v4::OptionCode::RelayAgentInformation;
-    msg.opts().get(code).is_some() && option_data(bytes, code).is_none()
+    let info = msg.opts().get(code).and_then(|info| info.to_vec().ok());
+    info.is_some_and(|info| !info.is_empty()) && option_data(bytes, code).is_none()
 }
 
 /// Replace the Domain Search List with its encoded form.

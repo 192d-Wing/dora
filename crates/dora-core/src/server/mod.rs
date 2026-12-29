@@ -1622,17 +1622,37 @@ mod run_tests {
         request
             .opts_mut()
             .insert(v4::DhcpOption::MaxMessageSize(576));
-        for (info_len, addr, omitted, line) in [
-            (20, addr, 0, None),
-            (250, addr, 1, Some("relay agent information does not fit")),
-            (250, no_addr, 0, Some("failed to send the reply")),
+        let info = |len| {
+            let mut info = RelayAgentInformation::default();
+            info.insert(RelayInfo::AgentCircuitId(vec![0xc1; len]));
+            v4::DhcpOption::RelayAgentInformation(info)
+        };
+        // as they are read from a request: of length 0, and with a sub-option that is cut off
+        let empty = |data: &[u8]| -> Result<v4::DhcpOption> {
+            let mut bytes = v4_msg(v4::MessageType::Discover).to_vec()?;
+            assert_eq!(bytes.pop(), Some(255));
+            bytes.extend([&[82, data.len() as u8][..], data, &[255]].concat());
+            let msg = <v4::Message as Decodable>::from_bytes(&bytes)?;
+            let info = msg.opts().get(v4::OptionCode::RelayAgentInformation);
+            let info = info.context("no option 82")?.clone();
+            assert!(info.to_vec()?.is_empty());
+            Ok(info)
+        };
+        for (info, addr, omitted, line) in [
+            (info(20), addr, 0, None),
+            (empty(&[])?, addr, 0, None),
+            (empty(&[1, 9, 0xc1])?, addr, 0, None),
+            (
+                info(250),
+                addr,
+                1,
+                Some("relay agent information does not fit"),
+            ),
+            (info(250), no_addr, 0, Some("failed to send the reply")),
         ] {
             let mut reply = v4_msg(v4::MessageType::Offer);
             let data = v4::UnknownOption::new(224.into(), vec![7; 200]);
             reply.opts_mut().insert(v4::DhcpOption::Unknown(data));
-            let mut info = RelayAgentInformation::default();
-            info.insert(RelayInfo::AgentCircuitId(vec![0xc1; info_len]));
-            let info = v4::DhcpOption::RelayAgentInformation(info);
             reply.opts_mut().insert(info.clone());
             let inner = v4_inner(&request, reply, addr).await?;
             lines.take();
@@ -1648,7 +1668,8 @@ mod run_tests {
                     time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
                 let msg = <v4::Message as Decodable>::from_bytes(&buf[..received])?;
                 let found = msg.opts().get(v4::OptionCode::RelayAgentInformation);
-                assert_eq!(found, (omitted == 0).then_some(&info));
+                let expected = omitted == 0 && !info.to_vec()?.is_empty();
+                assert_eq!(found, expected.then_some(&info));
             }
         }
         Ok(())

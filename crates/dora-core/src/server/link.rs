@@ -25,12 +25,19 @@ sockopt_impl!(
 );
 
 /// The interface that a reply to a message from `arrived`, which is one of `served`,
-/// leaves by, if that is certain.
+/// leaves by, as far as that can be told from the interfaces that dora serves.
 ///
 /// The socket is bound to the interface if the server has only one. With more, a reply
 /// from an address is routed by the kernel: a broadcast leaves by the interface that has
 /// this address, anything else by the one with the network of `dst`. So `None` if that
 /// isn't `arrived`, or not it alone. The addresses are those at the start of the server.
+///
+/// If none of the networks has `dst`, it is behind a router. Then `arrived` is taken if it
+/// is the only one but for loopback interfaces, which are served too if the configuration
+/// names no interfaces. That is an assumption: the socket isn't bound then, and the route
+/// can be by an interface that dora doesn't serve. If so, a reply may be overloaded, or
+/// lose an option 82 that came without a relay agent, although it would have fit, or be
+/// sent in fragments with a wrong warning or none. It is sent in any case.
 pub(super) fn reply_interface<'a>(
     served: &[NetworkInterface],
     arrived: &'a NetworkInterface,
@@ -56,7 +63,19 @@ pub(super) fn reply_interface<'a>(
     };
     let mut routes = served.iter().filter(is_route).peekable();
     // an interface is listed twice if one of its addresses has a label
-    (routes.peek().is_some() && routes.all(|int| int.index == arrived.index)).then_some(arrived)
+    let is_arrived = |int: &NetworkInterface| int.index == arrived.index;
+    let found = if routes.peek().is_some() {
+        routes.all(is_arrived)
+    } else {
+        !broadcast
+            && !source.is_loopback()
+            && !dst.is_loopback()
+            && !arrived.is_loopback()
+            && served
+                .iter()
+                .all(|int| int.is_loopback() || is_arrived(int))
+    };
+    found.then_some(arrived)
 }
 
 /// The longest DHCPv4 message that is sent over this interface in one packet.
@@ -145,6 +164,35 @@ mod tests {
             assert_eq!(int.is_some(), found, "{served:?} {source:?} {dst}");
             assert!(int.is_none_or(|int| *int == a));
         }
+        // without `interfaces` in the configuration
+        let mut lo = interface("lo", 9, &["127.0.0.1/8", "10.53.0.1/32"]);
+        lo.flags = libc::IFF_LOOPBACK as u32;
+        for (served, arrived, source, dst, found) in [
+            // behind a router: the only one that isn't a loopback interface
+            (vec![&lo, &a], &a, own, "10.0.0.1", true),
+            (vec![&lo, &a, &label], &a, own, "10.0.0.1", true),
+            (vec![&lo, &a], &a, "10.53.0.1", "10.0.0.1", true),
+            // more than one is left, or it isn't the one
+            (vec![&lo, &a, &b], &a, own, "10.0.0.1", false),
+            (vec![&lo, &a], &lo, own, "10.0.0.1", false),
+            // on the link
+            (vec![&lo, &a], &a, own, "192.0.2.77", true),
+            (vec![&lo, &a], &a, own, all, true),
+            // a broadcast leaves by the interface with the source address
+            (vec![&lo, &a], &a, "10.53.0.1", all, false),
+            (vec![&lo, &a], &a, "10.0.0.1", all, false),
+            // on this host
+            (vec![&lo, &a], &lo, "127.0.0.1", "127.0.0.1", true),
+            (vec![&lo, &a], &a, own, "127.0.0.1", false),
+            (vec![&lo, &a], &a, own, "10.53.0.1", false),
+            (vec![&lo, &a], &a, "127.0.0.1", "10.0.0.1", false),
+        ] {
+            let served: Vec<_> = served.into_iter().cloned().collect();
+            let from = Source::Ip(source.parse().unwrap());
+            let int = reply_interface(&served, arrived, &from, dst.parse().unwrap());
+            assert_eq!(int.is_some(), found, "{served:?} {source} {dst}");
+        }
+
         let served = [a.clone(), b];
         for (index, found) in [(1, true), (2, false)] {
             let dst = all.parse().unwrap();

@@ -492,6 +492,62 @@ fn large_nak() {
     warnings(&srv, 0);
 }
 
+/// Without `interfaces` in the configuration `lo` is served too, and still the limit is that
+/// of the only link when the reply goes to a router: a renewal is overloaded, and the reply
+/// to a relay agent leaves the warning.
+#[test]
+fn behind_a_router() {
+    if !as_root("behind_a_router") {
+        return;
+    }
+    let srv = DhcpServerEnv::start_logged("large_routed.yaml", "large_routed", || {
+        in_netns(&format!("ip route add 198.51.100.0/24 via {TEST_SIDE}"));
+    });
+    let link = Link::first();
+    link.set_mtu(9000);
+    let giaddr = Ipv4Addr::new(198, 51, 100, 2);
+    let relayed = |msg_type, ip: Option<Ipv4Addr>| {
+        let msg = message(11, msg_type, ALL, |msg| {
+            msg.set_giaddr(giaddr);
+            if let Some(ip) = ip {
+                msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                msg.opts_mut().insert(DhcpOption::ServerIdentifier(SERVER));
+            }
+        });
+        link.unicast(&msg, giaddr, SERVER);
+        let reply = link.reply(msg.xid()).expect("a reply");
+        assert_eq!((reply.destination, reply.destination_port), (giaddr, 67));
+        reply
+    };
+    let offer = relayed(T::Discover, None);
+    let whole = offer.payload.len();
+    let ip = assert_whole(&offer, ALL, false).yiaddr();
+    let ack = assert_whole(&relayed(T::Request, Some(ip)), ALL, false);
+    assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+
+    let renew = || {
+        let msg = message(11, T::Request, ALL, |msg| {
+            msg.set_ciaddr(ip);
+        });
+        link.unicast(&msg, ip, SERVER);
+        let ack = link.reply(msg.xid()).expect("an ack");
+        assert_eq!((ack.destination, ack.destination_port), (ip, 68));
+        ack
+    };
+    let ack = renew();
+    let msg = assert_whole(&ack, ALL, false);
+    assert!(msg.opts().has_msg_type(T::Ack), "{msg}");
+    link.set_limit(ack.payload.len() - 100);
+    assert_whole(&renew(), ALL, true);
+    warnings(&srv, 0);
+
+    link.set_limit(whole - 100);
+    assert_fragmented(&relayed(T::Discover, None), whole - 100);
+    let text = format!("reply of {whole} bytes is larger than the MTU");
+    let lines = warnings(&srv, 1);
+    assert!(lines[0].contains(&text), "{lines:?}");
+}
+
 /// Option 82 from something on the client's link that puts it in but isn't in `giaddr`.
 /// It stays the last one in the main field if options in `file` and `sname` make enough
 /// room. If they make enough only without it, the reply goes without it and is counted
