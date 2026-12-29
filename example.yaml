@@ -5,6 +5,11 @@
 # includes: timestamp, message type, client MAC/DUID, assigned IP, lease
 # duration, relay info, and hostname.
 #
+# An entry shows what was sent to the client. If `resp_type` is "none", no
+# response was sent, and the entry has no assigned IP. If a response
+# was prepared but could not be sent, the lease can be stored all the same: see
+# the leases in the management API, and "request not answered" in the main log.
+#
 # Events are emitted to the "forensic_log" tracing target. To write them to a
 # dedicated file with daily rotation, set the DORA_FORENSIC_LOG_PATH environment
 # variable (e.g. DORA_FORENSIC_LOG_PATH=/var/log/dora/forensic.log). When the

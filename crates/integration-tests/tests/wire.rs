@@ -423,6 +423,51 @@ fn nak_is_broadcast() {
     );
 }
 
+/// A reply that the system refuses to send, here because it is larger than the MTU,
+/// is not counted as sent. Once it fits, the client gets it and it is counted.
+#[test]
+fn reply_above_the_mtu_is_not_counted() {
+    if !as_root("reply_above_the_mtu_is_not_counted") {
+        return;
+    }
+    let srv = start(true, "wire_unsent", &["0.0.0.0:67"]);
+    let metric = |name: &str| {
+        let text = srv.api_get("/metrics-text");
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        line.map_or(0.0, |value| value.trim().parse::<f64>().unwrap())
+    };
+    let counts = || {
+        (
+            metric("recv_type_counts{message_type=\"discover\"}"),
+            metric("sent_type_counts{message_type=\"offer\"}"),
+            metric("dhcpv4_bytes_sent"),
+        )
+    };
+    let client = Client::new();
+    assert_eq!(counts(), (0.0, 0.0, 0.0));
+
+    // the DISCOVER has 293 bytes with its headers, the OFFER 328 or more
+    let mtu = |mtu| {
+        run_cmd(&format!(
+            "ip netns exec dora_test ip link set dhcpsrv mtu {mtu}"
+        ))
+    };
+    mtu(300);
+    assert!(
+        client
+            .broadcast(message(1, Some(T::Discover), |_| {}))
+            .is_none()
+    );
+    assert_eq!(counts(), (1.0, 0.0, 0.0));
+
+    mtu(1500);
+    let offer = client.broadcast(message(1, Some(T::Discover), |_| {}));
+    assert_eq!(offer.expect("an offer").yiaddr(), RESERVED);
+    let (received, sent, bytes) = counts();
+    assert_eq!((received, sent), (2.0, 1.0));
+    assert!(bytes >= 300.0, "{bytes}");
+}
+
 /// The DHCPNAK to a client with a reservation behind a relay agent that uses the
 /// Server Identifier Override (RFC 5107): sent to the relay agent with the
 /// broadcast flag, the overriding server identifier and option 82 as received,

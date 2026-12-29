@@ -1930,6 +1930,64 @@ v4:
         Ok(())
     }
 
+    /// A DECLINE that names no address, or none that the client holds, gets no answer
+    /// and is no error. Nothing changes in storage.
+    #[tokio::test]
+    #[traced_test]
+    async fn decline_without_a_lease_changes_nothing() -> Result<()> {
+        let leased = Ipv4Addr::new(192, 168, 0, 131);
+        let free = Ipv4Addr::new(192, 168, 0, 132);
+        let ended = Ipv4Addr::new(192, 168, 0, 133);
+        let server = Server::start().await?;
+        let client = Client(5, None);
+        server
+            .lease_to_other(leased, SystemTime::now() + HOUR)
+            .await;
+        server
+            .lease_to_other(RESERVED, SystemTime::now() + HOUR)
+            .await;
+        // the client's own, which is still stored
+        let past = SystemTime::now() - HOUR;
+        server.lease_to(&mac(5), ended, past).await;
+        let all = [leased, RESERVED, free, ended];
+        let mut before = Vec::new();
+        for ip in all {
+            before.push(server.state(ip).await);
+        }
+        assert!(before[2].is_none() && before[3].is_some());
+
+        for declined in [None].into_iter().chain(all.map(Some)) {
+            let addr = Ipv4Addr::new(192, 168, 0, 1);
+            let mut ctx = blank_ctx((addr, 67).into(), addr, addr, T::Decline)?;
+            ctx.msg_mut().set_chaddr(&mac(client.0));
+            if let Some(ip) = declined {
+                let opts = ctx.msg_mut().opts_mut();
+                opts.insert(DhcpOption::RequestedIpAddress(ip));
+            }
+            let action = server.leases.handle(&mut ctx).await?;
+            assert_eq!(action, Action::NoResponse, "{declined:?}");
+            for (ip, before) in all.into_iter().zip(&before) {
+                assert_eq!(&server.state(ip).await, before, "{declined:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// If storage fails, a DECLINE is an error.
+    #[tokio::test]
+    #[traced_test]
+    async fn decline_reports_a_storage_failure() -> Result<()> {
+        let store = new_test_store().await?;
+        let server = Server::new(YAML, store.clone(), &RuntimeReservations::new())?;
+        store.fail_for_test().await;
+        let addr = Ipv4Addr::new(192, 168, 0, 1);
+        let mut ctx = blank_ctx((addr, 67).into(), addr, addr, T::Decline)?;
+        let opts = ctx.msg_mut().opts_mut();
+        opts.insert(DhcpOption::RequestedIpAddress(RESERVED));
+        assert!(server.leases.handle(&mut ctx).await.is_err());
+        Ok(())
+    }
+
     /// A declined address is not offered again until its probation has ended
     /// (RFC 2131 §4.3.3).
     #[tokio::test]

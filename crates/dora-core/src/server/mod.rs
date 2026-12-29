@@ -3,7 +3,7 @@
 //! Contains the main server code which handles reading from TCP/UDP and driving
 //! the handlers/plugins to completion
 use anyhow::{Context, Result};
-use dhcproto::{Decodable, Encodable, Encoder, v4, v6};
+use dhcproto::{Decodable, Encodable, Encoder, error::EncodeResult, v4, v6};
 use pnet::datalink::NetworkInterface;
 use tokio::{sync::mpsc, time};
 use tokio_stream::StreamExt;
@@ -291,12 +291,15 @@ fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<
 
 /// Serialize a v6 response for the wire. If the request was relayed, it is wrapped
 /// in a Relay-reply chain that matches `chain`.
-fn encode_v6_response(resp: &v6::Message, chain: Option<&relay::RelayChain>) -> Option<Vec<u8>> {
+fn encode_v6_response(
+    resp: &v6::Message,
+    chain: Option<&relay::RelayChain>,
+) -> EncodeResult<Vec<u8>> {
     let mut resp = resp.clone();
     codec_compat::uncompress_domain_list(&mut resp)?;
     match chain {
         Some(chain) => relay::wrap(&resp, chain),
-        None => resp.to_vec().ok(),
+        None => resp.to_vec(),
     }
 }
 
@@ -420,8 +423,10 @@ async fn send_v4(
     if soc.send_msg(state, transmit).await? == len {
         return Ok(());
     }
-    // `sendmsg` was the last system call of this thread: `send_msg` returns right
-    // after it, without waiting
+    // `send_msg` returns right after `sendmsg`, without waiting, so this is still the
+    // error of that call. The exception is `EIO`, for which the library can log a line
+    // first, and that can fail too. Then only the reason named here is wrong: that the
+    // datagram wasn't sent is known from the length.
     Err(io::Error::last_os_error())
 }
 
@@ -500,7 +505,7 @@ impl RunInner<v6::Message> {
             None => client_dst,
         };
         let body = encode_v6_response(resp, self.ctx.relay())
-            .ok_or_else(|| Failure::Encode(anyhow::anyhow!("invalid DHCPv6 message")))?;
+            .map_err(|err| Failure::Encode(err.into()))?;
         debug!(
             msg_type = ?resp.msg_type(),
             ?dst_addr,
@@ -1043,7 +1048,7 @@ mod run_tests {
     }
 
     #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct Lines(Arc<Mutex<Vec<u8>>>);
 
     impl io::Write for Lines {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -1057,7 +1062,7 @@ mod run_tests {
     impl Lines {
         /// The lines of level `info` and above that this thread logs, until the guard
         /// is dropped.
-        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
             let lines = Self::default();
             let writer = lines.clone();
             let subscriber = tracing_subscriber::fmt()
@@ -1067,7 +1072,7 @@ mod run_tests {
             (lines, tracing::subscriber::set_default(subscriber))
         }
 
-        fn take(&self) -> Vec<String> {
+        pub(super) fn take(&self) -> Vec<String> {
             let bytes = std::mem::take(&mut *self.0.lock().unwrap());
             let text = String::from_utf8(bytes).unwrap();
             text.lines().map(String::from).collect()
@@ -1075,13 +1080,18 @@ mod run_tests {
     }
 
     macro_rules! run_test {
-        ($name:ident, $t:ty, $request:expr, $reply:expr, $unencodable:expr, $localhost:literal,
+        ($name:ident, $t:ty, $request:expr, $reply:expr, ($unencodable:expr, $cause:literal), $localhost:literal,
          $sent:expr, $bytes:expr, $duration:expr) => {
             #[tokio::test]
             async fn $name() -> Result<()> {
                 let (lines, _guard) = Lines::capture();
                 let client = tokio::net::UdpSocket::bind($localhost).await?;
                 let client_addr = client.local_addr()?;
+                // where the request was sent to, and a DHCPv4 reply has to come from
+                let mut server_ip = client_addr.ip();
+                if server_ip.is_ipv4() {
+                    server_ip = "127.0.0.2".parse()?;
+                }
                 // nothing can be sent to port 0
                 let mut no_addr = client_addr;
                 no_addr.set_port(0);
@@ -1113,7 +1123,7 @@ mod run_tests {
                         $unencodable,
                         End::Reply,
                         client_addr,
-                        Some(("ERROR", "failed to encode")),
+                        Some(("ERROR", concat!("failed to encode the reply: ", $cause))),
                     ),
                     (
                         "send",
@@ -1140,6 +1150,7 @@ mod run_tests {
                     let service = server.into_service()?;
                     let meta = RecvMeta {
                         addr,
+                        dst_local_ip: Some(server_ip),
                         ifindex: lo.index,
                         ..RecvMeta::default()
                     };
@@ -1161,9 +1172,10 @@ mod run_tests {
                     assert_eq!(service.state.live_msgs(), 0, "{what}");
                     let mut buf = [0; 1500];
                     if what == "reply" {
-                        let (len, _) =
+                        let (len, from) =
                             time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
                                 .await??;
+                        assert_eq!(from.ip(), server_ip);
                         let sent = (before.0 + 1, before.1 + 1, before.2 + len as u64);
                         assert_eq!(after, sent, "{what}");
                         assert_eq!(seen.recv().await, Some((true, Some(addr))), "{what}");
@@ -1209,13 +1221,77 @@ mod run_tests {
         msg
     }
 
+    /// `send_msg` returns no error for these. The reason has to be the one of this
+    /// datagram, not of an earlier system call.
+    #[tokio::test]
+    async fn send_v4_returns_the_error_of_the_system() -> Result<()> {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let no_addr = SocketAddr::new(addr.ip(), 0);
+        let soc = UdpSocket::bind("127.0.0.1:0").await?;
+        let state = unix_udp_sock::UdpState::new();
+        // the last one is more than a UDP datagram can have
+        for (len, addr, expected) in [
+            (300, addr, None),
+            (300, no_addr, Some(libc::EINVAL)),
+            (65_508, addr, Some(libc::EMSGSIZE)),
+            (300, no_addr, Some(libc::EINVAL)),
+            (301, addr, None),
+        ] {
+            let transmit = Transmit::new(addr, bytes::Bytes::from(vec![0; len]));
+            let res = send_v4(&soc, &state, transmit, len).await;
+            assert_eq!(res.err().and_then(|err| err.raw_os_error()), expected);
+        }
+        let mut buf = [0; 1500];
+        for len in [300, 301] {
+            let received = time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
+            assert_eq!(received, len);
+        }
+        Ok(())
+    }
+
+    /// A message from an interface that dora doesn't serve is dropped without a line
+    /// in the log, since anyone there could cause it, and is no longer in flight.
+    #[tokio::test]
+    async fn unserved_interface_is_dropped_quietly() -> Result<()> {
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let (tx, mut seen) = mpsc::channel(1);
+        let mut server = Server::<v4::Message>::new(config, vec![])?;
+        let reply = v4_msg(v4::MessageType::Nak);
+        server.plugin::<TestPlugin<v4::Message>, _>(TestPlugin(reply, End::Reply));
+        server.postresponse::<TestLog, _>(TestLog(tx));
+        let service = server.into_service()?;
+        let request = SerialMsg::from_msg(&v4_msg(v4::MessageType::Request), addr)?;
+        let meta = RecvMeta {
+            addr,
+            ifindex: 1,
+            ..RecvMeta::default()
+        };
+        service.state.inc_live_msgs().await;
+        let inner = RunInner {
+            ctx: MsgContext::new(request, meta, service.state.clone())?,
+            service: service.plugins.clone(),
+            soc: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        };
+        inner.run().await;
+        assert_eq!(service.state.live_msgs(), 0);
+        assert!(client.try_recv_from(&mut [0; 1500]).is_err());
+        assert!(seen.try_recv().is_err());
+        assert_eq!(lines.take(), Vec::<String>::new());
+        Ok(())
+    }
+
     // No other test of this crate counts these message types as sent.
     run_test!(
         only_sent_v4_replies_are_recorded,
         v4::Message,
         v4_msg(v4::MessageType::Discover),
         v4_msg(v4::MessageType::Offer),
-        v4_unencodable(),
+        (v4_unencodable(), "domain encoding error"),
         "127.0.0.1:0",
         SENT_TYPE_COUNT.offer,
         DHCPV4_BYTES_SENT,
@@ -1226,7 +1302,7 @@ mod run_tests {
         v6::Message,
         v6::Message::new(v6::MessageType::Solicit),
         v6::Message::new(v6::MessageType::Advertise),
-        v6_unencodable(),
+        (v6_unencodable(), "trying to write more values"),
         "[::1]:0",
         V6_SENT_TYPE_COUNT.advertise,
         DHCPV6_BYTES_SENT,

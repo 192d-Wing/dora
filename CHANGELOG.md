@@ -10,9 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Requests that fail are logged as "request not answered", with the reason, the message ID
-  and the source address. There are at most 10 such lines in 10 seconds for each of the
-  four reasons: timeout, handling, encoding and sending. The next line has the number of
-  those left out in `left_out`, and with the log level `debug` all are logged.
+  and the source address. For each protocol and each of the four reasons (timeout,
+  handling, encoding and sending) there are about 10 such lines per 10 seconds. The last
+  one says that further ones are left out, the next one has their number in `left_out`,
+  and with the log level `debug` all are logged.
+- A DHCPv4 DECLINE of an address that the client doesn't hold is no longer logged as an
+  error, only at the log level `debug`. As before, it changes nothing and gets no answer.
 
 ### Fixed
 

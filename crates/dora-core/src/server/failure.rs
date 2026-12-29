@@ -50,8 +50,9 @@ pub(crate) struct FailureLog {
 }
 
 impl FailureLog {
-    /// Log one line for the request, or none above the limit. Then it is logged at
-    /// `debug` level, and the next line has the number of those left out.
+    /// Log one line for the request, or none above the limit. The last line before
+    /// that says so. What is above it is logged at `debug` level, and the next line
+    /// has the number of those left out.
     pub(crate) fn log(&self, failure: &Failure, msg_id: usize, src_addr: SocketAddr) {
         let limit = match failure {
             Failure::Timeout(_) => &self.timeout,
@@ -59,16 +60,21 @@ impl FailureLog {
             Failure::Encode(_) => &self.encode,
             Failure::Send(_) => &self.send,
         };
-        let Some(left_out) = limit.next_line(Instant::now()) else {
+        let Some(Line { left_out, last }) = limit.next_line(Instant::now()) else {
             debug!(msg_id, %src_addr, "request not answered: {failure}");
             return;
         };
+        let note = if last {
+            format!("; leaving out further lines of this kind for up to {WINDOW:?}")
+        } else {
+            String::new()
+        };
         match failure {
             Failure::Timeout(_) | Failure::Handler(_) => {
-                warn!(msg_id, %src_addr, left_out, "request not answered: {failure}");
+                warn!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
             }
             Failure::Encode(_) | Failure::Send(_) => {
-                error!(msg_id, %src_addr, left_out, "request not answered: {failure}");
+                error!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
             }
         }
     }
@@ -88,9 +94,18 @@ struct Lines {
     left_out: u64,
 }
 
+/// A line that may be logged.
+#[derive(Debug, PartialEq, Eq)]
+struct Line {
+    /// how many were left out before it
+    left_out: u64,
+    /// whether it is the last one in this window
+    last: bool,
+}
+
 impl LineLimit {
-    /// Whether a line may be logged now. If so, how many were left out before it.
-    fn next_line(&self, now: Instant) -> Option<u64> {
+    /// The line that may be logged now, if any.
+    fn next_line(&self, now: Instant) -> Option<Line> {
         // the counters are valid whatever happened to another holder
         let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let in_window = lines
@@ -105,26 +120,77 @@ impl LineLimit {
             return None;
         }
         lines.logged = lines.logged.saturating_add(1);
-        Some(std::mem::take(&mut lines.left_out))
+        Some(Line {
+            left_out: std::mem::take(&mut lines.left_out),
+            last: lines.logged == MAX_LINES,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::run_tests::Lines;
 
     #[test]
     fn lines_are_limited_and_counted() {
         let limit = LineLimit::default();
         let start = Instant::now();
-        for _ in 0..MAX_LINES {
-            assert_eq!(limit.next_line(start), Some(0));
+        let line = |left_out, last| Some(Line { left_out, last });
+        for i in 1..=MAX_LINES {
+            assert_eq!(limit.next_line(start), line(0, i == MAX_LINES));
         }
         for _ in 0..3 {
             assert_eq!(limit.next_line(start + WINDOW / 2), None);
         }
         // the next window: the first line tells how many are missing
-        assert_eq!(limit.next_line(start + WINDOW), Some(3));
-        assert_eq!(limit.next_line(start + WINDOW), Some(0));
+        assert_eq!(limit.next_line(start + WINDOW), line(3, false));
+        assert_eq!(limit.next_line(start + WINDOW), line(0, false));
+    }
+
+    /// Many failures of one kind don't hide the others, and each line says which
+    /// request it is about.
+    #[test]
+    fn kinds_are_limited_separately() {
+        let (lines, _guard) = Lines::capture();
+        let log = FailureLog::default();
+        let addr = "192.0.2.7:68".parse().unwrap();
+        let timeout = Failure::Timeout(Duration::from_secs(3));
+        for id in 0..50 {
+            log.log(&timeout, id, addr);
+        }
+        let logged = lines.take();
+        assert_eq!(logged.len(), 10, "{logged:?}");
+        assert!(logged[9].contains("not handled within 3s"), "{logged:?}");
+        for field in ["msg_id=9", "src_addr=192.0.2.7:68", "left_out=0"] {
+            assert!(logged[9].contains(field), "{field}: {logged:?}");
+        }
+        // only the last one says that there will be no more for now
+        for (i, line) in logged.iter().enumerate() {
+            let says_so = line.contains("leaving out further lines of this kind for up to 10s");
+            assert_eq!(says_so, i == 9, "{line}");
+        }
+
+        let err = || anyhow::anyhow!("cause");
+        for (failure, level) in [
+            (Failure::Handler(err()), "WARN"),
+            (Failure::Encode(err()), "ERROR"),
+            (Failure::Send(err()), "ERROR"),
+        ] {
+            log.log(&failure, 50, addr);
+            let logged = lines.take();
+            assert_eq!(logged.len(), 1, "{failure}: {logged:?}");
+            assert!(logged[0].contains(level), "{logged:?}");
+            assert!(logged[0].contains("left_out=0"), "{logged:?}");
+        }
+
+        // as if the window had passed: the first line has the number of those left out
+        log.timeout.0.lock().unwrap().since = None;
+        log.log(&timeout, 51, addr);
+        log.log(&timeout, 52, addr);
+        let logged = lines.take();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].contains("left_out=40"), "{logged:?}");
+        assert!(logged[1].contains("left_out=0"), "{logged:?}");
     }
 }

@@ -26,9 +26,13 @@ pub trait Plugin<T>: Send + Sync + 'static {
     async fn handle(&self, ctx: &mut MsgContext<T>) -> Result<Action>;
 }
 
-/// A handler that is run after the response is returned. This moves the
-/// `MsgContext` instead of borrowing it, and as such only one such handler can
-/// be added.
+/// A handler that is run once a message has been dealt with, whether or not it got a
+/// response. [`MsgContext::resp_msg`] and [`MsgContext::dst_addr`] return the response
+/// and its destination if it was sent, and `None` if there was none or it could not be
+/// sent. It is not run for a message from an interface that the server doesn't serve.
+///
+/// This moves the `MsgContext` instead of borrowing it, and as such only one such
+/// handler can be added.
 #[async_trait]
 pub trait PostResponse<T>: Send + Sync + 'static {
     /// what to execute during this step in the message lifecycle
