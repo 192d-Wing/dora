@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This release changes how the DHCPv4 server chooses the network of a request. Read the
 entry marked **Breaking**, then "Upgrading from 0.15.0" below, before you upgrade.
 
+### Security
+
+- DHCPv4 clients could choose the network they are served from, in 0.15.0 and earlier. If
+  one server serves two or more DHCPv4 networks, upgrade soon. See the advisory
+  [GHSA-qhf3-78xr-ffrm](https://github.com/192d-Wing/dora/security/advisories/GHSA-qhf3-78xr-ffrm).
+
 ### Changed
 
 - **Breaking: the subnet selection option (option 118) is off by default**, as RFC 3011 §6
