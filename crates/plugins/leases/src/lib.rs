@@ -32,7 +32,6 @@ use std::{
 use client_protection::RenewThreshold;
 use ddns::{Cleanup, DdnsUpdate, Update, dhcid::DhcId};
 use dora_core::{
-    anyhow::anyhow,
     chrono::{DateTime, SecondsFormat, Utc},
     dhcproto::v4::{DhcpOption, DhcpOptions, Message, MessageType, OptionCode},
     metrics,
@@ -968,29 +967,45 @@ where
         Ok(Action::NoResponse)
     }
 
+    /// A DECLINE never gets an answer. One that names no address, or none that the
+    /// client holds, changes nothing. That is no error: only storage can fail here.
     async fn decline(
         &self,
         ctx: &mut MsgContext<Message>,
         ids: &ClientIds,
         network: &Network,
     ) -> Result<Action> {
-        let declined_ip = if let Some(DhcpOption::RequestedIpAddress(ip)) =
+        let Some(DhcpOption::RequestedIpAddress(declined_ip)) =
             ctx.msg().opts().get(OptionCode::RequestedIpAddress)
-        {
-            Ok(ip)
-        } else {
-            Err(anyhow!("decline has no option 50 (requested IP)"))
-        }?;
+        else {
+            debug!("DECLINE has no option 50 (requested IP)");
+            return Ok(Action::NoResponse);
+        };
         let declined_ip = *declined_ip;
         let expires_at = SystemTime::now() + network.probation_period();
         let current = self.ip_mgr.get(declined_ip.into()).await?;
-        let id = current
+        let Some(id) = current
             .as_ref()
             .and_then(|state| ids.held_as(state.as_ref()))
-            .ok_or(IpError::AddrInUse::<S::Error>(declined_ip.into()))?;
-        self.ip_mgr
+        else {
+            debug!(?declined_ip, "client doesn't hold the declined address");
+            return Ok(Action::NoResponse);
+        };
+        match self
+            .ip_mgr
             .probate_ip(declined_ip.into(), id, expires_at)
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            Err(IpError::AddrInUse(_)) => {
+                debug!(
+                    ?declined_ip,
+                    "client's entry for the declined address has ended"
+                );
+                return Ok(Action::NoResponse);
+            }
+            Err(err) => return Err(err).context("failed to store a declined address"),
+        }
         if self.is_reserved(network, declined_ip) {
             // RFC 2131 §4.3.3: SHOULD notify the administrator
             warn!(

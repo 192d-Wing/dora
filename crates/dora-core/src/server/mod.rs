@@ -3,7 +3,7 @@
 //! Contains the main server code which handles reading from TCP/UDP and driving
 //! the handlers/plugins to completion
 use anyhow::{Context, Result};
-use dhcproto::{Decodable, Encodable, Encoder, v4, v6};
+use dhcproto::{Decodable, Encodable, Encoder, error::EncodeResult, v4, v6};
 use pnet::datalink::NetworkInterface;
 use tokio::{sync::mpsc, time};
 use tokio_stream::StreamExt;
@@ -15,6 +15,7 @@ use std::{
     any::{Any, TypeId},
     fmt,
     future::Future,
+    io,
     marker::Send,
     os::unix::prelude::{FromRawFd, IntoRawFd},
     sync::Arc,
@@ -23,6 +24,7 @@ use std::{
 
 mod codec_compat;
 pub mod context;
+mod failure;
 pub mod ioctl;
 pub mod msg;
 pub mod relay;
@@ -34,7 +36,12 @@ use crate::{
     config::cli::{ALL_DHCP_RELAY_AGENTS_AND_SERVERS, ALL_DHCP_SERVERS, Config},
     handler::*,
     metrics,
-    server::{context::MsgContext, msg::SerialMsg, udp::UdpStream},
+    server::{
+        context::MsgContext,
+        failure::{Failure, FailureLog},
+        msg::SerialMsg,
+        udp::UdpStream,
+    },
 };
 use topo_sort::DependencyTree;
 
@@ -128,6 +135,7 @@ where
                 postresponse: self.postresponse,
                 config: self.config,
                 interfaces: self.interfaces,
+                failures: FailureLog::default(),
             }),
             state: Arc::new(self.state),
             cancel,
@@ -141,27 +149,24 @@ impl<T> ServiceInner<T>
 where
     T: Encodable + Decodable + Send + Sync + 'static + fmt::Debug,
 {
-    /// if Some(()) - an encoded `MsgContext::decoded_resp_msg` will be sent to client
-    /// if None - No response
-    async fn run_handlers(&self, ctx: &mut MsgContext<T>) -> Option<()> {
-        for handler in &*self.plugins {
-            match handler.handle(ctx).await {
-                Ok(Action::Respond) => return Some(()),
-                Ok(Action::NoResponse) => {
-                    // remove the resp_msg if we don't plan to send a response
-                    ctx.resp_msg_take();
-                    return None;
+    /// Run the plugins, for at most the configured timeout. Returns whether
+    /// `MsgContext::resp_msg` is to be sent to the client.
+    async fn run_handlers(&self, ctx: &mut MsgContext<T>) -> Result<bool, Failure> {
+        let limit = self.config.timeout();
+        let plugins = async {
+            for handler in &*self.plugins {
+                match handler.handle(ctx).await? {
+                    Action::Respond => return Ok(true),
+                    Action::NoResponse => return Ok(false),
+                    Action::Continue => {}
                 }
-                Err(ref err) => {
-                    warn!(?err);
-                    // The client will not get a response if we encounter an error
-                    return None;
-                }
-                // continue
-                _ => {}
             }
+            Ok(true)
+        };
+        match time::timeout(limit, plugins).await {
+            Ok(res) => res.map_err(Failure::Handler),
+            Err(_) => Err(Failure::Timeout(limit)),
         }
-        Some(())
     }
 
     async fn run_post_response_handler(&self, mut ctx: MsgContext<T>) {
@@ -192,6 +197,8 @@ pub(crate) struct ServiceInner<T> {
     /// reference to server config
     config: Config,
     interfaces: Vec<NetworkInterface>,
+    /// logs requests that failed
+    failures: FailureLog,
 }
 
 impl<T> fmt::Debug for Service<T> {
@@ -284,32 +291,53 @@ fn encode_v4_response(resp: &v4::Message, max_len: Option<usize>) -> Result<Vec<
 
 /// Serialize a v6 response for the wire. If the request was relayed, it is wrapped
 /// in a Relay-reply chain that matches `chain`.
-fn encode_v6_response(resp: &v6::Message, chain: Option<&relay::RelayChain>) -> Option<Vec<u8>> {
+fn encode_v6_response(
+    resp: &v6::Message,
+    chain: Option<&relay::RelayChain>,
+) -> EncodeResult<Vec<u8>> {
     let mut resp = resp.clone();
     codec_compat::uncompress_domain_list(&mut resp)?;
     match chain {
         Some(chain) => relay::wrap(&resp, chain),
-        None => resp.to_vec().ok(),
+        None => resp.to_vec(),
+    }
+}
+
+impl<T> RunInner<T>
+where
+    T: Encodable + Decodable + Send + Sync + 'static + fmt::Debug,
+{
+    /// Log the failure, if it is one, and return whether a reply was sent. If not,
+    /// remove it from the context: what comes next takes a reply that is there for
+    /// one that was sent.
+    fn settle(&mut self, res: Result<bool, Failure>) -> bool {
+        let sent = res.unwrap_or_else(|failure| {
+            let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
+            self.service.failures.log(&failure, id, src_addr);
+            false
+        });
+        if !sent {
+            self.ctx.resp_msg_take();
+        }
+        sent
     }
 }
 
 impl RunInner<v4::Message> {
     /// Process handlers
     #[instrument(name = "v4", level = "debug", skip_all)]
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self) {
         let start = Instant::now();
         if let Err(err) = self.ctx.recv_metrics() {
             warn!(?err, "error counting recv metrics--continuing");
         }
-        let timeout = self.service.config.timeout();
+        // the socket can receive on interfaces that dora doesn't serve
         let ifindex = self.ctx.meta().ifindex;
-        let source = self.ctx.meta().dst_local_ip;
-        let interface = self
-            .service
-            .interfaces
-            .iter()
-            .find(|int| int.index == ifindex)
-            .with_context(|| format!("can't find interface {ifindex}"))?;
+        let service = Arc::clone(&self.service);
+        let Some(interface) = service.interfaces.iter().find(|int| int.index == ifindex) else {
+            debug!(ifindex, "dropping message: can't find interface");
+            return;
+        };
         trace!(meta = ?self.ctx.meta(), ?interface, "received datagram");
 
         // RFC 2131: `hlen` is the client hardware address length. `dhcproto`
@@ -324,71 +352,86 @@ impl RunInner<v4::Message> {
                 hlen,
                 "dropping v4 message: hlen exceeds 16-byte chaddr field"
             );
-            self.service.run_post_response_handler(self.ctx).await;
-            return Ok(());
+            service.run_post_response_handler(self.ctx).await;
+            return;
         }
 
-        let resp = match time::timeout(timeout, self.service.run_handlers(&mut self.ctx)).await {
-            // WARNING: any use of `?` inside this block will return early and stop post_response from running
-            Ok(Some(())) => {
-                let iname = interface.name.as_str();
-                let dst_addr = self.ctx.resp_addr(
-                    self.service.config.is_default_port_v4(),
-                    socket2::SockRef::from(&*self.soc),
-                );
-
-                if let Some(resp) = self.ctx.resp_msg() {
-                    let msg_type = resp.opts().msg_type();
-                    // honor the client's max message size (opt 57) via option
-                    // overload, and pad to the 300-byte BOOTP minimum
-                    let max_len = self.ctx.max_message_size();
-                    match encode_v4_response(resp, max_len) {
-                        Ok(bytes) => {
-                            let msg = SerialMsg::new(bytes.into(), dst_addr);
-                            // https://github.com/imp/dnsmasq/blob/master/src/forward.c#L70
-                            // set source IP to the same IP that was used in recv'd destination (ipi_spec_dst)
-                            // otherwise use iface idx
-                            let packet_src =
-                                source.map(Source::Ip).unwrap_or(Source::Interface(ifindex));
-                            metrics::DHCPV4_BYTES_SENT.inc_by(msg.bytes().len() as u64);
-                            let transmit = Transmit::new(dst_addr, msg.msg()).src_ip(packet_src);
-
-                            debug!(
-                                opcode = ?resp.opcode(),
-                                msg_type = ?msg_type,
-                                ?dst_addr,
-                                ?iname,
-                                source = ?packet_src,
-                                len = msg.bytes().len(),
-                                %resp,
-                            );
-                            self.ctx.set_dst_addr(dst_addr);
-                            if let Err(err) = self.soc.send_msg(&self.udpstate, transmit).await {
-                                error!(?err);
-                            }
-                        }
-                        Err(err) => error!(?err, "failed to encode v4 response"),
-                    }
-                }
-                Ok(())
-            }
-            // no response
-            Ok(None) => Ok(()),
-            // drop timeouts
-            Err(error) => Err(anyhow::anyhow!(error)),
+        let res = match service.run_handlers(&mut self.ctx).await {
+            Ok(true) => self.respond(&interface.name).await,
+            res => res,
         };
-        if let Err(err) = self.ctx.sent_metrics(start.elapsed()) {
-            warn!(?err, "error counting sent metrics");
+        if self.settle(res) {
+            self.ctx.sent_metrics(start.elapsed());
         }
 
         // run post-response handler, if any
-        self.service.run_post_response_handler(self.ctx).await;
-        resp
+        service.run_post_response_handler(self.ctx).await;
+    }
+
+    /// Send the response, if there is one. Returns whether it was sent.
+    async fn respond(&mut self, iname: &str) -> Result<bool, Failure> {
+        let dst_addr = self.ctx.resp_addr(
+            self.service.config.is_default_port_v4(),
+            socket2::SockRef::from(&*self.soc),
+        );
+        let Some(resp) = self.ctx.resp_msg() else {
+            return Ok(false);
+        };
+        // honor the client's max message size (opt 57) via option
+        // overload, and pad to the 300-byte BOOTP minimum
+        let max_len = self.ctx.max_message_size();
+        let bytes = encode_v4_response(resp, max_len).map_err(Failure::Encode)?;
+        let len = bytes.len();
+        let msg = SerialMsg::new(bytes.into(), dst_addr);
+        // https://github.com/imp/dnsmasq/blob/master/src/forward.c#L70
+        // set source IP to the same IP that was used in recv'd destination (ipi_spec_dst)
+        // otherwise use iface idx
+        let meta = self.ctx.meta();
+        let packet_src = meta
+            .dst_local_ip
+            .map_or(Source::Interface(meta.ifindex), Source::Ip);
+        let transmit = Transmit::new(dst_addr, msg.msg()).src_ip(packet_src);
+
+        debug!(
+            opcode = ?resp.opcode(),
+            msg_type = ?resp.opts().msg_type(),
+            ?dst_addr,
+            ?iname,
+            source = ?packet_src,
+            len,
+            %resp,
+        );
+        send_v4(&self.soc, &self.udpstate, transmit, len)
+            .await
+            .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
+        metrics::DHCPV4_BYTES_SENT.inc_by(len as u64);
+        self.ctx.set_dst_addr(dst_addr);
+        Ok(true)
     }
 }
 
+/// Send a datagram of `len` bytes.
+///
+/// `UdpSocket::send_msg` hides most errors: it returns the -1 of `sendmsg` as a
+/// number of bytes.
+async fn send_v4(
+    soc: &UdpSocket,
+    state: &unix_udp_sock::UdpState,
+    transmit: Transmit<bytes::Bytes>,
+    len: usize,
+) -> io::Result<()> {
+    if soc.send_msg(state, transmit).await? == len {
+        return Ok(());
+    }
+    // `send_msg` returns right after `sendmsg`, without waiting, so this is still the
+    // error of that call. The exception is `EIO`, for which the library can log a line
+    // first, and that can fail too. Then only the reason named here is wrong: that the
+    // datagram wasn't sent is known from the length.
+    Err(io::Error::last_os_error())
+}
+
 impl RunTask<v4::Message> {
-    async fn run(self) -> Result<()> {
+    async fn run(self) {
         let RunTask {
             inner,
             cancel,
@@ -397,17 +440,14 @@ impl RunTask<v4::Message> {
         tokio::select! {
             _ = cancel.cancelled() => {
                 trace!("task received shutdown notifier");
-                Ok(())
             }
-            res = inner.run() => {
-                res
-            }
+            () = inner.run() => {}
         }
     }
 }
 
 impl RunTask<v6::Message> {
-    async fn run(self) -> Result<()> {
+    async fn run(self) {
         let RunTask {
             inner,
             cancel,
@@ -416,11 +456,8 @@ impl RunTask<v6::Message> {
         tokio::select! {
             _ = cancel.cancelled() => {
                 trace!("task received shutdown notifier");
-                Ok(())
             }
-            res = inner.run() => {
-                res
-            }
+            () = inner.run() => {}
         }
     }
 }
@@ -428,69 +465,62 @@ impl RunTask<v6::Message> {
 impl RunInner<v6::Message> {
     /// Process handlers
     #[instrument(name = "v6", level = "debug", skip_all)]
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self) {
         let start = Instant::now();
         if let Err(err) = self.ctx.recv_metrics() {
             warn!(?err, "error counting recv metrics--continuing");
         }
-        let timeout = self.service.config.timeout();
+        // the socket can receive on interfaces that dora doesn't serve
         let ifindex = self.ctx.meta().ifindex;
-        let interface = self
-            .service
-            .interfaces
-            .iter()
-            .find(|int| int.index == ifindex)
-            .with_context(|| format!("can't find interface {ifindex}"))?;
+        let service = Arc::clone(&self.service);
+        let Some(interface) = service.interfaces.iter().find(|int| int.index == ifindex) else {
+            debug!(ifindex, "dropping message: can't find interface");
+            return;
+        };
         trace!(meta = ?self.ctx.meta(), ?interface, "received datagram");
 
-        let resp = match time::timeout(timeout, self.service.run_handlers(&mut self.ctx)).await {
-            // WARNING: any use of `?` inside this block will return early and stop post_response from running
-            Ok(Some(())) => {
-                let iname = interface.name.as_str();
-                // client-facing destination (unicast to src by default); a relayed
-                // reply instead goes back to the relay agent that sent the request.
-                let client_dst = self.ctx.resp_addr(self.service.config.is_default_port_v6());
-                let relay_dst = self.ctx.src_addr();
-
-                if let Some(resp) = self.ctx.resp_msg() {
-                    let msg_type = resp.msg_type();
-                    let dst_addr = match self.ctx.relay() {
-                        Some(_) => relay_dst,
-                        None => client_dst,
-                    };
-                    let body = encode_v6_response(resp, self.ctx.relay());
-                    if body.is_none() {
-                        error!("failed to encode v6 response");
-                    }
-                    if let Some(body) = body {
-                        debug!(
-                            ?msg_type,
-                            ?dst_addr,
-                            ?iname,
-                            relayed = self.ctx.relay().is_some(),
-                            %resp,
-                            "message created"
-                        );
-                        metrics::DHCPV6_BYTES_SENT.inc_by(body.len() as u64);
-                        self.ctx.set_dst_addr(dst_addr);
-                        if let Err(err) = self.soc.send_to(&body, dst_addr).await {
-                            error!(?err);
-                        }
-                    }
-                }
-                Ok(())
-            }
-            // no response
-            Ok(None) => Ok(()),
-            // drop timeouts
-            Err(error) => Err(anyhow::anyhow!(error)),
+        let res = match service.run_handlers(&mut self.ctx).await {
+            Ok(true) => self.respond(&interface.name).await,
+            res => res,
         };
-        if let Err(err) = self.ctx.sent_metrics(start.elapsed()) {
-            warn!(?err, "error counting sent metrics");
+        if self.settle(res) {
+            self.ctx.sent_metrics(start.elapsed());
         }
+
         // run post-response handler, if any
-        self.service.run_post_response_handler(self.ctx).await;
-        resp
+        service.run_post_response_handler(self.ctx).await;
+    }
+
+    /// Send the response, if there is one. Returns whether it was sent.
+    async fn respond(&mut self, iname: &str) -> Result<bool, Failure> {
+        // client-facing destination (unicast to src by default); a relayed
+        // reply instead goes back to the relay agent that sent the request.
+        let client_dst = self.ctx.resp_addr(self.service.config.is_default_port_v6());
+        let relay_dst = self.ctx.src_addr();
+        let Some(resp) = self.ctx.resp_msg() else {
+            return Ok(false);
+        };
+        let dst_addr = match self.ctx.relay() {
+            Some(_) => relay_dst,
+            None => client_dst,
+        };
+        let body = encode_v6_response(resp, self.ctx.relay())
+            .map_err(|err| Failure::Encode(err.into()))?;
+        debug!(
+            msg_type = ?resp.msg_type(),
+            ?dst_addr,
+            ?iname,
+            relayed = self.ctx.relay().is_some(),
+            %resp,
+            "message created"
+        );
+        self.soc
+            .send_to(&body, dst_addr)
+            .await
+            .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
+        metrics::DHCPV6_BYTES_SENT.inc_by(body.len() as u64);
+        self.ctx.set_dst_addr(dst_addr);
+        Ok(true)
     }
 }
 
@@ -971,4 +1001,311 @@ mod encode_tests {
         }
         Ok(())
     }
+}
+
+/// What becomes of a request, from the plugins to the metrics, the post-response
+/// handler and the log.
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::{config::cli::Parser, metrics::*};
+    use std::{net::SocketAddr, sync::Mutex};
+    use unix_udp_sock::RecvMeta;
+
+    /// how the test plugin ends, after it has prepared a reply
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Reply,
+        NoResponse,
+        Error,
+        Hang,
+    }
+
+    struct TestPlugin<T>(T, End);
+
+    #[async_trait::async_trait]
+    impl<T: Encodable + Decodable + Clone + Send + Sync + 'static> Plugin<T> for TestPlugin<T> {
+        async fn handle(&self, ctx: &mut MsgContext<T>) -> Result<Action> {
+            ctx.set_resp_msg(self.0.clone());
+            match self.1 {
+                End::Reply => Ok(Action::Respond),
+                End::NoResponse => Ok(Action::NoResponse),
+                End::Error => Err(anyhow::anyhow!("cause").context("test error")),
+                End::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    /// passes on whether there is a reply, and where it was sent
+    struct TestLog(mpsc::Sender<(bool, Option<SocketAddr>)>);
+
+    #[async_trait::async_trait]
+    impl<T: Encodable + Decodable + Send + Sync + 'static> PostResponse<T> for TestLog {
+        async fn handle(&self, ctx: MsgContext<T>) {
+            let seen = (ctx.resp_msg().is_some(), ctx.dst_addr());
+            self.0.send(seen).await.unwrap();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        /// The lines of level `info` and above that this thread logs, until the guard
+        /// is dropped.
+        pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let lines = Self::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (lines, tracing::subscriber::set_default(subscriber))
+        }
+
+        pub(super) fn take(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            let text = String::from_utf8(bytes).unwrap();
+            text.lines().map(String::from).collect()
+        }
+    }
+
+    macro_rules! run_test {
+        ($name:ident, $t:ty, $request:expr, $reply:expr, ($unencodable:expr, $cause:literal), $localhost:literal,
+         $sent:expr, $bytes:expr, $duration:expr) => {
+            #[tokio::test]
+            async fn $name() -> Result<()> {
+                let (lines, _guard) = Lines::capture();
+                let client = tokio::net::UdpSocket::bind($localhost).await?;
+                let client_addr = client.local_addr()?;
+                // where the request was sent to, and a DHCPv4 reply has to come from
+                let mut server_ip = client_addr.ip();
+                if server_ip.is_ipv4() {
+                    server_ip = "127.0.0.2".parse()?;
+                }
+                // nothing can be sent to port 0
+                let mut no_addr = client_addr;
+                no_addr.set_port(0);
+                let lo = pnet::datalink::interfaces()
+                    .into_iter()
+                    .find(|int| int.is_loopback())
+                    .context("no loopback interface")?;
+                let counts = || ($sent.get(), $duration.get_sample_count(), $bytes.get());
+
+                for (what, reply, end, addr, expected) in [
+                    ("reply", $reply, End::Reply, client_addr, None),
+                    ("no response", $reply, End::NoResponse, client_addr, None),
+                    (
+                        "timeout",
+                        $reply,
+                        End::Hang,
+                        client_addr,
+                        Some(("WARN", "not handled within")),
+                    ),
+                    (
+                        "error",
+                        $reply,
+                        End::Error,
+                        client_addr,
+                        Some(("WARN", "test error: cause")),
+                    ),
+                    (
+                        "encode",
+                        $unencodable,
+                        End::Reply,
+                        client_addr,
+                        Some(("ERROR", concat!("failed to encode the reply: ", $cause))),
+                    ),
+                    (
+                        "send",
+                        $reply,
+                        End::Reply,
+                        no_addr,
+                        Some(("ERROR", "Invalid argument")),
+                    ),
+                ] {
+                    // the plugins get 0 s, and are polled once even then
+                    let config = Config::try_parse_from([
+                        "dora",
+                        "--timeout",
+                        "0",
+                        "--v4-addr",
+                        "127.0.0.1:0",
+                        "--v6-addr",
+                        "[::1]:0",
+                    ])?;
+                    let (tx, mut seen) = mpsc::channel(1);
+                    let mut server = Server::<$t>::new(config, vec![lo.clone()])?;
+                    server.plugin::<TestPlugin<$t>, _>(TestPlugin(reply, end));
+                    server.postresponse::<TestLog, _>(TestLog(tx));
+                    let service = server.into_service()?;
+                    let meta = RecvMeta {
+                        addr,
+                        dst_local_ip: Some(server_ip),
+                        ifindex: lo.index,
+                        ..RecvMeta::default()
+                    };
+                    let request = SerialMsg::from_msg(&$request, addr)?;
+                    service.state.inc_live_msgs().await;
+                    let inner = RunInner {
+                        ctx: MsgContext::<$t>::new(request, meta, service.state.clone())?,
+                        service: service.plugins.clone(),
+                        soc: Arc::new(UdpSocket::bind($localhost).await?),
+                        udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+                    };
+
+                    lines.take();
+                    let before = counts();
+                    inner.run().await;
+                    let after = counts();
+                    let logged = lines.take();
+
+                    assert_eq!(service.state.live_msgs(), 0, "{what}");
+                    let mut buf = [0; 1500];
+                    if what == "reply" {
+                        let (len, from) =
+                            time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+                                .await??;
+                        assert_eq!(from.ip(), server_ip);
+                        let sent = (before.0 + 1, before.1 + 1, before.2 + len as u64);
+                        assert_eq!(after, sent, "{what}");
+                        assert_eq!(seen.recv().await, Some((true, Some(addr))), "{what}");
+                    } else {
+                        assert!(client.try_recv_from(&mut buf).is_err(), "{what}");
+                        assert_eq!(after, before, "{what}");
+                        assert_eq!(seen.recv().await, Some((false, None)), "{what}");
+                    }
+                    match expected {
+                        None => assert!(logged.is_empty(), "{what}: {logged:?}"),
+                        Some((level, text)) => {
+                            assert_eq!(logged.len(), 1, "{what}: {logged:?}");
+                            assert!(logged[0].contains(level), "{what}: {logged:?}");
+                            assert!(logged[0].contains(text), "{what}: {logged:?}");
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+    }
+
+    fn v4_msg(msg_type: v4::MessageType) -> v4::Message {
+        let mut msg = v4::Message::default();
+        msg.opts_mut().insert(v4::DhcpOption::MessageType(msg_type));
+        msg
+    }
+
+    /// more names than an encoder has room for
+    fn v4_unencodable() -> v4::Message {
+        let mut msg = v4_msg(v4::MessageType::Offer);
+        let names = (0..10_000).map(|i| format!("host-{i}.example{i}.").parse().unwrap());
+        msg.opts_mut()
+            .insert(v4::DhcpOption::DomainSearch(names.collect()));
+        msg
+    }
+
+    /// more types than the length of an option can tell
+    fn v6_unencodable() -> v6::Message {
+        let mut msg = v6::Message::new(v6::MessageType::Advertise);
+        let types = vec![v6::Architecture::from(0); 40_000];
+        msg.opts_mut().insert(v6::DhcpOption::ClientArchType(types));
+        msg
+    }
+
+    /// `send_msg` returns no error for these. The reason has to be the one of this
+    /// datagram, not of an earlier system call.
+    #[tokio::test]
+    async fn send_v4_returns_the_error_of_the_system() -> Result<()> {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let no_addr = SocketAddr::new(addr.ip(), 0);
+        let soc = UdpSocket::bind("127.0.0.1:0").await?;
+        let state = unix_udp_sock::UdpState::new();
+        // the last one is more than a UDP datagram can have
+        for (len, addr, expected) in [
+            (300, addr, None),
+            (300, no_addr, Some(libc::EINVAL)),
+            (65_508, addr, Some(libc::EMSGSIZE)),
+            (300, no_addr, Some(libc::EINVAL)),
+            (301, addr, None),
+        ] {
+            let transmit = Transmit::new(addr, bytes::Bytes::from(vec![0; len]));
+            let res = send_v4(&soc, &state, transmit, len).await;
+            assert_eq!(res.err().and_then(|err| err.raw_os_error()), expected);
+        }
+        let mut buf = [0; 1500];
+        for len in [300, 301] {
+            let received = time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
+            assert_eq!(received, len);
+        }
+        Ok(())
+    }
+
+    /// A message from an interface that dora doesn't serve is dropped without a line
+    /// in the log, since anyone there could cause it, and is no longer in flight.
+    #[tokio::test]
+    async fn unserved_interface_is_dropped_quietly() -> Result<()> {
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let (tx, mut seen) = mpsc::channel(1);
+        let mut server = Server::<v4::Message>::new(config, vec![])?;
+        let reply = v4_msg(v4::MessageType::Nak);
+        server.plugin::<TestPlugin<v4::Message>, _>(TestPlugin(reply, End::Reply));
+        server.postresponse::<TestLog, _>(TestLog(tx));
+        let service = server.into_service()?;
+        let request = SerialMsg::from_msg(&v4_msg(v4::MessageType::Request), addr)?;
+        let meta = RecvMeta {
+            addr,
+            ifindex: 1,
+            ..RecvMeta::default()
+        };
+        service.state.inc_live_msgs().await;
+        let inner = RunInner {
+            ctx: MsgContext::new(request, meta, service.state.clone())?,
+            service: service.plugins.clone(),
+            soc: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        };
+        inner.run().await;
+        assert_eq!(service.state.live_msgs(), 0);
+        assert!(client.try_recv_from(&mut [0; 1500]).is_err());
+        assert!(seen.try_recv().is_err());
+        assert_eq!(lines.take(), Vec::<String>::new());
+        Ok(())
+    }
+
+    // No other test of this crate counts these message types as sent.
+    run_test!(
+        only_sent_v4_replies_are_recorded,
+        v4::Message,
+        v4_msg(v4::MessageType::Discover),
+        v4_msg(v4::MessageType::Offer),
+        (v4_unencodable(), "domain encoding error"),
+        "127.0.0.1:0",
+        SENT_TYPE_COUNT.offer,
+        DHCPV4_BYTES_SENT,
+        DHCPV4_REPLY_DURATION.with_label_values(&["offer"])
+    );
+    run_test!(
+        only_sent_v6_replies_are_recorded,
+        v6::Message,
+        v6::Message::new(v6::MessageType::Solicit),
+        v6::Message::new(v6::MessageType::Advertise),
+        (v6_unencodable(), "trying to write more values"),
+        "[::1]:0",
+        V6_SENT_TYPE_COUNT.advertise,
+        DHCPV6_BYTES_SENT,
+        DHCPV6_REPLY_DURATION.with_label_values(&["advertise"])
+    );
 }

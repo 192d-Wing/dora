@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 
 use dhcproto::{
     Decodable, Decoder, Encodable,
+    error::EncodeResult,
     v6::{self, DhcpOption, MessageType, OptionCode, RelayMessage},
 };
 
@@ -99,8 +100,8 @@ pub fn unwrap(bytes: &[u8]) -> Option<(v6::Message, RelayChain)> {
 /// Wrap a server response into a Relay-reply chain matching `chain`, returning
 /// the outermost Relay-reply bytes to send back to the relay agent. Each hop
 /// echoes its link/peer address and Interface-ID (RFC 8415 §19.3).
-pub fn wrap(resp: &v6::Message, chain: &RelayChain) -> Option<Vec<u8>> {
-    let mut inner = resp.to_vec().ok()?;
+pub fn wrap(resp: &v6::Message, chain: &RelayChain) -> EncodeResult<Vec<u8>> {
+    let mut inner = resp.to_vec()?;
     // build from the innermost hop outward
     for hop in chain.0.iter().rev() {
         let mut relay = RelayMessage::new(
@@ -113,9 +114,9 @@ pub fn wrap(resp: &v6::Message, chain: &RelayChain) -> Option<Vec<u8>> {
         if let Some(id) = &hop.interface_id {
             relay.opts_mut().insert(DhcpOption::InterfaceId(id.clone()));
         }
-        inner = relay.to_vec().ok()?;
+        inner = relay.to_vec()?;
     }
-    Some(inner)
+    Ok(inner)
 }
 
 #[cfg(test)]

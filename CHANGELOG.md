@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Requests that fail are logged as "request not answered", with the reason, the message ID
+  and the source address. For each protocol and each of the four reasons (timeout,
+  handling, encoding and sending) there are at most about 10 such lines per 10 seconds.
+  The tenth says that further ones are left out for now, and the next line after that has
+  their number in `left_out`. With the log level `debug`, those left out are logged too.
+- A DHCPv4 DECLINE of an address that the client doesn't hold is no longer logged as a
+  warning, only at the log level `debug`. As before, it changes nothing and gets no answer.
+
+### Fixed
+
+- A request that takes longer than `--timeout` to handle now leaves a line in the log. It
+  used to be dropped silently.
+- A DHCPv4 reply that the system refuses to send is now logged with the reason, for example
+  because it is too large for the link. Most of these errors used to be lost.
+- DHCPv4 and DHCPv6 replies that were prepared but not sent, because handling failed or
+  timed out or the reply could not be encoded or sent, are no longer counted in
+  `sent_type_counts`, `v6_sent_type_counts`, `dhcpv4_bytes_sent`, `dhcpv6_bytes_sent`,
+  `dhpcv4_duration` and `dhcpv6_duration`. If requests fail, these counters are lower than
+  before. The forensic log shows such a request with `resp_type` "none" and without the
+  address, lease and destination of the reply.
+
 ## [0.16.0] - 2026-12-28
 
 This release changes how the DHCPv4 server chooses the network of a request. Read the

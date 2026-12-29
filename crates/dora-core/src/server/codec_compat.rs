@@ -147,24 +147,23 @@ pub(crate) fn append_relay_info(msg: &mut Vec<u8>, info: &[u8]) {
     msg.push(END);
 }
 
-/// Replace the Domain Search List with its encoded form. `None` if it can't be
-/// encoded.
+/// Replace the Domain Search List with its encoded form.
 ///
 /// `usg-dhcproto` compresses the names, which DHCPv6 forbids (RFC 8415 §10).
-pub(crate) fn uncompress_domain_list(msg: &mut v6::Message) -> Option<()> {
+pub(crate) fn uncompress_domain_list(msg: &mut v6::Message) -> EncodeResult<()> {
     for opt in msg.opts_mut().iter_mut() {
         if let v6::DhcpOption::DomainSearchList(names) = opt {
             let mut data = Vec::new();
             let mut encoder = BinEncoder::new(&mut data);
             encoder.set_name_encoding(NameEncoding::Uncompressed);
             for name in names.iter() {
-                name.emit(&mut encoder).ok()?;
+                name.emit(&mut encoder)?;
             }
             let code = v6::OptionCode::DomainSearchList;
             *opt = v6::DhcpOption::Unknown(v6::UnknownOption::new(code, data));
         }
     }
-    Some(())
+    Ok(())
 }
 
 #[cfg(test)]
