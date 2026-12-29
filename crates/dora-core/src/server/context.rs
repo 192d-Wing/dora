@@ -694,12 +694,11 @@ impl MsgContext<v4::Message> {
         Ok(())
     }
 
-    /// records metrics for sent DHCP message, if there is one: not every message gets
-    /// a response
-    pub fn sent_metrics(&self, elapsed: Duration) -> io::Result<()> {
+    /// records metrics for the response, if there is one. Call it only once it was sent.
+    pub fn sent_metrics(&self, elapsed: Duration) {
         let elapsed = elapsed.as_secs_f64();
         let Some(resp) = self.resp_msg() else {
-            return Ok(());
+            return;
         };
         match resp.opts().msg_type() {
             Some(v4::MessageType::Discover) => {
@@ -742,7 +741,6 @@ impl MsgContext<v4::Message> {
                 SENT_TYPE_COUNT.unknown.inc();
             }
         }
-        Ok(())
     }
 
     /// replace `decoded_resp_msg` with a new message type
@@ -1149,12 +1147,11 @@ impl MsgContext<v6::Message> {
         Ok(())
     }
 
-    /// records metrics for sent DHCP message, if there is one: not every message gets
-    /// a response
-    pub fn sent_metrics(&self, elapsed: Duration) -> io::Result<()> {
+    /// records metrics for the response, if there is one. Call it only once it was sent.
+    pub fn sent_metrics(&self, elapsed: Duration) {
         let elapsed = elapsed.as_secs_f64();
         let Some(resp) = self.resp_msg() else {
-            return Ok(());
+            return;
         };
         match resp.msg_type() {
             v6::MessageType::Solicit => V6_SENT_TYPE_COUNT.solicit.inc(),
@@ -1197,7 +1194,6 @@ impl MsgContext<v6::Message> {
                     .observe(elapsed);
             }
         }
-        Ok(())
     }
 }
 
@@ -1764,10 +1760,10 @@ mod tests {
         ctx.update_resp_msg(v4::MessageType::Nak).unwrap();
         // other tests in this process may count as well
         let before = SENT_TYPE_COUNT.nak.get();
-        ctx.sent_metrics(Duration::ZERO)?;
+        ctx.sent_metrics(Duration::ZERO);
         assert!(SENT_TYPE_COUNT.nak.get() > before);
         ctx.resp_msg_take();
-        ctx.sent_metrics(Duration::ZERO)?;
+        ctx.sent_metrics(Duration::ZERO);
 
         let msg = v6::Message::new(v6::MessageType::Renew);
         let mut ctx = MsgContext::<v6::Message>::new(
@@ -1775,10 +1771,10 @@ mod tests {
             RecvMeta::default(),
             Arc::new(State::new(10)),
         )?;
-        ctx.sent_metrics(Duration::ZERO)?;
+        ctx.sent_metrics(Duration::ZERO);
         ctx.set_resp_msg(v6::Message::new(v6::MessageType::Reply));
         let before = V6_SENT_TYPE_COUNT.reply.get();
-        ctx.sent_metrics(Duration::ZERO)?;
+        ctx.sent_metrics(Duration::ZERO);
         assert!(V6_SENT_TYPE_COUNT.reply.get() > before);
         Ok(())
     }

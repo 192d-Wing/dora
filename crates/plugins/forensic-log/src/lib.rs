@@ -74,6 +74,12 @@ fn response_fields(resp: Option<&v4::Message>) -> (String, String, u32) {
     )
 }
 
+/// When the lease in the response ends. A lease that the client wasn't told about,
+/// because the response could not be sent, is not logged.
+fn expires_at(ctx: &MsgContext<v4::Message>) -> Option<&ExpiresAt> {
+    ctx.resp_msg().and_then(|_| ctx.get_local::<ExpiresAt>())
+}
+
 #[async_trait]
 impl PostResponse<v4::Message> for ForensicLog {
     async fn handle(&self, ctx: MsgContext<v4::Message>) {
@@ -134,8 +140,7 @@ impl PostResponse<v4::Message> for ForensicLog {
             .map(|mc| mc.0.join(","))
             .unwrap_or_default();
 
-        let expires_at = ctx
-            .get_local::<ExpiresAt>()
+        let expires_at = expires_at(&ctx)
             .map(|e| {
                 let dt: chrono::DateTime<chrono::Utc> = e.0.into();
                 dt.to_rfc3339()
@@ -349,5 +354,19 @@ mod tests {
         bytes[2] = 255; // hlen
         let msg = v4::Message::decode(&mut v4::Decoder::new(&bytes)).unwrap();
         assert_eq!(chaddr(&msg), "invalid (hlen 255)");
+    }
+
+    /// A lease is logged only with the response that tells the client about it.
+    #[test]
+    fn lease_without_a_response_is_not_logged() {
+        let addr = "192.0.2.1".parse().unwrap();
+        let msg_type = v4::MessageType::Request;
+        let mut ctx =
+            message_type::util::blank_ctx((addr, 67).into(), addr, addr, msg_type).unwrap();
+        ctx.set_local(ExpiresAt(std::time::SystemTime::UNIX_EPOCH));
+        ctx.set_resp_msg(v4::Message::default());
+        assert!(expires_at(&ctx).is_some());
+        ctx.resp_msg_take();
+        assert!(expires_at(&ctx).is_none());
     }
 }
