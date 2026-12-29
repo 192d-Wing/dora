@@ -4,6 +4,7 @@
 //! the handlers/plugins to completion
 use anyhow::{Context, Result};
 use dhcproto::{Decodable, Encodable, Encoder, error::EncodeResult, v4, v6};
+use nix::sys::socket::setsockopt;
 use pnet::datalink::NetworkInterface;
 use tokio::{sync::mpsc, time};
 use tokio_stream::StreamExt;
@@ -26,6 +27,7 @@ mod codec_compat;
 pub mod context;
 mod failure;
 pub mod ioctl;
+mod link;
 pub mod msg;
 pub mod relay;
 pub mod state;
@@ -39,6 +41,7 @@ use crate::{
     server::{
         context::MsgContext,
         failure::{Failure, FailureLog},
+        link::MtuDiscover,
         msg::SerialMsg,
         udp::UdpStream,
     },
@@ -666,6 +669,12 @@ impl Service<v4::Message> {
             unix_udp_sock::UdpSocket::bind(addr).await?
         };
         soc.set_broadcast(true).context("failed to set_broadcast")?;
+        // `UdpSocket` is set up not to send what is larger than the MTU. Have the kernel
+        // send it in fragments. This mode takes the MTU of the interface: the others that
+        // fragment also go by the path MTU, which ICMP messages can lower, and would then
+        // fragment replies that fit the link.
+        setsockopt(&soc, MtuDiscover, &libc::IP_PMTUDISC_OMIT)
+            .context("failed to allow fragments")?;
         Ok(soc)
     }
 }
@@ -1079,11 +1088,15 @@ mod run_tests {
         }
     }
 
+    /// Held by the tests that compare the counters of sent bytes, which all replies share.
+    static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     macro_rules! run_test {
         ($name:ident, $t:ty, $request:expr, $reply:expr, ($unencodable:expr, $cause:literal), $localhost:literal,
          $sent:expr, $bytes:expr, $duration:expr) => {
             #[tokio::test]
             async fn $name() -> Result<()> {
+                let _counters = COUNTERS.lock().await;
                 let (lines, _guard) = Lines::capture();
                 let client = tokio::net::UdpSocket::bind($localhost).await?;
                 let client_addr = client.local_addr()?;
@@ -1095,10 +1108,7 @@ mod run_tests {
                 // nothing can be sent to port 0
                 let mut no_addr = client_addr;
                 no_addr.set_port(0);
-                let lo = pnet::datalink::interfaces()
-                    .into_iter()
-                    .find(|int| int.is_loopback())
-                    .context("no loopback interface")?;
+                let lo = loopback()?;
                 let counts = || ($sent.get(), $duration.get_sample_count(), $bytes.get());
 
                 for (what, reply, end, addr, expected) in [
@@ -1221,6 +1231,33 @@ mod run_tests {
         msg
     }
 
+    /// The socket as the server opens it, on a free port of 127.0.0.1.
+    async fn v4_socket(interfaces: Vec<NetworkInterface>) -> Result<UdpSocket> {
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let service = Server::<v4::Message>::new(config, interfaces)?.into_service()?;
+        service.create_socket().await
+    }
+
+    fn loopback() -> Result<NetworkInterface> {
+        pnet::datalink::interfaces()
+            .into_iter()
+            .find(|int| int.is_loopback())
+            .context("no loopback interface")
+    }
+
+    /// `UdpSocket` sets another mode when it is made, in both ways to make it.
+    #[tokio::test]
+    async fn v4_socket_fragments_and_ignores_the_path_mtu() -> Result<()> {
+        let lo = loopback()?;
+        for interfaces in [vec![], vec![lo.clone()], vec![lo.clone(), lo]] {
+            let count = interfaces.len();
+            let soc = v4_socket(interfaces).await?;
+            let mode = nix::sys::socket::getsockopt(&soc, MtuDiscover)?;
+            assert_eq!(mode, libc::IP_PMTUDISC_OMIT, "{count} interfaces");
+        }
+        Ok(())
+    }
+
     /// `send_msg` returns no error for these. The reason has to be the one of this
     /// datagram, not of an earlier system call.
     #[tokio::test]
@@ -1228,24 +1265,85 @@ mod run_tests {
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let addr = client.local_addr()?;
         let no_addr = SocketAddr::new(addr.ip(), 0);
-        let soc = UdpSocket::bind("127.0.0.1:0").await?;
+        let soc = v4_socket(vec![]).await?;
         let state = unix_udp_sock::UdpState::new();
-        // the last one is more than a UDP datagram can have
+        // a UDP datagram can have 65,507 bytes
         for (len, addr, expected) in [
             (300, addr, None),
             (300, no_addr, Some(libc::EINVAL)),
             (65_508, addr, Some(libc::EMSGSIZE)),
             (300, no_addr, Some(libc::EINVAL)),
-            (301, addr, None),
+            (65_507, addr, None),
         ] {
             let transmit = Transmit::new(addr, bytes::Bytes::from(vec![0; len]));
             let res = send_v4(&soc, &state, transmit, len).await;
             assert_eq!(res.err().and_then(|err| err.raw_os_error()), expected);
         }
-        let mut buf = [0; 1500];
-        for len in [300, 301] {
+        let mut buf = vec![0; 65_536];
+        for len in [300, 65_507] {
             let received = time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await??;
             assert_eq!(received, len);
+        }
+        Ok(())
+    }
+
+    /// Fragments have their limit too: a reply that is larger than any UDP datagram is
+    /// still an error, and not counted.
+    #[tokio::test]
+    async fn reply_above_the_udp_limit_is_logged_and_not_counted() -> Result<()> {
+        let _counters = COUNTERS.lock().await;
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = client.local_addr()?;
+        let lo = loopback()?;
+        let config = Config::try_parse_from(["dora", "--v4-addr", "127.0.0.1:0"])?;
+        let (tx, mut seen) = mpsc::channel(1);
+        let mut reply = v4_msg(v4::MessageType::Offer);
+        let data = vec![7; 70_000];
+        reply
+            .opts_mut()
+            .insert(v4::DhcpOption::Unknown(v4::UnknownOption::new(
+                224.into(),
+                data,
+            )));
+        assert!(encode_v4_response(&reply, None)?.len() > 70_000);
+        let mut server = Server::<v4::Message>::new(config, vec![lo.clone()])?;
+        server.plugin::<TestPlugin<v4::Message>, _>(TestPlugin(reply, End::Reply));
+        server.postresponse::<TestLog, _>(TestLog(tx));
+        let service = server.into_service()?;
+        let request = SerialMsg::from_msg(&v4_msg(v4::MessageType::Discover), addr)?;
+        let meta = RecvMeta {
+            addr,
+            dst_local_ip: Some("127.0.0.1".parse()?),
+            ifindex: lo.index,
+            ..RecvMeta::default()
+        };
+        service.state.inc_live_msgs().await;
+        let inner = RunInner {
+            ctx: MsgContext::new(request, meta, service.state.clone())?,
+            service: service.plugins.clone(),
+            soc: Arc::new(service.create_socket().await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        };
+        let duration = DHCPV4_REPLY_DURATION.with_label_values(&["offer"]);
+        let counts = || {
+            (
+                SENT_TYPE_COUNT.offer.get(),
+                duration.get_sample_count(),
+                DHCPV4_BYTES_SENT.get(),
+            )
+        };
+        let before = counts();
+        lines.take();
+        inner.run().await;
+        assert_eq!(counts(), before);
+        assert_eq!(service.state.live_msgs(), 0);
+        assert_eq!(seen.recv().await, Some((false, None)));
+        assert!(client.try_recv_from(&mut [0; 1500]).is_err());
+        let logged = lines.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        for text in ["ERROR", "failed to send the reply", "Message too long"] {
+            assert!(logged[0].contains(text), "{text}: {logged:?}");
         }
         Ok(())
     }

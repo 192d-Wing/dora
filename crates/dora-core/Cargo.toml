@@ -37,6 +37,7 @@ rand = { workspace = true }
 clap = { workspace = true }
 socket2 = { workspace = true }
 libc = "0.2.190"
+nix = { workspace = true }
 unix-udp-sock = "0.8.0"
 pnet = { workspace = true }
 serde = { workspace = true }

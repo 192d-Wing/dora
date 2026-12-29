@@ -12,12 +12,12 @@ use common::{
     env::{DhcpServerEnv, run_cmd},
     relay::{
         BROADCAST_MAC, GIADDR_1, GIADDR_2, Links, Packet, Port, RelayProcess, SERVER, as_root,
-        eventually, in_netns, mac_in_netns, run_relay,
+        eventually, in_netns, mac_in_netns, run_relay, within_netns,
     },
 };
 use dora_core::dhcproto::{
     Decodable, Decoder, Encodable,
-    v4::{DhcpOption, Message, MessageType as T, OptionCode},
+    v4::{self, DhcpOption, Message, MessageType as T, OptionCode},
 };
 
 const CONFIG: &str = "relay_v4_option82.yaml";
@@ -511,6 +511,75 @@ fn answer_without_room_for_the_option() {
     assert_eq!(port.receive(SHORT, |_| true), None);
     let log = relay.stop();
     assert!(log.contains("dropped=unknown_circuit_id=1\n"), "{log}");
+}
+
+/// An answer that is larger than the MTU of every link: it reaches the relay agent in
+/// fragments, and the client as a broadcast in fragments.
+#[test]
+fn large_answer_through_dora_relay() {
+    if !as_root("large_answer_through_dora_relay") {
+        return;
+    }
+    let links = Links::new();
+    let name = "relay_option82_fragments";
+    let _srv = DhcpServerEnv::start_with_links(true, "relay_v4_server_large.yaml", name, || {
+        links.connect_servers();
+        run_cmd("ip netns exec dora_test ip link set relaysrv mtu 576");
+    });
+    in_netns("ip link set relayc1 mtu 576");
+    let relay = RelayProcess::start("relay_v4_option82_long.yaml", name);
+    let client = Port::open("relaycli1");
+    let upstream = within_netns(|| Port::open("relayup"));
+    let discover = by_broadcast(message(1, T::Discover, |msg| {
+        let codes = [224, 225, 226, 227].map(OptionCode::from);
+        msg.opts_mut()
+            .insert(DhcpOption::ParameterRequestList(codes.to_vec()));
+    }));
+    client.send(&discover);
+
+    let first = upstream
+        .receive(WAIT, |p| p.source == SERVER && p.destination_port == 67)
+        .expect("the server's answer");
+    assert!(first.fragmented);
+    let answer = client
+        .receive(WAIT, |p| p.destination_port == 68)
+        .expect("the answer to the client");
+    assert!(answer.fragmented);
+    assert_eq!(answer.to_mac, BROADCAST_MAC);
+    assert_eq!(answer.destination, Ipv4Addr::BROADCAST);
+    // the packet socket has the fragments one by one
+    let mut payload = answer.payload;
+    while let Some((data, more)) = client.receive_as(SHORT, later_fragment) {
+        payload.extend(data);
+        if !more {
+            break;
+        }
+    }
+    assert!(payload.len() > 576 - 28, "{}", payload.len());
+    let msg = Message::decode(&mut Decoder::new(&payload)).unwrap();
+    assert!(msg.opts().has_msg_type(T::Offer), "{msg}");
+    assert_eq!(msg.opts().get(OptionCode::RelayAgentInformation), None);
+    for (code, len) in [(224, 100), (225, 100), (226, 100), (227, 60)] {
+        let option = v4::UnknownOption::new(code.into(), vec![0x2a; len]);
+        assert_eq!(
+            msg.opts().get(code.into()),
+            Some(&DhcpOption::Unknown(option)),
+            "{code}"
+        );
+    }
+    let log = relay.stop();
+    assert!(log.contains("requests=1 replies=1 send_errors=0"), "{log}");
+}
+
+/// The data of an IPv4 fragment that isn't the first one, and whether more follow.
+fn later_fragment(frame: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let (eth, ip) = frame.split_at_checked(14)?;
+    if eth[12..] != [8, 0] {
+        return None;
+    }
+    let fragment = u16::from_be_bytes([ip[6], ip[7]]);
+    let len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    (fragment & 0x1fff != 0).then(|| (ip[20..len].to_vec(), fragment & 0x2000 != 0))
 }
 
 /// RFC 5107: only what clients send to an address of this host, or by broadcast, is
