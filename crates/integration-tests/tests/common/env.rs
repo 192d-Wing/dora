@@ -39,6 +39,8 @@ pub(crate) struct DhcpServerEnv {
     v4_addrs: Vec<String>,
     /// also start `dora-v6`, on port 547; `dora-embedded` does if the config has `v6`
     v6: bool,
+    /// where the output of `dora-embedded` goes, if not to that of the test
+    log: Option<String>,
     netns: String,
     veth_cli: String,
     // veth_srv: String,
@@ -100,6 +102,18 @@ impl DhcpServerEnv {
         server.serve("dhcpsrv", "192.168.2.1", prepare)
     }
 
+    /// `dora-embedded` on port 67 with its output in a file, for [`log`](Self::log).
+    pub(crate) fn start_logged(config: &str, name: &str, prepare: impl FnOnce()) -> Self {
+        let mut server = Self::with_redb("0.0.0.0:67", config, name, "dora_test", "dhcpcli");
+        server.log = Some(format!("{}/{name}.log", env!("CARGO_TARGET_TMPDIR")));
+        server.serve("dhcpsrv", "192.168.2.1", prepare)
+    }
+
+    /// What a server of [`start_logged`](Self::start_logged) has written.
+    pub(crate) fn log(&self) -> String {
+        std::fs::read_to_string(self.log.as_ref().expect("a log")).unwrap()
+    }
+
     /// The same with a DHCPv6 server on port 547. The config needs `v6`.
     pub(crate) fn start_v6_with_links(
         embedded: bool,
@@ -146,6 +160,7 @@ impl DhcpServerEnv {
             config: config.to_owned(),
             v4_addrs: v4_addrs.iter().map(ToString::to_string).collect(),
             v6: false,
+            log: None,
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
             // veth_srv: veth_srv.to_owned(),
@@ -223,6 +238,7 @@ impl DhcpServerEnv {
             config: config.to_owned(),
             v4_addrs: vec![v4_addr.to_owned()],
             v6: false,
+            log: None,
             netns: netns.to_owned(),
             veth_cli: veth_cli.to_owned(),
         }
@@ -299,7 +315,8 @@ impl DhcpServerEnv {
                 spawn_services(&self.config, &self.netns, &url, &self.v4_addrs, self.v6)
             }
             Backend::Redb { path } => {
-                spawn_embedded(&self.config, &self.netns, path, &self.v4_addrs[0])
+                let log = self.log.as_deref();
+                spawn_embedded(&self.config, &self.netns, path, &self.v4_addrs[0], log)
             }
         }
     }
@@ -514,13 +531,22 @@ fn spawn_services(
 /// Spawn the single `dora-embedded` process (API + v4 + v6 in one) inside the
 /// namespace on the redb file at `path`. The API is unauthenticated so tests
 /// can read `/v1/leases`.
-fn spawn_embedded(config: &str, netns: &str, path: &str, v4_addr: &str) -> Vec<Child> {
+fn spawn_embedded(
+    config: &str,
+    netns: &str,
+    path: &str,
+    v4_addr: &str,
+    log: Option<&str>,
+) -> Vec<Child> {
     let config_path = format!("{}/tests/test_configs/{config}", env!("CARGO_MANIFEST_DIR"));
     let db_url = format!("redb://{path}");
     let bin = bin_path("dora-embedded");
-    let child = netns_command_env(
+    let mut command = netns_command_env(
         netns,
-        &[("DORA_API_ALLOW_UNAUTHENTICATED", "true")],
+        &[
+            ("DORA_API_ALLOW_UNAUTHENTICATED", "true"),
+            ("NO_COLOR", "1"),
+        ],
         &bin,
         &[
             "-d",
@@ -534,9 +560,14 @@ fn spawn_embedded(config: &str, netns: &str, path: &str, v4_addr: &str) -> Vec<C
             "--v4-addr",
             v4_addr,
         ],
-    )
-    .spawn()
-    .unwrap_or_else(|e| panic!("Failed to start {bin}: {e}"));
+    );
+    if let Some(log) = log {
+        let file = std::fs::File::create(log).unwrap();
+        command.stdout(file.try_clone().unwrap()).stderr(file);
+    }
+    let child = command
+        .spawn()
+        .unwrap_or_else(|e| panic!("Failed to start {bin}: {e}"));
     vec![child]
 }
 

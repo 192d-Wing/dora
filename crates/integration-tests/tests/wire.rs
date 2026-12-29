@@ -630,9 +630,8 @@ fn reply_that_fits_is_one_packet() {
     assert!(!at_limit.fragmented);
 }
 
-/// A reply that is a little larger than the MTU has options in `sname` and `file` if the
-/// client asks for an address: it may not be able to receive fragments yet. A client that
-/// has an address gets the reply as it is.
+/// A reply that is a little larger than the MTU has options in `sname` and `file`, because
+/// the client may not be able to receive fragments. That is the same for a renewal.
 #[test]
 fn reply_is_overloaded_to_fit_the_link() {
     if !as_root("reply_is_overloaded_to_fit_the_link") {
@@ -688,8 +687,9 @@ fn reply_is_overloaded_to_fit_the_link() {
     let ack = client.send(&renew, SERVER).expect("an ack");
     assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
     assert_large_options(&ack);
-    assert_eq!(ack.opts().get(OptionCode::OptionOverload), None);
-    assert!(first_frame(&port, renew.xid()).fragmented);
+    let frame = first_frame(&port, renew.xid());
+    assert!(!frame.fragmented);
+    assert_eq!(frame.payload[240..242], [52, 1]);
 }
 
 /// The DHCPNAK to a client with a reservation behind a relay agent that uses the

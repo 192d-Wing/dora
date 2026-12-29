@@ -1,6 +1,7 @@
 //! DHCPv4 replies and the MTU of the link they are sent on.
 use std::{fs, net::IpAddr};
 
+use anyhow::{Context, Result, bail};
 use nix::{getsockopt_impl, setsockopt_impl, sockopt_impl};
 use pnet::datalink::NetworkInterface;
 use unix_udp_sock::Source;
@@ -19,10 +20,12 @@ sockopt_impl!(
     Both,
     libc::IPPROTO_IP,
     libc::IP_MTU_DISCOVER,
+    // the kernel reads and writes an `int` for this option
     libc::c_int
 );
 
-/// The interface that a reply to a message from `arrived` leaves by, if that is certain.
+/// The interface that a reply to a message from `arrived`, which is one of `served`,
+/// leaves by, if that is certain.
 ///
 /// The socket is bound to the interface if the server has only one. With more, a reply
 /// from an address is routed by the kernel: a broadcast leaves by the interface that has
@@ -34,6 +37,7 @@ pub(super) fn reply_interface<'a>(
     source: &Source,
     dst: IpAddr,
 ) -> Option<&'a NetworkInterface> {
+    debug_assert!(served.iter().any(|int| int.index == arrived.index));
     let source = match source {
         _ if served.len() == 1 => return Some(arrived),
         Source::Interface(index) => return (*index == arrived.index).then_some(arrived),
@@ -55,17 +59,20 @@ pub(super) fn reply_interface<'a>(
     (routes.peek().is_some() && routes.all(|int| int.index == arrived.index)).then_some(arrived)
 }
 
-/// The longest DHCPv4 message that is sent over this interface in one packet. `None` if
-/// its MTU can't be read.
-pub(super) fn max_message(iname: &str) -> Option<usize> {
+/// The longest DHCPv4 message that is sent over this interface in one packet.
+pub(super) fn max_message(iname: &str) -> Result<usize> {
     // the name becomes part of a path
     if iname.contains('/') || iname.bytes().all(|byte| byte == b'.') {
-        return None;
+        bail!("not the name of an interface");
     }
+    let path = format!("/sys/class/net/{iname}/mtu");
     // no disk is involved: the kernel makes the content, one number, when it is read
-    let mtu = fs::read_to_string(format!("/sys/class/net/{iname}/mtu")).ok()?;
-    let mtu: usize = mtu.trim().parse().ok()?;
-    Some(mtu.checked_sub(HEADERS)?.min(MAX_PAYLOAD))
+    let mtu = fs::read_to_string(&path).context(path)?;
+    let mtu: usize = mtu.trim().parse().context("not a number")?;
+    let max = mtu
+        .checked_sub(HEADERS)
+        .with_context(|| format!("{mtu} bytes have no room for the headers"))?;
+    Ok(max.min(MAX_PAYLOAD))
 }
 
 #[cfg(test)]
@@ -96,12 +103,12 @@ mod tests {
             "lo/",
             "lo\0",
         ] {
-            assert_eq!(max_message(name), None, "{name:?}");
+            assert!(max_message(name).is_err(), "{name:?}");
         }
         let mtu = fs::read_to_string("/sys/class/net/lo/mtu").unwrap();
         let mtu: usize = mtu.trim().parse().unwrap();
         // 65,536 by default, which is more than an IPv4 packet can have
-        assert_eq!(max_message("lo"), Some((mtu - 28).min(65_507)));
+        assert_eq!(max_message("lo").unwrap(), (mtu - 28).min(65_507));
     }
 
     #[test]

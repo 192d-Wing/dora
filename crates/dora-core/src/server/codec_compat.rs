@@ -147,6 +147,13 @@ pub(crate) fn append_relay_info(msg: &mut Vec<u8>, info: &[u8]) {
     msg.push(END);
 }
 
+/// Whether the encoded message `bytes` was made from `msg` without its Relay Agent
+/// Information option.
+pub(crate) fn lacks_relay_info(msg: &v4::Message, bytes: &[u8]) -> bool {
+    let code = v4::OptionCode::RelayAgentInformation;
+    msg.opts().get(code).is_some() && option_data(bytes, code).is_none()
+}
+
 /// Replace the Domain Search List with its encoded form.
 ///
 /// `usg-dhcproto` compresses the names, which DHCPv6 forbids (RFC 8415 §10).

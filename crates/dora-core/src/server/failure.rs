@@ -49,6 +49,8 @@ pub(crate) struct FailureLog {
     encode: LineLimit,
     send: LineLimit,
     fragments: LineLimit,
+    relay_info: LineLimit,
+    mtu: LineLimit,
 }
 
 impl FailureLog {
@@ -77,19 +79,34 @@ impl FailureLog {
         }
     }
 
-    /// Log, with the same limit, that a reply of `len` bytes was sent in fragments to a
-    /// client that asks for an address.
+    /// Log, with the same limit, that a reply of `len` bytes was sent in fragments.
     pub(crate) fn log_fragments(&self, len: usize, msg_id: usize, src_addr: SocketAddr) {
         let text = format!(
-            "reply of {len} bytes is larger than the MTU and was sent in fragments, which a \
-             client without an address may not receive"
+            "reply of {len} bytes is larger than the MTU and was sent in fragments, which not \
+             every client or relay agent can receive"
         );
-        match self.fragments.next_line(Instant::now()) {
-            Some(Line { left_out, last }) => {
-                warn!(msg_id, %src_addr, left_out, "{text}{}", note(last));
-            }
-            None => debug!(msg_id, %src_addr, "{text}"),
-        }
+        self.fragments.warn(&text, msg_id, src_addr);
+    }
+
+    /// Log, with the same limit, that a reply was sent without option 82.
+    pub(crate) fn log_relay_info_omitted(&self, msg_id: usize, src_addr: SocketAddr) {
+        let text = "relay agent information does not fit; replied without it";
+        self.relay_info.warn(text, msg_id, src_addr);
+    }
+
+    /// Log, with the same limit, that it isn't known whether a reply fits the link.
+    pub(crate) fn log_unknown_mtu(
+        &self,
+        iname: &str,
+        err: &anyhow::Error,
+        msg_id: usize,
+        src_addr: SocketAddr,
+    ) {
+        let text = format!(
+            "can't read the MTU of interface {iname:?}, so the reply may be sent in \
+             fragments: {err:#}"
+        );
+        self.mtu.warn(&text, msg_id, src_addr);
     }
 }
 
@@ -126,6 +143,16 @@ struct Line {
 }
 
 impl LineLimit {
+    /// Log `text` as a warning, or at `debug` level above the limit.
+    fn warn(&self, text: &str, msg_id: usize, src_addr: SocketAddr) {
+        match self.next_line(Instant::now()) {
+            Some(Line { left_out, last }) => {
+                warn!(msg_id, %src_addr, left_out, "{text}{}", note(last));
+            }
+            None => debug!(msg_id, %src_addr, "{text}"),
+        }
+    }
+
     /// The line that may be logged now, if any.
     fn next_line(&self, now: Instant) -> Option<Line> {
         // the counters are valid whatever happened to another holder
@@ -206,15 +233,32 @@ mod tests {
             assert!(logged[0].contains("left_out=0"), "{logged:?}");
         }
 
-        for id in 0..12 {
-            log.log_fragments(2000, id, addr);
+        let err = err();
+        let warnings: [(&dyn Fn(usize), &str); 3] = [
+            (
+                &|id| log.log_fragments(2000, id, addr),
+                "reply of 2000 bytes",
+            ),
+            (
+                &|id| log.log_relay_info_omitted(id, addr),
+                "relay agent information does not fit",
+            ),
+            (
+                &|id| log.log_unknown_mtu("eth7", &err, id, addr),
+                "MTU of interface \"eth7\"",
+            ),
+        ];
+        for (log_it, text) in warnings {
+            for id in 0..12 {
+                log_it(id);
+            }
+            let logged = lines.take();
+            assert_eq!(logged.len(), 10, "{logged:?}");
+            for text in ["WARN", text, "msg_id=9", "leaving out"] {
+                assert!(logged[9].contains(text), "{text}: {logged:?}");
+            }
+            assert!(!logged[8].contains("leaving out"), "{logged:?}");
         }
-        let logged = lines.take();
-        assert_eq!(logged.len(), 10, "{logged:?}");
-        for text in ["WARN", "reply of 2000 bytes", "msg_id=9", "leaving out"] {
-            assert!(logged[9].contains(text), "{text}: {logged:?}");
-        }
-        assert!(!logged[8].contains("leaving out"), "{logged:?}");
 
         // as if the window had passed: the first line has the number of those left out
         log.timeout.0.lock().unwrap().since = None;
