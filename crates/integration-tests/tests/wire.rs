@@ -441,22 +441,33 @@ fn sent_offers(srv: &DhcpServerEnv) -> (f64, f64) {
     )
 }
 
-/// The options of `wire_large.yaml`
-const LARGE_OPTIONS: std::ops::Range<u8> = 224..232;
+/// The options of `wire_large.yaml` and their lengths
+const LARGE_OPTIONS: [(u8, usize); 10] = [
+    (224, 240),
+    (225, 240),
+    (226, 240),
+    (227, 240),
+    (228, 240),
+    (229, 240),
+    (230, 240),
+    (231, 240),
+    (232, 100),
+    (233, 40),
+];
 
 /// A message of the client that asks for all options of `wire_large.yaml`.
 fn large(mac: u8, msg_type: T, edit: impl FnOnce(&mut Message)) -> Message {
     message(mac, Some(msg_type), |msg| {
-        let codes = LARGE_OPTIONS.map(OptionCode::from).collect();
+        let codes = LARGE_OPTIONS.map(|(code, _)| OptionCode::from(code));
         msg.opts_mut()
-            .insert(DhcpOption::ParameterRequestList(codes));
+            .insert(DhcpOption::ParameterRequestList(codes.to_vec()));
         edit(msg);
     })
 }
 
 fn assert_large_options(msg: &Message) {
-    for code in LARGE_OPTIONS {
-        let option = v4::UnknownOption::new(code.into(), vec![code; 240]);
+    for (code, len) in LARGE_OPTIONS {
+        let option = v4::UnknownOption::new(code.into(), vec![code; len]);
         assert_eq!(
             msg.opts().get(code.into()),
             Some(&DhcpOption::Unknown(option)),
@@ -617,6 +628,68 @@ fn reply_that_fits_is_one_packet() {
     assert_eq!(at_limit.payload[8..], frame.payload[8..]);
     assert_eq!(same.len(), bytes.len());
     assert!(!at_limit.fragmented);
+}
+
+/// A reply that is a little larger than the MTU has options in `sname` and `file` if the
+/// client asks for an address: it may not be able to receive fragments yet. A client that
+/// has an address gets the reply as it is.
+#[test]
+fn reply_is_overloaded_to_fit_the_link() {
+    if !as_root("reply_is_overloaded_to_fit_the_link") {
+        return;
+    }
+    let _srv = start_with("wire_large.yaml", true, "wire_large", &["0.0.0.0:67"]);
+    let client = Client::new();
+    let port = Port::open("dhcpcli");
+    let mtu = |mtu| {
+        run_cmd(&format!(
+            "ip netns exec dora_test ip link set dhcpsrv mtu {mtu}"
+        ))
+    };
+    // this end only has to take what the server sends
+    run_cmd("ip link set dhcpcli mtu 9000");
+    mtu(9000);
+    let discover = || {
+        let discover = large(1, T::Discover, |msg| {
+            msg.set_flags(v4::Flags::default().set_broadcast());
+        });
+        let bytes = discover.to_vec().unwrap();
+        client.0.send_to(&bytes, (Ipv4Addr::BROADCAST, 67)).unwrap();
+        let (offer, bytes) = receive(&client.0, discover.xid()).expect("an offer");
+        assert_eq!(offer.yiaddr(), RESERVED);
+        assert_large_options(&offer);
+        (first_frame(&port, discover.xid()), bytes)
+    };
+    let (frame, whole) = discover();
+    assert!(!frame.fragmented);
+    assert_ne!(whole[240], 52);
+
+    // one byte too little, and as much as the two fields can make up for
+    for less in [1, 120] {
+        mtu(whole.len() + 28 - less);
+        let (frame, bytes) = discover();
+        assert!(!frame.fragmented);
+        assert_eq!(frame.payload, bytes);
+        assert!(bytes.len() <= whole.len() - less, "{}", bytes.len());
+        assert_eq!(bytes[240..242], [52, 1]);
+    }
+    // too much for them
+    mtu(whole.len() + 28 - 200);
+    let (frame, bytes) = discover();
+    assert!(frame.fragmented);
+    assert_eq!((bytes.len(), bytes[240]), (whole.len(), whole[240]));
+
+    mtu(whole.len() + 28 - 100);
+    assert!(!discover().0.fragmented);
+    run_cmd(&format!("ip addr add {RESERVED}/32 dev dhcpcli"));
+    let renew = large(1, T::Request, |msg| {
+        msg.set_ciaddr(RESERVED);
+    });
+    let ack = client.send(&renew, SERVER).expect("an ack");
+    assert!(ack.opts().has_msg_type(T::Ack), "{ack}");
+    assert_large_options(&ack);
+    assert_eq!(ack.opts().get(OptionCode::OptionOverload), None);
+    assert!(first_frame(&port, renew.xid()).fragmented);
 }
 
 /// The DHCPNAK to a client with a reservation behind a relay agent that uses the

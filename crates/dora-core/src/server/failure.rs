@@ -1,4 +1,5 @@
-//! Requests that get no reply because something went wrong, and how they are logged.
+//! Requests that get no reply because something went wrong, or one that may not arrive,
+//! and how they are logged.
 use std::{
     fmt,
     net::SocketAddr,
@@ -47,6 +48,7 @@ pub(crate) struct FailureLog {
     handler: LineLimit,
     encode: LineLimit,
     send: LineLimit,
+    fragments: LineLimit,
 }
 
 impl FailureLog {
@@ -64,11 +66,7 @@ impl FailureLog {
             debug!(msg_id, %src_addr, "request not answered: {failure}");
             return;
         };
-        let note = if last {
-            format!("; leaving out further lines of this kind for up to {WINDOW:?}")
-        } else {
-            String::new()
-        };
+        let note = note(last);
         match failure {
             Failure::Timeout(_) | Failure::Handler(_) => {
                 warn!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
@@ -77,6 +75,30 @@ impl FailureLog {
                 error!(msg_id, %src_addr, left_out, "request not answered: {failure}{note}");
             }
         }
+    }
+
+    /// Log, with the same limit, that a reply of `len` bytes was sent in fragments to a
+    /// client that asks for an address.
+    pub(crate) fn log_fragments(&self, len: usize, msg_id: usize, src_addr: SocketAddr) {
+        let text = format!(
+            "reply of {len} bytes is larger than the MTU and was sent in fragments, which a \
+             client without an address may not receive"
+        );
+        match self.fragments.next_line(Instant::now()) {
+            Some(Line { left_out, last }) => {
+                warn!(msg_id, %src_addr, left_out, "{text}{}", note(last));
+            }
+            None => debug!(msg_id, %src_addr, "{text}"),
+        }
+    }
+}
+
+/// What the last line of a kind in a window adds.
+fn note(last: bool) -> String {
+    if last {
+        format!("; leaving out further lines of this kind for up to {WINDOW:?}")
+    } else {
+        String::new()
     }
 }
 
@@ -183,6 +205,16 @@ mod tests {
             assert!(logged[0].contains(level), "{logged:?}");
             assert!(logged[0].contains("left_out=0"), "{logged:?}");
         }
+
+        for id in 0..12 {
+            log.log_fragments(2000, id, addr);
+        }
+        let logged = lines.take();
+        assert_eq!(logged.len(), 10, "{logged:?}");
+        for text in ["WARN", "reply of 2000 bytes", "msg_id=9", "leaving out"] {
+            assert!(logged[9].contains(text), "{text}: {logged:?}");
+        }
+        assert!(!logged[8].contains("leaving out"), "{logged:?}");
 
         // as if the window had passed: the first line has the number of those left out
         log.timeout.0.lock().unwrap().since = None;

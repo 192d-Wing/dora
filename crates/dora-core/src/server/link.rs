@@ -1,5 +1,17 @@
 //! DHCPv4 replies and the MTU of the link they are sent on.
+use std::{fs, net::IpAddr};
+
 use nix::{getsockopt_impl, setsockopt_impl, sockopt_impl};
+use pnet::datalink::NetworkInterface;
+use unix_udp_sock::Source;
+
+/// The headers of IPv4, without options, and of UDP.
+const HEADERS: usize = 20 + 8;
+/// The most that a UDP datagram can have in IPv4, whatever the MTU is.
+const MAX_PAYLOAD: usize = u16::MAX as usize - HEADERS;
+/// The longest DHCP message in an IP datagram of 576 bytes, which every client has to
+/// accept (RFC 2131 §2).
+pub(super) const SMALL: usize = 576 - HEADERS;
 
 sockopt_impl!(
     /// What the kernel does with an IPv4 datagram that is larger than the MTU.
@@ -9,3 +21,128 @@ sockopt_impl!(
     libc::IP_MTU_DISCOVER,
     libc::c_int
 );
+
+/// The interface that a reply to a message from `arrived` leaves by, if that is certain.
+///
+/// The socket is bound to the interface if the server has only one. With more, a reply
+/// from an address is routed by the kernel: a broadcast leaves by the interface that has
+/// this address, anything else by the one with the network of `dst`. So `None` if that
+/// isn't `arrived`, or not it alone. The addresses are those at the start of the server.
+pub(super) fn reply_interface<'a>(
+    served: &[NetworkInterface],
+    arrived: &'a NetworkInterface,
+    source: &Source,
+    dst: IpAddr,
+) -> Option<&'a NetworkInterface> {
+    let source = match source {
+        _ if served.len() == 1 => return Some(arrived),
+        Source::Interface(index) => return (*index == arrived.index).then_some(arrived),
+        Source::Ip(source) => source,
+        Source::InterfaceV6(..) => return None,
+    };
+    let broadcast = matches!(dst, IpAddr::V4(dst) if dst.is_broadcast());
+    let is_route = |int: &&NetworkInterface| {
+        int.ips.iter().any(|net| {
+            if broadcast {
+                net.ip() == *source
+            } else {
+                net.contains(dst)
+            }
+        })
+    };
+    let mut routes = served.iter().filter(is_route).peekable();
+    // an interface is listed twice if one of its addresses has a label
+    (routes.peek().is_some() && routes.all(|int| int.index == arrived.index)).then_some(arrived)
+}
+
+/// The longest DHCPv4 message that is sent over this interface in one packet. `None` if
+/// its MTU can't be read.
+pub(super) fn max_message(iname: &str) -> Option<usize> {
+    // the name becomes part of a path
+    if iname.contains('/') || iname.bytes().all(|byte| byte == b'.') {
+        return None;
+    }
+    // no disk is involved: the kernel makes the content, one number, when it is read
+    let mtu = fs::read_to_string(format!("/sys/class/net/{iname}/mtu")).ok()?;
+    let mtu: usize = mtu.trim().parse().ok()?;
+    Some(mtu.checked_sub(HEADERS)?.min(MAX_PAYLOAD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interface(name: &str, index: u32, ips: &[&str]) -> NetworkInterface {
+        NetworkInterface {
+            name: name.to_owned(),
+            description: String::new(),
+            index,
+            mac: None,
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn link_limit_of_unknown_interface() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "...",
+            "no-such-if",
+            "../net/lo",
+            "/lo",
+            "lo/",
+            "lo\0",
+        ] {
+            assert_eq!(max_message(name), None, "{name:?}");
+        }
+        let mtu = fs::read_to_string("/sys/class/net/lo/mtu").unwrap();
+        let mtu: usize = mtu.trim().parse().unwrap();
+        // 65,536 by default, which is more than an IPv4 packet can have
+        assert_eq!(max_message("lo"), Some((mtu - 28).min(65_507)));
+    }
+
+    #[test]
+    fn interface_that_a_reply_leaves_by() {
+        let a = interface("a", 1, &["192.0.2.1/24", "2001:db8::1/64"]);
+        let label = interface("a:1", 1, &["198.51.100.1/24"]);
+        let b = interface("b", 2, &["203.0.113.1/24"]);
+        // the network of `a` is part of this one
+        let wide = interface("wide", 3, &["192.0.0.1/16"]);
+        // an address of `a` again
+        let twin = interface("twin", 4, &["192.0.2.1/32"]);
+        let all = "255.255.255.255";
+        let own = "192.0.2.1";
+        for (served, source, dst, found) in [
+            (vec![&a, &b], own, all, true),
+            (vec![&a, &b], own, "192.0.2.77", true),
+            (vec![&b, &a, &label], own, "198.51.100.77", true),
+            (vec![&a, &label, &b], "198.51.100.1", all, true),
+            // by another one, or by a route that isn't known here
+            (vec![&a, &b], "203.0.113.1", all, false),
+            (vec![&a, &b], own, "203.0.113.77", false),
+            (vec![&a, &b], own, "10.0.0.1", false),
+            (vec![&a, &b], "10.0.0.1", all, false),
+            // by either
+            (vec![&a, &wide], own, "192.0.2.77", false),
+            (vec![&a, &wide], own, all, true),
+            (vec![&a, &twin], own, all, false),
+            // the socket is bound to it
+            (vec![&a], "10.0.0.1", "10.0.0.2", true),
+        ] {
+            let served: Vec<_> = served.into_iter().cloned().collect();
+            let source = Source::Ip(source.parse().unwrap());
+            let int = reply_interface(&served, &a, &source, dst.parse().unwrap());
+            assert_eq!(int.is_some(), found, "{served:?} {source:?} {dst}");
+            assert!(int.is_none_or(|int| *int == a));
+        }
+        let served = [a.clone(), b];
+        for (index, found) in [(1, true), (2, false)] {
+            let dst = all.parse().unwrap();
+            let int = reply_interface(&served, &a, &Source::Interface(index), dst);
+            assert_eq!(int.is_some(), found);
+        }
+    }
+}
