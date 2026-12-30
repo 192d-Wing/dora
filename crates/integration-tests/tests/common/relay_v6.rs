@@ -41,7 +41,7 @@ use nix::{
 
 use super::{
     env::{run_cmd, run_cmd_ignore_failure},
-    relay::{NETNS, within},
+    relay::{NETNS, Port, within},
 };
 
 pub const ENDS: &str = "dora_relay_ends";
@@ -272,6 +272,70 @@ impl Udp {
             }
         }
         None
+    }
+}
+
+/// An IPv6 packet from UDP port 547, or a fragment of any UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketV6 {
+    /// of the whole packet, with the IPv6 header
+    pub len: usize,
+    pub fragment: Option<Fragment>,
+}
+
+/// What the fragment header says (RFC 8200 §4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fragment {
+    pub id: u32,
+    /// where the data after the header belongs, in bytes
+    pub offset: usize,
+    /// whether it isn't the last one
+    pub more: bool,
+}
+
+impl PacketV6 {
+    fn parse(frame: &[u8]) -> Option<Self> {
+        const UDP: u8 = 17;
+        const FRAGMENT: u8 = 44;
+        let (eth, ip) = frame.split_at_checked(14)?;
+        if eth[12..] != [0x86, 0xdd] || ip.len() < 48 {
+            return None;
+        }
+        let len = 40 + usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+        let next = &ip[40..];
+        let fragment = match ip[6] {
+            UDP if next[..2] == 547_u16.to_be_bytes() => None,
+            FRAGMENT if next[0] == UDP => {
+                let offset = u16::from_be_bytes([next[2], next[3]]);
+                Some(Fragment {
+                    id: u32::from_be_bytes(next[4..8].try_into().unwrap()),
+                    offset: usize::from(offset & !7),
+                    more: offset & 1 == 1,
+                })
+            }
+            _ => return None,
+        };
+        Some(Self { len, fragment })
+    }
+}
+
+/// Sees the packets that arrive at one end of a link, fragments one by one.
+pub struct Wire(Port);
+
+impl Wire {
+    pub fn open(netns: &str, interface: &str) -> Self {
+        Self(within(netns, || Port::open(interface)))
+    }
+
+    /// The next packet, if one comes in time.
+    pub fn next(&self, wait: Duration) -> Option<PacketV6> {
+        self.0.receive_as(wait, PacketV6::parse)
+    }
+
+    /// All that have arrived and weren't returned yet. If a UDP socket behind this
+    /// interface has the datagram, all its packets are here.
+    pub fn arrived(&self) -> Vec<PacketV6> {
+        std::iter::from_fn(|| self.next(Duration::from_millis(50))).collect()
     }
 }
 

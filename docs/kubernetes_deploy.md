@@ -35,6 +35,11 @@ the servers roll out. The DHCP servers sit behind a **Cilium anycast VIP**
     `CiliumBGPAdvertisement` and plugs into that peering — see Step 5)
   - recommended: `loadBalancer.mode=dsr` for the DHCP Services (so replies keep
     the VIP as their source and relays accept them)
+  - for DHCPv6 replies larger than the MTU: Cilium 1.18 or later, with IPv6 fragment
+    tracking on (`enable-ipv6-fragment-tracking`, the default). By their source code,
+    Cilium 1.16 and 1.17 drop every IPv6 fragment that a pod sends, and so does 1.18
+    with the tracking off. dora was not tested with fragments on Cilium. Better keep
+    [replies small](./rfc_compliance.md#dhcpv6-replies-larger-than-the-mtu)
 - An upstream router that will peer BGP with the cluster and accept the VIPs.
 - `helm` v3.10+.
 - The container image `ghcr.io/192d-wing/usg-dora` must be pullable by the nodes
@@ -210,6 +215,9 @@ VIPs as `EXTERNAL-IP`, and the BGP session to your router is `established`.
 
 - Configure your DHCP relays (`ip helper-address` / DHCPv6 relay destination) to
   forward to the v4 and v6 anycast VIPs.
+- In your routers or firewall, let only the relay agents reach UDP port 547 of the v6 VIP,
+  and also the clients if you configure Server Unicast (option 12). Drop packets with false
+  source addresses at the edge of your network.
 - Reach the management API at the site-local VIP on port 3333, e.g.
   `curl --cacert ca.crt https://<api_name>:3333/health`. The OpenAPI docs are at
   `https://<api_name>:3333/docs`.
@@ -316,3 +324,8 @@ kubectl -n dora delete pvc -l app.kubernetes.io/name=usg-dora-db
 
 - **DHCP replies not reaching relays** — enable Cilium DSR
   (`loadBalancer.mode=dsr`) so replies keep the VIP as their source address.
+
+- **Only large DHCPv6 replies don't arrive** — if dora logs "sent in fragments", check the
+  version of Cilium ([Prerequisites](#prerequisites)) and the firewalls on the way. Replies
+  can also be lost
+  [without a line in the log](./rfc_compliance.md#dhcpv6-replies-larger-than-the-mtu).
