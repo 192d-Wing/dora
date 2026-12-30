@@ -396,6 +396,7 @@ See [ddns.md](./ddns.md) for configuration and details.
 | Unicast (§16, §18.4) | ✅ | Solicit, Confirm, Rebind and Information-request sent to a unicast address are dropped. Request, Renew, Release and Decline get UseMulticast, unless option 12 is configured for the link. Relayed messages are exempt |
 | Duplicate Address Detection | ✅ | Neighbor Solicitation (RFC 4861) when a raw socket + interface are available, else ICMPv6 echo; per-network `ping_check`. An address the client already has a lease of is offered without a probe. An address that answers a probe goes on probation for `probation_period` |
 | RelayForw / RelayRepl (§19) | ✅ | `dora-core/server/relay.rs`; nested relays, Interface-ID echo. The innermost link-address that isn't zero selects the network (RFC 6221); stateful messages from a link without one get no answer. The server joins ff02::1:2 and ff05::1:3 |
+| Replies larger than the MTU | 🟡 | Sent in fragments (`create_socket` in `dora-core`), which not every network lets through and not every client can receive. See [DHCPv6 replies larger than the MTU](#dhcpv6-replies-larger-than-the-mtu) |
 | IA_TA (temporary addresses) | ❌ | rarely used; out of scope |
 | Reconfigure | ❌ | requires Reconfigure Key auth; out of scope |
 
@@ -416,6 +417,58 @@ If networks are nested, an address belongs to the one with the longest prefix.
 `interfaces` on a network is for clients directly on that interface. Leave it out
 for networks behind relay agents: it doesn't join relayed links, and direct clients
 could get addresses of that network.
+
+### DHCPv6 replies larger than the MTU
+
+**Keep replies small**, above all for clients behind relay agents. dora leaves no option out
+because of the size, and DHCPv6 can't move options to other fields as DHCPv4 can. So a reply
+that is larger than the MTU goes out in fragments, and those don't arrive everywhere.
+
+| Length of the reply | How it travels |
+| --- | --- |
+| Up to 1232 bytes | In one packet on every link. Needs neither fragments nor ICMPv6 |
+| Up to 1452 bytes | In one packet on links with an MTU of 1500. Can be lost behind a smaller link, see below |
+
+This is the length of the DHCPv6 message that dora sends; the IPv6 and UDP headers take
+another 48 bytes. The Relay-reply around the answer to a relayed client counts too: 38 bytes
+for each relay agent, and 4 bytes more plus its length for an Interface-Id. If a reply is
+larger, configure fewer or shorter options.
+
+| Reply | What dora does |
+| --- | --- |
+| Fits the path MTU, as far as the system knows it | Sends it in one packet |
+| Larger than that | Sends it in fragments of at most 1280 bytes, headers included, and logs a warning |
+| Larger than 65,527 bytes, the most that UDP can carry | Doesn't send it, and logs an error |
+
+The path MTU is that of the interface, or a smaller one that comes from a route, a router
+advertisement or an ICMPv6 message "Packet Too Big". Fragments of 1280 bytes fit every IPv6
+link. The warning and its limit are the same as for
+[DHCPv4](#dhcpv4-replies-larger-than-the-mtu). If the path MTU can't be read, the reply is
+sent all the same, and a warning says so.
+
+**A reply can be lost without a line in the log** if it fits the server's interface but not a
+smaller link further on. With an MTU of 1500 at the server, that concerns 1233 to 1452 bytes.
+IPv6 routers don't fragment. They drop the packet and answer with Packet Too Big, and dora
+sends the next replies of this size to the same address in fragments, with the warning. So
+the client gets its answer when it asks again. Linux forgets the path MTU after 10 minutes by
+default, and then one reply is lost again. If Packet Too Big doesn't arrive, every such reply
+is lost. With an anycast address, it can go to another server. There are two ways to avoid
+this:
+
+- Keep replies within 1232 bytes.
+- On the server, set a route to the relay agent with an MTU of 1280 (`mtu 1280` in
+  `ip -6 route`). Replies above 1232 bytes then go out in fragments from the first one on.
+
+**Firewalls** between dora and its relay agents or clients have to let IPv6 fragments through,
+and Packet Too Big (ICMPv6 type 2) back to dora. For Kubernetes, see the
+[prerequisites](./kubernetes_deploy.md#prerequisites).
+
+**That a reply was sent doesn't mean that it was received**, neither in the log nor in the
+metrics. dora only knows the way to the relay agent, not the one from there to the client.
+Some clients ignore fragments, or have a receive buffer that is too small for a long reply.
+That was read in the source of clients, not tested. The tests of dora use Linux sockets and
+`dora-relay` as receivers, no other DHCP clients or relay agents, and no firewall that drops
+fragments.
 
 ### Known deviations (DHCPv6)
 
@@ -466,6 +519,12 @@ could get addresses of that network.
   anycast address.
 - A Relay-reply goes to the port the relay agent sent from, not always to 547.
 - The source address and interface of replies are left to the routing table.
+- Replies can be larger than the path MTU, which RFC 8085 §3.2 advises against (SHOULD NOT),
+  and larger than the 1500 bytes that every IPv6 node has to be able to put together from
+  fragments (RFC 8200 §5). The configured options that a client asks for belong in the reply
+  (§18.3; for an Advertise that is a MUST, §18.3.9), and DHCPv6 has no way to split a reply or
+  to learn which size a client accepts. See
+  [DHCPv6 replies larger than the MTU](#dhcpv6-replies-larger-than-the-mtu).
 - Neighbor Solicitations have no source link-layer address option, so a slow host
   may not answer in time to be detected. Neighbor Advertisements are accepted
   without checking their hop limit and code (RFC 4861 §7.1.2).

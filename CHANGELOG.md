@@ -39,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Some clients and relay agents can't receive fragments.** Keep replies below the MTU,
     above all for clients behind relay agents. See
     [DHCPv4 replies larger than the MTU](docs/rfc_compliance.md#dhcpv4-replies-larger-than-the-mtu).
+- DHCPv6 replies larger than the MTU are now sent, in fragments of at most 1280 bytes. They
+  used to be dropped on every attempt, so the client got no answer.
+  - dora logs a warning with the length, with the same limit as for DHCPv4. Another one says
+    if dora can't read the MTU of the path.
+  - Replies that fit the server's interface but not a smaller link further on now arrive once
+    the server has learned the MTU of the path. They used to be lost every time. The first one
+    still is, without a line in the log.
+  - If a route or the interface has a smaller MTU for IPv6 than the device, replies above it
+    are now sent in fragments. They used to be sent in one packet.
+  - **Some networks and clients drop fragments**, among them, by its source code, Cilium
+    1.16 and 1.17. Keep replies within 1452 bytes at an MTU of 1500, or better within 1232. See
+    [DHCPv6 replies larger than the MTU](docs/rfc_compliance.md#dhcpv6-replies-larger-than-the-mtu).
 - A request that takes longer than `--timeout` to handle now leaves a line in the log. It
   used to be dropped silently.
 - A DHCPv4 reply that the system refuses to send is now logged with the reason, for example
