@@ -141,7 +141,7 @@ pub(super) fn max_message_v6(dst: SocketAddr, device: Option<&str>) -> Result<us
         soc.bind_device(Some(device.as_bytes()))
             .context("can't bind to the interface")?;
     }
-    // for UDP this looks up the route and sends nothing
+    // for UDP this looks up the route: it sends nothing and waits for nobody
     soc.connect(&dst.into()).context("can't find a route")?;
     let mtu = getsockopt(&soc, MtuV6).context("can't get the path MTU")?;
     usize::try_from(mtu)

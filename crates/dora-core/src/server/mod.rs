@@ -591,7 +591,8 @@ impl RunInner<v6::Message> {
     /// Log if a reply of `len` bytes was sent in fragments, or if that isn't known.
     ///
     /// DHCPv6 has no way to make a reply smaller: options can't be moved to other fields,
-    /// and those that the client asked for have to be in it (RFC 8415 §18.3.9).
+    /// and those that the client asked for, if configured, belong in it (RFC 8415 §18.3, and
+    /// §18.3.9 for an Advertise).
     fn log_size(&self, limit: Option<Result<usize>>, len: usize, dst_addr: SocketAddr) {
         let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
         let failures = &self.service.failures;
@@ -839,13 +840,14 @@ impl Service<v6::Message> {
         let soc = unix_udp_sock::UdpSocket::from_std(socket.into())?;
         // `UdpSocket` is set up not to send what is larger than the MTU, so this has to come
         // after it is made. Have the kernel send it in fragments. Unlike in DHCPv4, the path
-        // MTU counts: routers don't fragment IPv6 packets (RFC 8200 §5), so on a path with a
+        // MTU counts: routers don't fragment IPv6 packets (RFC 8200 §4.5), so on a path with a
         // smaller MTU a larger packet would be lost each time.
         setsockopt(&soc, MtuDiscoverV6, &libc::IPV6_PMTUDISC_WANT)
             .context("failed to allow fragments")?;
-        // Fragments of this size pass every link. They arrive the first time, and also if
-        // Packet Too Big messages don't get here: with an anycast address they can go to
-        // another server (RFC 8900 §3.8.3). What fits the path is still sent in one packet.
+        // Fragments of this size fit every link, so none is lost for its size, the first time
+        // included, and also if Packet Too Big messages don't get here: with an anycast
+        // address they can go to another server (RFC 8900 §3.8.3). A firewall or a container
+        // network can still drop fragments. What fits the path is still sent in one packet.
         setsockopt(&soc, MtuV6, &link::MIN_MTU_V6)
             .context("failed to limit the size of fragments")?;
         Ok(soc)
