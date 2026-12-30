@@ -94,18 +94,17 @@ impl FailureLog {
         self.relay_info.warn(text, msg_id, src_addr);
     }
 
-    /// Log, with the same limit, that it isn't known whether a reply fits the link.
+    /// Log, with the same limit, that it isn't known whether a reply fits in one packet.
+    /// `what` says whose MTU can't be read.
     pub(crate) fn log_unknown_mtu(
         &self,
-        iname: &str,
+        what: fmt::Arguments<'_>,
         err: &anyhow::Error,
         msg_id: usize,
         src_addr: SocketAddr,
     ) {
-        let text = format!(
-            "can't read the MTU of interface {iname:?}, so the reply may be sent in \
-             fragments: {err:#}"
-        );
+        let text =
+            format!("can't read the MTU of {what}, so the reply may be sent in fragments: {err:#}");
         self.mtu.warn(&text, msg_id, src_addr);
     }
 }
@@ -234,7 +233,8 @@ mod tests {
         }
 
         let err = err();
-        let warnings: [(&dyn Fn(usize), &str); 3] = [
+        let path = "[2001:db8::7]:547";
+        let warnings: [(&dyn Fn(usize), &str); 4] = [
             (
                 &|id| log.log_fragments(2000, id, addr),
                 "reply of 2000 bytes",
@@ -244,11 +244,19 @@ mod tests {
                 "relay agent information does not fit",
             ),
             (
-                &|id| log.log_unknown_mtu("eth7", &err, id, addr),
-                "MTU of interface \"eth7\"",
+                &|id| log.log_unknown_mtu(format_args!("interface {:?}", "eth7"), &err, id, addr),
+                "can't read the MTU of interface \"eth7\", so the reply may be sent in \
+                 fragments: cause",
+            ),
+            (
+                &|id| log.log_unknown_mtu(format_args!("the path to {path}"), &err, id, addr),
+                "can't read the MTU of the path to [2001:db8::7]:547, so the reply may be sent \
+                 in fragments: cause",
             ),
         ];
         for (log_it, text) in warnings {
+            // as if the window had passed, for the kinds that were used before
+            log.mtu.0.lock().unwrap().since = None;
             for id in 0..12 {
                 log_it(id);
             }

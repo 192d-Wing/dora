@@ -1,9 +1,14 @@
-//! DHCPv4 replies and the MTU of the link they are sent on.
-use std::{fs, net::IpAddr};
+//! Replies and the MTU: for DHCPv4 that of the link they are sent on, for DHCPv6 that of
+//! the path to the receiver.
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+};
 
 use anyhow::{Context, Result, bail};
-use nix::{getsockopt_impl, setsockopt_impl, sockopt_impl};
+use nix::{getsockopt_impl, setsockopt_impl, sockopt_impl, sys::socket::getsockopt};
 use pnet::datalink::NetworkInterface;
+use socket2::{Domain, Socket, Type};
 use unix_udp_sock::Source;
 
 /// The headers of IPv4, without options, and of UDP.
@@ -14,6 +19,13 @@ const MAX_PAYLOAD: usize = u16::MAX as usize - HEADERS;
 /// accept (RFC 2131 §2).
 pub(super) const SMALL: usize = 576 - HEADERS;
 
+/// The headers of IPv6, without extension headers, and of UDP.
+const HEADERS_V6: usize = 40 + 8;
+/// Every link has at least this MTU in IPv6 (RFC 8200 §5).
+pub(super) const MIN_MTU_V6: libc::c_int = 1280;
+/// The longest DHCPv6 message that fits [`MIN_MTU_V6`], and so in one packet everywhere.
+pub(super) const SMALL_V6: usize = 1280 - HEADERS_V6;
+
 sockopt_impl!(
     /// What the kernel does with an IPv4 datagram that is larger than the MTU.
     MtuDiscover,
@@ -21,6 +33,27 @@ sockopt_impl!(
     libc::IPPROTO_IP,
     libc::IP_MTU_DISCOVER,
     // the kernel reads and writes an `int` for this option
+    libc::c_int
+);
+
+sockopt_impl!(
+    /// What the kernel does with an IPv6 datagram that is larger than the MTU.
+    MtuDiscoverV6,
+    Both,
+    libc::IPPROTO_IPV6,
+    libc::IPV6_MTU_DISCOVER,
+    // an `int`, as above
+    libc::c_int
+);
+
+sockopt_impl!(
+    /// Two things: what is set is the largest size of a fragment. What is read is the path
+    /// MTU to the address that the socket is connected to.
+    MtuV6,
+    Both,
+    libc::IPPROTO_IPV6,
+    libc::IPV6_MTU,
+    // an `int`, as above
     libc::c_int
 );
 
@@ -94,6 +127,29 @@ pub(super) fn max_message(iname: &str) -> Result<usize> {
     Ok(max.min(MAX_PAYLOAD))
 }
 
+/// The longest DHCPv6 message that is sent to `dst` in one packet, as far as the kernel
+/// knows the path now. `device` is the interface that the server's socket is bound to, if
+/// it is.
+///
+/// The kernel is asked, because the MTU of an interface isn't enough: a route, a router
+/// advertisement or a Packet Too Big message (RFC 8201 §4) can set a smaller one.
+pub(super) fn max_message_v6(dst: SocketAddr, device: Option<&str>) -> Result<usize> {
+    // only a connected socket has a path MTU, and the server's has to stay unconnected
+    let soc = Socket::new(Domain::IPV6, Type::DGRAM, None).context("can't open a socket")?;
+    if let Some(device) = device {
+        // otherwise this could take another route than the reply
+        soc.bind_device(Some(device.as_bytes()))
+            .context("can't bind to the interface")?;
+    }
+    // for UDP this looks up the route and sends nothing
+    soc.connect(&dst.into()).context("can't find a route")?;
+    let mtu = getsockopt(&soc, MtuV6).context("can't get the path MTU")?;
+    usize::try_from(mtu)
+        .ok()
+        .and_then(|mtu| mtu.checked_sub(HEADERS_V6))
+        .with_context(|| format!("{mtu} bytes have no room for the headers"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +184,28 @@ mod tests {
         let mtu: usize = mtu.trim().parse().unwrap();
         // 65,536 by default, which is more than an IPv4 packet can have
         assert_eq!(max_message("lo").unwrap(), (mtu - 28).min(65_507));
+    }
+
+    #[test]
+    fn path_limit_of_v6_destinations() {
+        assert_eq!(usize::try_from(MIN_MTU_V6).unwrap(), SMALL_V6 + 48);
+
+        let mtu = fs::read_to_string("/sys/class/net/lo/mtu").unwrap();
+        let mtu: usize = mtu.trim().parse().unwrap();
+        let local = "[::1]:546".parse().unwrap();
+        for device in [None, Some("lo")] {
+            assert_eq!(max_message_v6(local, device).unwrap(), mtu - 48);
+        }
+
+        // nothing outside this host is reached by `lo`
+        let remote = "[2001:db8::1]:546".parse().unwrap();
+        for (dst, device, text) in [
+            (remote, Some("lo"), "can't find a route"),
+            (local, Some("no-such-if"), "can't bind to the interface"),
+        ] {
+            let err = max_message_v6(dst, device).unwrap_err();
+            assert_eq!(err.to_string(), text);
+        }
     }
 
     #[test]

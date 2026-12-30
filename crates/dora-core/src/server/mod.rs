@@ -42,7 +42,7 @@ use crate::{
     server::{
         context::MsgContext,
         failure::{Failure, FailureLog},
-        link::MtuDiscover,
+        link::{MtuDiscover, MtuDiscoverV6, MtuV6},
         msg::SerialMsg,
         udp::UdpStream,
     },
@@ -429,7 +429,8 @@ impl RunInner<v4::Message> {
             .inspect_err(|err| {
                 let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
                 let failures = &self.service.failures;
-                failures.log_unknown_mtu(&interface.name, err, id, src_addr);
+                let what = format_args!("interface {:?}", interface.name);
+                failures.log_unknown_mtu(what, err, id, src_addr);
             })
             .ok()
     }
@@ -573,6 +574,37 @@ impl RunInner<v6::Message> {
         service.run_post_response_handler(self.ctx).await;
     }
 
+    /// The longest reply that goes to `dst_addr` in one packet, or why that isn't known.
+    /// `None` if `len` is so small that it doesn't matter.
+    fn path_limit(&self, dst_addr: SocketAddr, len: usize) -> Option<Result<usize>> {
+        if len <= link::SMALL_V6 {
+            return None;
+        }
+        // the socket is bound to the interface if there is only one
+        let device = match &self.service.interfaces[..] {
+            [only] => Some(only.name.as_str()),
+            _ => None,
+        };
+        Some(link::max_message_v6(dst_addr, device))
+    }
+
+    /// Log if a reply of `len` bytes was sent in fragments, or if that isn't known.
+    ///
+    /// DHCPv6 has no way to make a reply smaller: options can't be moved to other fields,
+    /// and those that the client asked for have to be in it (RFC 8415 §18.3.9).
+    fn log_size(&self, limit: Option<Result<usize>>, len: usize, dst_addr: SocketAddr) {
+        let (id, src_addr) = (self.ctx.id(), self.ctx.src_addr());
+        let failures = &self.service.failures;
+        match limit {
+            Some(Ok(limit)) if len > limit => failures.log_fragments(len, id, src_addr),
+            Some(Err(err)) => {
+                let what = format_args!("the path to {dst_addr}");
+                failures.log_unknown_mtu(what, &err, id, src_addr);
+            }
+            None | Some(Ok(_)) => {}
+        }
+    }
+
     /// Send the response, if there is one. Returns whether it was sent.
     async fn respond(&mut self, iname: &str) -> Result<bool, Failure> {
         // client-facing destination (unicast to src by default); a relayed
@@ -596,11 +628,14 @@ impl RunInner<v6::Message> {
             %resp,
             "message created"
         );
+        // before sending: a Packet Too Big message about this reply can change it
+        let limit = self.path_limit(dst_addr, body.len());
         self.soc
             .send_to(&body, dst_addr)
             .await
             .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
         metrics::DHCPV6_BYTES_SENT.inc_by(body.len() as u64);
+        self.log_size(limit, body.len(), dst_addr);
         self.ctx.set_dst_addr(dst_addr);
         Ok(true)
     }
@@ -801,9 +836,19 @@ impl Service<v6::Message> {
                 .bind_device(Some(interfaces.first().unwrap().name.as_bytes()))
                 .context("failed to find interface")?;
         }
-        Ok(unix_udp_sock::UdpSocket::from_std(unsafe {
-            std::net::UdpSocket::from_raw_fd(socket.into_raw_fd())
-        })?)
+        let soc = unix_udp_sock::UdpSocket::from_std(socket.into())?;
+        // `UdpSocket` is set up not to send what is larger than the MTU, so this has to come
+        // after it is made. Have the kernel send it in fragments. Unlike in DHCPv4, the path
+        // MTU counts: routers don't fragment IPv6 packets (RFC 8200 §5), so on a path with a
+        // smaller MTU a larger packet would be lost each time.
+        setsockopt(&soc, MtuDiscoverV6, &libc::IPV6_PMTUDISC_WANT)
+            .context("failed to allow fragments")?;
+        // Fragments of this size pass every link. They arrive the first time, and also if
+        // Packet Too Big messages don't get here: with an anycast address they can go to
+        // another server (RFC 8900 §3.8.3). What fits the path is still sent in one packet.
+        setsockopt(&soc, MtuV6, &link::MIN_MTU_V6)
+            .context("failed to limit the size of fragments")?;
+        Ok(soc)
     }
 }
 
@@ -1707,6 +1752,152 @@ mod run_tests {
         assert!(client.try_recv_from(&mut [0; 1500]).is_err());
         assert!(seen.try_recv().is_err());
         assert_eq!(lines.take(), Vec::<String>::new());
+        Ok(())
+    }
+
+    /// `UdpSocket` sets another mode when it is made. Without an interface, the socket is
+    /// made as with several.
+    #[tokio::test]
+    async fn v6_socket_mode() -> Result<()> {
+        for interfaces in [vec![], vec![loopback()?]] {
+            let count = interfaces.len();
+            let config = Config::try_parse_from(["dora", "--v6-addr", "[::1]:0"])?;
+            let service = Server::<v6::Message>::new(config, interfaces)?.into_service()?;
+            let soc = service.create_socket().await?;
+            let mode = nix::sys::socket::getsockopt(&soc, MtuDiscoverV6)?;
+            assert_eq!(mode, libc::IPV6_PMTUDISC_WANT, "{count} interfaces");
+        }
+        Ok(())
+    }
+
+    /// A reply that has `len` bytes when it is encoded.
+    fn v6_reply(len: usize) -> v6::Message {
+        let mut msg = v6::Message::new(v6::MessageType::Reply);
+        // the headers of the message and of the option have 4 bytes each
+        let data = v6::UnknownOption::new(65_000.into(), vec![7; len - 8]);
+        msg.opts_mut().insert(v6::DhcpOption::Unknown(data));
+        msg
+    }
+
+    /// Answer a request with `reply`, on a socket as the server opens it for `lo`. The rest
+    /// of the server has the interface `served`. Checks that the reply arrives whole and is
+    /// counted once, or neither. Returns whether it arrived, and what was logged.
+    async fn v6_send(reply: v6::Message, served: NetworkInterface) -> Result<(bool, Vec<String>)> {
+        let _counters = COUNTERS.lock().await;
+        let (lines, _guard) = Lines::capture();
+        let client = tokio::net::UdpSocket::bind("[::1]:0").await?;
+        let addr = client.local_addr()?;
+        let bytes = encode_v6_response(&reply, None)?;
+        let config = || Config::try_parse_from(["dora", "--v6-addr", "[::1]:0"]);
+        let opener = Server::<v6::Message>::new(config()?, vec![loopback()?])?.into_service()?;
+        let (tx, mut seen) = mpsc::channel(1);
+        let ifindex = served.index;
+        let mut server = Server::<v6::Message>::new(config()?, vec![served])?;
+        server.plugin::<TestPlugin<v6::Message>, _>(TestPlugin(reply, End::Reply));
+        server.postresponse::<TestLog, _>(TestLog(tx));
+        let service = server.into_service()?;
+        let meta = RecvMeta {
+            addr,
+            ifindex,
+            ..RecvMeta::default()
+        };
+        let request = v6::Message::new(v6::MessageType::Request);
+        service.state.inc_live_msgs().await;
+        let inner = RunInner {
+            ctx: MsgContext::new(
+                SerialMsg::from_msg(&request, addr)?,
+                meta,
+                service.state.clone(),
+            )?,
+            service: service.plugins.clone(),
+            soc: Arc::new(opener.create_socket().await?),
+            udpstate: Arc::new(unix_udp_sock::UdpState::new()),
+        };
+        let duration = DHCPV6_REPLY_DURATION.with_label_values(&["reply"]);
+        let counts = || {
+            (
+                V6_SENT_TYPE_COUNT.reply.get(),
+                duration.get_sample_count(),
+                DHCPV6_BYTES_SENT.get(),
+            )
+        };
+        lines.take();
+        let before = counts();
+        inner.run().await;
+        let after = counts();
+        let logged = lines.take();
+
+        // one byte more than the largest datagram
+        let mut buf = vec![0; 65_528];
+        let wait = Duration::from_millis(500);
+        let arrived = match time::timeout(wait, client.recv(&mut buf)).await {
+            Ok(len) => {
+                assert!(buf[..len?] == bytes, "another reply arrived");
+                let sent = (before.0 + 1, before.1 + 1, before.2 + bytes.len() as u64);
+                assert_eq!(after, sent);
+                assert_eq!(seen.recv().await, Some((true, Some(addr))));
+                true
+            }
+            Err(_) => {
+                assert_eq!(after, before);
+                assert_eq!(seen.recv().await, Some((false, None)));
+                false
+            }
+        };
+        assert_eq!(service.state.live_msgs(), 0);
+        Ok((arrived, logged))
+    }
+
+    /// What fits is sent without a line. What doesn't arrives too, up to the largest
+    /// datagram there is, and a line says that it was sent in fragments.
+    #[tokio::test]
+    async fn v6_replies_above_the_mtu_are_sent() -> Result<()> {
+        let lo = loopback()?;
+        // 65,536 by default
+        let mtu = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", lo.name))?;
+        let limit = mtu.trim().parse::<usize>()? - 48;
+        for (len, in_fragments) in [(limit, false), (limit + 1, true), (65_527, true)] {
+            let (arrived, logged) = v6_send(v6_reply(len), lo.clone()).await?;
+            assert!(arrived, "{len}: {logged:?}");
+            assert_eq!(logged.len(), usize::from(in_fragments), "{len}: {logged:?}");
+            let size = format!("reply of {len} bytes is larger than the MTU");
+            for text in ["WARN", &size, "sent in fragments"] {
+                assert!(logged.iter().all(|line| line.contains(text)), "{logged:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Fragments have their limit too: a UDP datagram can have 65,527 bytes in IPv6.
+    #[tokio::test]
+    async fn v6_reply_above_the_udp_limit() -> Result<()> {
+        let (arrived, logged) = v6_send(v6_reply(65_528), loopback()?).await?;
+        assert!(!arrived);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        for text in ["ERROR", "failed to send the reply", "Message too long"] {
+            assert!(logged[0].contains(text), "{text}: {logged:?}");
+        }
+        Ok(())
+    }
+
+    /// The path MTU is for the log only: a reply is sent without it too. For small ones it
+    /// isn't read.
+    #[tokio::test]
+    async fn v6_reply_is_sent_if_the_path_mtu_is_unknown() -> Result<()> {
+        let mut gone = loopback()?;
+        gone.name = "no-such-if".to_owned();
+        for (len, lines) in [(1232, 0), (1233, 1)] {
+            let (arrived, logged) = v6_send(v6_reply(len), gone.clone()).await?;
+            assert!(arrived, "{len}: {logged:?}");
+            assert_eq!(logged.len(), lines, "{len}: {logged:?}");
+            for text in [
+                "WARN",
+                "can't read the MTU of the path to [::1]:",
+                "can't bind to the interface: No such device",
+            ] {
+                assert!(logged.iter().all(|line| line.contains(text)), "{logged:?}");
+            }
+        }
         Ok(())
     }
 

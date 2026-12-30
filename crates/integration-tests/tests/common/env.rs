@@ -115,6 +115,15 @@ impl DhcpServerEnv {
     }
 
     /// The same with a DHCPv6 server on port 547. The config needs `v6`.
+    pub(crate) fn start_v6_logged(config: &str, name: &str, prepare: impl FnOnce()) -> Self {
+        let mut server = Self::with_redb("0.0.0.0:67", config, name, "dora_test", "dhcpcli");
+        server.log = Some(format!("{}/{name}.log", env!("CARGO_TARGET_TMPDIR")));
+        server.v6 = true;
+        server.serve("dhcpsrv", "192.168.2.1", prepare)
+    }
+
+    /// The servers of [`start_with_links`](Self::start_with_links) with a DHCPv6 server on
+    /// port 547. The config needs `v6`.
     pub(crate) fn start_v6_with_links(
         embedded: bool,
         config: &str,
