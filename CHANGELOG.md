@@ -51,6 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Some networks and clients drop fragments**, among them, by its source code, Cilium
     1.16 and 1.17. Keep replies within 1452 bytes at an MTU of 1500, or better within 1232. See
     [DHCPv6 replies larger than the MTU](docs/rfc_compliance.md#dhcpv6-replies-larger-than-the-mtu).
+- Relay agents and clients that are down hold up the replies to others much less.
+  - dora asks for a larger send buffer, 1 MiB each for DHCPv4 and DHCPv6.
+  - A reply waits at most 100 ms for room in it. After that, dora gives it up and logs
+    "request not answered" with "no room in the send buffer". This can also happen to replies
+    to others while the buffer is full. The client asks again, but a DHCPv4 client that renews
+    does so only after a minute or more.
+  - **Check `net.core.wmem_max` of the host.** If it is below 1048576, dora logs a warning at
+    the start, and replies are more likely to be lost while relay agents are down. See
+    [Replies that wait to be sent](docs/architecture.md#replies-that-wait-to-be-sent).
 - A request that takes longer than `--timeout` to handle now leaves a line in the log. It
   used to be dropped silently.
 - A DHCPv4 reply that the system refuses to send is now logged with the reason, for example

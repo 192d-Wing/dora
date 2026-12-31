@@ -31,6 +31,7 @@ pub mod ioctl;
 mod link;
 pub mod msg;
 pub mod relay;
+mod send;
 pub mod state;
 pub mod typemap;
 pub(crate) mod udp;
@@ -484,7 +485,7 @@ impl RunInner<v4::Message> {
             len,
             %resp,
         );
-        send_v4(&self.soc, &self.udpstate, transmit, len)
+        send::within_limit(send_v4(&self.soc, &self.udpstate, transmit, len))
             .await
             .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
         self.record_sent(len, in_fragments, lacks_relay_info);
@@ -631,8 +632,7 @@ impl RunInner<v6::Message> {
         );
         // before sending: a Packet Too Big message about this reply can change it
         let limit = self.path_limit(dst_addr, body.len());
-        self.soc
-            .send_to(&body, dst_addr)
+        send::within_limit(self.soc.send_to(&body, dst_addr))
             .await
             .map_err(|err| Failure::Send(anyhow::Error::new(err).context(dst_addr)))?;
         metrics::DHCPV6_BYTES_SENT.inc_by(body.len() as u64);
@@ -790,6 +790,7 @@ impl Service<v4::Message> {
         // fragment replies that fit the link.
         setsockopt(&soc, MtuDiscover, &libc::IP_PMTUDISC_OMIT)
             .context("failed to allow fragments")?;
+        send::enlarge_buffer(&soc)?;
         Ok(soc)
     }
 }
@@ -850,6 +851,7 @@ impl Service<v6::Message> {
         // network can still drop fragments. What fits the path is still sent in one packet.
         setsockopt(&soc, MtuV6, &link::MIN_MTU_V6)
             .context("failed to limit the size of fragments")?;
+        send::enlarge_buffer(&soc)?;
         Ok(soc)
     }
 }
@@ -1238,6 +1240,7 @@ mod encode_tests {
 mod run_tests {
     use super::*;
     use crate::{config::cli::Parser, metrics::*};
+    use nix::{setsockopt_impl, sockopt_impl};
     use std::sync::Mutex;
     use unix_udp_sock::RecvMeta;
 
@@ -1308,6 +1311,25 @@ mod run_tests {
         }
     }
 
+    sockopt_impl!(
+        /// Data is kept in the send buffer until this is switched off.
+        Cork,
+        SetOnly,
+        libc::IPPROTO_UDP,
+        libc::UDP_CORK,
+        bool
+    );
+
+    /// A socket whose send buffer stays full: what is in it is never sent.
+    fn full_socket(to: SocketAddr) -> Result<UdpSocket> {
+        let soc = std::net::UdpSocket::bind((to.ip(), 0))?;
+        // the kernel makes it 4608, and takes the socket for writable below half of that
+        socket2::SockRef::from(&soc).set_send_buffer_size(1)?;
+        setsockopt(&soc, Cork, &true)?;
+        soc.send_to(&[0; 4000], to)?;
+        Ok(UdpSocket::from_std(soc)?)
+    }
+
     /// Held by the tests that compare the counters of sent bytes, which all replies share.
     static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1362,6 +1384,13 @@ mod run_tests {
                         no_addr,
                         Some(("ERROR", "Invalid argument")),
                     ),
+                    (
+                        "no room",
+                        $reply,
+                        End::Reply,
+                        client_addr,
+                        Some(("ERROR", "no room in the send buffer within 100ms")),
+                    ),
                 ] {
                     // the plugins get 0 s, and are polled once even then
                     let config = Config::try_parse_from([
@@ -1385,17 +1414,21 @@ mod run_tests {
                         ..RecvMeta::default()
                     };
                     let request = SerialMsg::from_msg(&$request, addr)?;
+                    let soc = match what {
+                        "no room" => full_socket(addr)?,
+                        _ => UdpSocket::bind($localhost).await?,
+                    };
                     service.state.inc_live_msgs().await;
                     let inner = RunInner {
                         ctx: MsgContext::<$t>::new(request, meta, service.state.clone())?,
                         service: service.plugins.clone(),
-                        soc: Arc::new(UdpSocket::bind($localhost).await?),
+                        soc: Arc::new(soc),
                         udpstate: Arc::new(unix_udp_sock::UdpState::new()),
                     };
 
                     lines.take();
                     let before = counts();
-                    inner.run().await;
+                    time::timeout(Duration::from_secs(5), inner.run()).await?;
                     let after = counts();
                     let logged = lines.take();
 
@@ -1768,6 +1801,32 @@ mod run_tests {
             let soc = service.create_socket().await?;
             let mode = nix::sys::socket::getsockopt(&soc, MtuDiscoverV6)?;
             assert_eq!(mode, libc::IPV6_PMTUDISC_WANT, "{count} interfaces");
+        }
+        Ok(())
+    }
+
+    /// The kernel can grant less than it is asked for, up to twice `wmem_max`. In DHCPv4 the
+    /// socket is made in another way if there is exactly one interface.
+    #[tokio::test]
+    async fn sockets_have_a_large_send_buffer() -> Result<()> {
+        let max = std::fs::read_to_string("/proc/sys/net/core/wmem_max")?;
+        let expected = (2 * max.trim().parse::<usize>()?).min(2 << 20);
+        let lo = loopback()?;
+        for interfaces in [vec![], vec![lo.clone()], vec![lo.clone(), lo]] {
+            let count = interfaces.len();
+            let v4 = v4_socket(interfaces.clone()).await?;
+            let size = socket2::SockRef::from(&v4).send_buffer_size()?;
+            assert!(size >= expected, "DHCPv4, {count} interfaces: {size}");
+
+            // joining a group twice on one interface is an error
+            if count == 2 {
+                continue;
+            }
+            let config = Config::try_parse_from(["dora", "--v6-addr", "[::1]:0"])?;
+            let service = Server::<v6::Message>::new(config, interfaces)?.into_service()?;
+            let v6 = service.create_socket().await?;
+            let size = socket2::SockRef::from(&v6).send_buffer_size()?;
+            assert!(size >= expected, "DHCPv6, {count} interfaces: {size}");
         }
         Ok(())
     }
