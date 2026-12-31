@@ -157,6 +157,10 @@ on open. A data directory that `dora-embedded` has to create is private too.
   ms in a test, against 7.5 ms in 0.14.0; with a /24 range and 100,000 expired
   addresses elsewhere, under 0.1 ms. Other writes wait during that time. Expired
   addresses stay in the store until they are used again.
+- **Send buffer.** dora asks for 1 MiB each for DHCPv4 and DHCPv6, of which the kernel makes
+  about 2 MiB at most. It is used only while replies wait. If the start logs a warning that
+  it is smaller than wanted, see
+  [If the host allows less](./architecture.md#if-the-host-allows-less).
 - **Ports.** As the split services: UDP 67 and 547 (privileged), the API on
   3333 by default. Bind the API to a management address with `--external-api`
   and protect it with `DORA_API_TOKEN` and/or TLS as in the other deployments.

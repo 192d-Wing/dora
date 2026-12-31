@@ -273,6 +273,66 @@ The forensic log, if enabled, has the network in `subnet`, what decided it in `s
 (`link_selection`, `subnet_selection`, `giaddr`, `ciaddr` or `interface`), and an option 118
 that didn't count in `ignored_subnet_selection`.
 
+### Replies that wait to be sent
+
+All DHCPv4 replies of a server go through one socket, and all DHCPv6 replies through another.
+Each socket has a send buffer. If a relay agent or client doesn't answer ARP or neighbour
+discovery, for example because it is down, the kernel keeps the replies to it in that buffer
+for some seconds.
+
+- **Size.** dora asks for 1 MiB per socket. The kernel uses twice the value, so about 2 MiB,
+  but no more than twice `net.core.wmem_max` of the host.
+- **Limit.** A reply waits at most 100 ms for room, then dora gives it up. The log has
+  `request not answered: failed to send the reply`, with the address and
+  `no room in the send buffer within 100ms`. The number of these lines is limited, like that
+  of other failed requests.
+- **After the buffer was full**, dora sends again only once less than half of it is in use.
+  Until then replies are given up although there may be some room.
+
+A full buffer concerns everybody on that protocol: replies to other relay agents and clients
+are given up too, until there is room again. The larger buffer makes this much less likely,
+but doesn't rule it out.
+
+A reply that was given up is like one lost on the network. The lease is already stored, and
+the client asks again. How soon, if it follows the RFCs, depends on what it is doing:
+
+| Client | Asks again |
+| --- | --- |
+| Gets an address | after a few seconds |
+| Renews or rebinds, DHCPv6 | after about 10 seconds at first (RFC 8415 §7.6) |
+| Renews, DHCPv4 | after half of the time left until T2, but at least a minute (RFC 2131 §4.4.5) |
+| Rebinds, DHCPv4 | after half of the lease time left, but at least a minute |
+
+With long leases, a DHCPv4 renewal can therefore take hours to be repeated. The client keeps
+its address until its lease ends. dora keeps it for the client at least as long, unless the
+lease time was made shorter since the last reply that arrived.
+
+#### If the host allows less
+
+A common value of `net.core.wmem_max` is 212992. dora then runs with a smaller buffer, and
+logs a warning at the start, for each socket:
+
+```text
+send buffer is smaller than wanted: the kernel grants at most twice net.core.wmem_max, set that to 1048576 or more on the host
+```
+
+Its fields `granted` and `wanted` are what the kernel uses, so twice the setting: 425984 and
+2097152 here. If the setting stays low, dora works, but replies to others are more likely to
+be lost while relay agents are down.
+
+The setting belongs to the host. A container or pod that has only the rights dora needs can't
+change it. As root on the host:
+
+```sh
+echo 'net.core.wmem_max = 1048576' > /etc/sysctl.d/90-dora.conf
+sysctl -p /etc/sysctl.d/90-dora.conf
+```
+
+Then restart dora, which asks for the buffer only at the start. The log line is then
+`send buffer`, with `granted=2097152`.
+
+The relay agent `dora-relay` has [its own buffer and advice](./relay.md#send-buffer).
+
 ## Kubernetes deployment
 
 In the reference deployment ([`deploy/`](../deploy)), each service is its own

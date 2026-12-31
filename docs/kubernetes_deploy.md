@@ -40,6 +40,10 @@ the servers roll out. The DHCP servers sit behind a **Cilium anycast VIP**
     Cilium 1.16 and 1.17 drop every IPv6 fragment that a pod sends, and so does 1.18
     with the tracking off. dora was not tested with fragments on Cilium. Better keep
     [replies small](./rfc_compliance.md#dhcpv6-replies-larger-than-the-mtu)
+- `net.core.wmem_max` of at least 1048576 on each node that runs the DHCP servers. dora also
+  runs with less, but then replies are more likely to be lost while relay agents are down. A
+  pod can't change this setting, and the chart doesn't either. See
+  [If the host allows less](./architecture.md#if-the-host-allows-less)
 - An upstream router that will peer BGP with the cluster and accept the VIPs.
 - `helm` v3.10+.
 - The container image `ghcr.io/192d-wing/usg-dora` must be pullable by the nodes
@@ -324,6 +328,15 @@ kubectl -n dora delete pvc -l app.kubernetes.io/name=usg-dora-db
 
 - **DHCP replies not reaching relays** — enable Cilium DSR
   (`loadBalancer.mode=dsr`) so replies keep the VIP as their source address.
+
+- **dora logs "send buffer is smaller than wanted"** — `net.core.wmem_max` of the node is
+  too low. [Set it on the node](./architecture.md#if-the-host-allows-less), then restart the
+  servers: `kubectl -n dora rollout restart deploy/usg-dora-v4-server deploy/usg-dora-v6-server`.
+
+- **dora logs "no room in the send buffer"** — replies were given up, also to relay agents
+  and clients that are up. Look for relay agents that are down or can't be reached, and for
+  the warning above at the start of the log. See
+  [Replies that wait to be sent](./architecture.md#replies-that-wait-to-be-sent).
 
 - **Only large DHCPv6 replies don't arrive** — if dora logs "sent in fragments", check the
   version of Cilium ([Prerequisites](#prerequisites)) and the firewalls on the way. Replies

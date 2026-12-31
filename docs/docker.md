@@ -65,6 +65,12 @@ docker run -it --rm --init --net=host \
 For a quick local Postgres you can run one in a container first, e.g.
 `docker run --rm -e POSTGRES_USER=dora -e POSTGRES_PASSWORD=dora -e POSTGRES_DB=dora -p 5432:5432 postgres:16`.
 
+If a server logs `send buffer is smaller than wanted` at the start, set `net.core.wmem_max` to
+1048576 on the host and restart the container. The commands above don't give the container
+the right to change it, `--net=host` included. If it stays low, replies are more likely to be
+lost while relay agents are down. See
+[If the host allows less](./architecture.md#if-the-host-allows-less).
+
 ## Verifying published images
 
 The images on `ghcr.io/192d-wing` have a signed statement of the commit and
