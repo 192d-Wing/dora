@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2027-01-01
+
+This release has no new settings and no change to the database. Before you upgrade, check
+`net.core.wmem_max` of the host. If several servers share a database, update all of them
+before you lower `lease_time`. Both are described below.
+
 ### Changed
 
 - Requests that fail are logged as "request not answered", with the reason, the message ID
@@ -1137,7 +1143,8 @@ This release tightens many defaults. Before upgrading:
 - Unify all workspace crates to a single version via `[workspace.package]`;
   every crate now sets `version.workspace = true` (0.3.0).
 
-[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/dora/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/192d-Wing/dora/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/192d-Wing/dora/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/192d-Wing/dora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/192d-Wing/dora/compare/v0.13.2...v0.14.0
