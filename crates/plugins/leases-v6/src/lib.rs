@@ -2145,6 +2145,55 @@ v6:
         Ok(())
     }
 
+    /// A client that is given shorter lifetimes is told so. In storage its leases keep
+    /// their end, since the client may still rely on it (RFC 8415 §18.2.5).
+    #[tokio::test]
+    async fn shorter_lifetimes_keep_the_stored_end() -> Result<()> {
+        let config = CONFIG.replacen("v6:\n", "v6:\n    rapid_commit: true\n", 1);
+        for reserved in [false, true] {
+            let long = Dora::with_config(&config).await?;
+            // all lifetimes are a tenth
+            let short = Dora {
+                store: long.store.clone(),
+                ip_mgr: Arc::clone(&long.ip_mgr),
+                reservations: long.reservations.clone(),
+                ..Dora::with_config(&config.replace("0 }", " }")).await?
+            };
+            if reserved {
+                long.reserve(&DUID, "fd00:1::100", Some("fd00:100::/64"));
+            }
+            for msg_type in [T::Request, T::Solicit, T::Renew, T::Rebind] {
+                let what = format!("{msg_type:?} {reserved}");
+                let ias = [na(1, &[]), pd(1, &[])];
+                let reply = long.handle(&DUID, T::Request, Via::Direct, &ias).await?;
+                let told = leases(&reply.context("no reply")?);
+                let [(addr, valid), (prefix, pd_valid)] = &told[..] else {
+                    panic!("{what}: {told:?}");
+                };
+
+                let mut opts = vec![na(1, &[addr]), pd(1, &[prefix])];
+                if msg_type == T::Solicit {
+                    opts.push(DhcpOption::RapidCommit);
+                }
+                let reply = short.handle(&DUID, msg_type, Via::Direct, &opts).await?;
+                let shorter = [(addr.clone(), valid / 10), (prefix.clone(), pd_valid / 10)];
+                assert_eq!(leases(&reply.context("no reply")?), shorter, "{what}");
+                let id = binding_id(&DUID, 1);
+                for (lease, valid) in &told {
+                    assert!(short.leased(lease).await?, "{what}: {lease}");
+                    let stored = short.stored(lease).await?;
+                    assert_eq!(stored, Some((Some(id.clone()), *valid)), "{what}: {lease}");
+                }
+
+                let ias = [na(1, &[addr]), pd(1, &[prefix])];
+                short.handle(&DUID, T::Release, Via::Direct, &ias).await?;
+                assert_eq!(short.stored(addr).await?, Some((None, 0)), "{what}");
+                assert_eq!(short.stored(prefix).await?, None, "{what}");
+            }
+        }
+        Ok(())
+    }
+
     /// A Solicit leaves leases alone also if they have been reserved for another
     /// client since.
     #[tokio::test]

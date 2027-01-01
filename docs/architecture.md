@@ -304,8 +304,10 @@ the client asks again. How soon, if it follows the RFCs, depends on what it is d
 | Rebinds, DHCPv4 | after half of the lease time left, but at least a minute |
 
 With long leases, a DHCPv4 renewal can therefore take hours to be repeated. The client keeps
-its address until its lease ends. dora keeps it for the client at least as long, unless the
-lease time was made shorter since the last reply that arrived.
+its address until its lease ends. dora keeps the address for it at least as long, also if the
+lease time was made shorter since the last reply that arrived. There are exceptions for
+leases of more than 365 days and for clients that also use BOOTP, see
+[Known deviations](./rfc_compliance.md#client-states).
 
 #### If the host allows less
 

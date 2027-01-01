@@ -52,7 +52,7 @@ A refused client FQDN is answered with the "no update" flag (N=1, and O=1 if the
 
 Updates are sent in the background after the lease is committed, so a slow DNS server does not delay DHCP. Updates for one address are sent in order. If the DNS server falls too far behind, further updates are dropped with an error in the log until it catches up; the next lease or renewal sends them again.
 
-dora remembers what it registered for each lease and removes those records when the client releases or declines the address, when the address goes to another client or the client's name changes, and after the lease expired (checked at most once a minute, while the server handles DHCP requests). Records registered by a version of dora that did not remember them yet are left alone until the lease is renewed.
+dora remembers what it registered for each lease and removes those records when the client releases or declines the address, when the address goes to another client or the client's name changes, and after the lease ended in storage, which can be later than the end the client was told (checked at most once a minute, while the server handles DHCP requests). Records registered by a version of dora that did not remember them yet are left alone until the lease is renewed.
 
 The forward record is sent first. If the DNS server refuses it, because the name belongs to another client (see [4703](https://www.rfc-editor.org/rfc/rfc4703#section-5.3)), neither is registered. The reverse record is sent without a forward one if:
 

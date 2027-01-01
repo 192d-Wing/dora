@@ -59,7 +59,7 @@ use tracing::{debug, trace, warn};
 use crate::{
     ClientInfo, ConfigCandidateRecord, DnsRecord, IpState, OperationRecord, OperationStatus,
     RuntimeReservationRecord, State, Storage,
-    common::{GapFinder, inc_ip, into_clientinfo, systime_epoch, to_systime},
+    common::{GapFinder, inc_ip, into_clientinfo, kept_until, systime_epoch, to_systime},
     delegated_len,
 };
 
@@ -221,6 +221,16 @@ impl LeaseRec {
     /// Whether this is a live lease of `id`, which an offer does not replace.
     fn is_lease_of(&self, id: &[u8], now: i64) -> bool {
         self.leased && self.is_live(now) && self.owned_by(id)
+    }
+    /// The end to store when `id` takes over or renews this entry, as a lease if
+    /// `leased`: a lease keeps the later end of its live lease, see [`kept_until`].
+    fn new_end(&self, id: &[u8], leased: bool, now: i64, expires_at: SystemTime) -> i64 {
+        let expires_at = systime_epoch(expires_at);
+        if leased && self.is_lease_of(id, now) && self.expires_at <= kept_until(now) {
+            self.expires_at.max(expires_at)
+        } else {
+            expires_at
+        }
     }
     fn set_state(&mut self, state: Option<IpState>) {
         let (leased, probation) = flags(state);
@@ -1011,8 +1021,8 @@ fn update_expired_in<K: AddrKey>(
     if flags(state) == (false, false) && rec.is_lease_of(id, now) {
         return keep_lease(txn, &mut table, ip, rec, expires_at, true);
     }
+    rec.expires_at = rec.new_end(id, flags(state).0, now, expires_at);
     rec.client_id = Some(id.to_vec());
-    rec.expires_at = systime_epoch(expires_at);
     rec.set_state(state);
     write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(true))
@@ -1040,8 +1050,8 @@ fn update_unexpired_in<K: AddrKey>(
     if ip.is_ipv4() && flags(Some(state)) == (false, false) && rec.leased {
         return keep_lease(txn, &mut table, ip, rec, expires_at, Some(ip));
     }
+    rec.expires_at = rec.new_end(id, flags(Some(state)).0, now, expires_at);
     rec.client_id = new_id.map(<[u8]>::to_vec);
-    rec.expires_at = systime_epoch(expires_at);
     rec.set_state(Some(state));
     write_rec(txn, &mut table, key, &rec)?;
     Ok(Txn::Commit(Some(ip)))
@@ -1210,8 +1220,8 @@ fn next_expired_in<K: AddrKey>(
     if !leased && rec.is_lease_of(id, now) {
         return keep_lease(txn, &mut table, ip, rec, expires_at, Some(ip));
     }
+    rec.expires_at = rec.new_end(id, leased, now, expires_at);
     rec.client_id = Some(id.to_vec());
-    rec.expires_at = systime_epoch(expires_at);
     rec.leased = leased;
     rec.probation = false;
     write_rec(txn, &mut table, K::key_of(ip), &rec)?;
@@ -1481,6 +1491,7 @@ impl Storage for RedbDb {
         self.with_write(move |txn| {
             let now = now_epoch();
             let (leased, probation) = flags(state);
+            let mut end = systime_epoch(expires_at);
             if let Some(existing) = pd_read(txn, &slot)? {
                 if !(existing.is_expired(now) || existing.owned_by(&id)) {
                     return Ok(Txn::Abort(false));
@@ -1488,11 +1499,12 @@ impl Storage for RedbDb {
                 if !leased && !probation && existing.is_lease_of(&id, now) {
                     return Ok(Txn::Abort(true));
                 }
+                end = existing.new_end(&id, leased, now, expires_at);
             }
             let rec = LeaseRec {
                 client_id: Some(id),
                 network: ip_to_bytes(network),
-                expires_at: systime_epoch(expires_at),
+                expires_at: end,
                 leased,
                 probation,
             };
@@ -1560,9 +1572,9 @@ impl Storage for RedbDb {
             if !(rec.owned_by(&id) && rec.is_live(now)) {
                 return Ok(Txn::Abort(None));
             }
+            rec.expires_at = rec.new_end(&id, true, now, expires_at);
             rec.leased = true;
             rec.probation = false;
-            rec.expires_at = systime_epoch(expires_at);
             pd_write(txn, &slot, &rec)?;
             Ok(Txn::Commit(Some(prefix)))
         })
@@ -2203,6 +2215,38 @@ mod redb_tests {
         Ok(())
     }
 
+    /// The limit is exact, and every condition counts on its own.
+    #[test]
+    fn new_end_keeps_only_a_running_lease_of_the_client() {
+        let now = 2_000_000_000;
+        let limit = now + 365 * 24 * 60 * 60;
+        // state and end of the entry, its owner, whether a lease is stored, and its end
+        for (entry, stored, owner, leased, new, expected) in [
+            (IpState::Lease, now + 1000, 1, true, now + 60, now + 1000),
+            (IpState::Lease, now + 1000, 1, true, now + 2000, now + 2000),
+            (IpState::Lease, limit, 1, true, now + 60, limit),
+            (IpState::Lease, limit + 1, 1, true, now + 60, now + 60),
+            (IpState::Lease, limit + 1, 1, true, limit + 9, limit + 9),
+            (IpState::Lease, now + 1000, 1, false, now + 60, now + 60),
+            (IpState::Lease, now + 1000, 2, true, now + 60, now + 60),
+            (IpState::Lease, now, 1, true, now - 60, now - 60),
+            (IpState::Reserve, now + 1000, 1, true, now + 60, now + 60),
+            (IpState::Probate, now + 1000, 1, true, now + 60, now + 60),
+        ] {
+            let (is_leased, probation) = flags(Some(entry));
+            let rec = LeaseRec {
+                client_id: Some(vec![owner]),
+                network: vec![0; 4],
+                expires_at: stored,
+                leased: is_leased,
+                probation,
+            };
+            let got = rec.new_end(&[1], leased, now, to_systime(new));
+            assert_eq!(got, expected, "{rec:?} {leased} {new}");
+        }
+        assert_eq!(kept_until(i64::MAX), i64::MAX);
+    }
+
     #[tokio::test]
     async fn version_1_store_is_indexed_on_open() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
@@ -2389,7 +2433,16 @@ mod redb_tests {
             assert_expiry_in_step(&db).await?;
             db.update_expired(a, lease, &[1], in_secs(90)).await?;
             assert_expiry_in_step(&db).await?;
-            db.update_unexpired(a, IpState::Probate, &[1], in_secs(30), None)
+            // one that ends earlier
+            db.update_unexpired(a, IpState::Lease, &[1], in_secs(10), Some(&[4]))
+                .await?;
+            assert_expiry_in_step(&db).await?;
+            db.update_expired(a, lease, &[4], in_secs(10)).await?;
+            assert_expiry_in_step(&db).await?;
+            let got = db.next_expired(a..=b, &none, net, &[4], in_secs(10), lease);
+            assert_eq!(got.await?, Some(a));
+            assert_expiry_in_step(&db).await?;
+            db.update_unexpired(a, IpState::Probate, &[4], in_secs(30), None)
                 .await?;
             assert_expiry_in_step(&db).await?;
             db.update_ip(a, IpState::Lease, Some(&[2]), in_secs(40))
@@ -2417,6 +2470,10 @@ mod redb_tests {
         db.claim_pd(ip, 128, net, &[4], in_secs(30), lease).await?;
         assert_expiry_in_step(&db).await?;
         db.renew_pd(ip, 128, &[4], in_secs(40)).await?;
+        assert_expiry_in_step(&db).await?;
+        db.claim_pd(ip, 128, net, &[4], in_secs(10), lease).await?;
+        assert_expiry_in_step(&db).await?;
+        db.renew_pd(ip, 128, &[4], in_secs(10)).await?;
         assert_expiry_in_step(&db).await?;
         db.release_pd(ip, 128, &[4]).await?;
         assert_expiry_in_step(&db).await?;

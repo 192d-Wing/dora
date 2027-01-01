@@ -25,6 +25,18 @@ pub fn to_systime(time: i64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(time as u64)
 }
 
+/// How far away, in seconds, the end of a lease may be for a new lease of the same
+/// client to keep it. Longer than usual lease times, and far shorter than a BOOTP
+/// entry, which would otherwise outlast every DHCP lease that replaces it.
+const KEPT_LEASE_SECS: i64 = 365 * 24 * 60 * 60;
+
+/// The latest end of a running lease that a new lease of the same client keeps if
+/// its own is earlier: the client may still rely on the old end (RFC 2131 §3.2,
+/// §3.7; RFC 8415 §18.2.5).
+pub fn kept_until(now: i64) -> i64 {
+    now.saturating_add(KEPT_LEASE_SECS)
+}
+
 /// The first address in `[start, end]` that is not excluded. Used when a range
 /// is empty so the excluded start of a range is not handed out.
 pub fn first_available(start: IpAddr, end: IpAddr, exclusions: &HashSet<IpAddr>) -> Option<IpAddr> {

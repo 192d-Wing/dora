@@ -44,7 +44,7 @@ Upgrading from 0.9.0 changes what some clients see:
 | Rapid Commit (option 80, RFC 4039) | ✅ | `rapid_commit` config flag; DISCOVER answered with an ACK that carries option 80. It has the full lease time, or what is left of it if the client has a lease in the renew cache (`cache_threshold`) |
 | BOOTP (RFC 951 / 1542) | 🟡 | Supported when `bootp_enable` is set (off by default), for requests with the RFC 1497 magic cookie. Replies carry the configured ones of options 1 to 18, 28 and 42, and are padded to the 300-byte minimum (`encode_v4_response`). See [Known deviations](#known-deviations) |
 | Address probing before OFFER (§3.1) | ✅ | ICMP ping / DAD via `libs/icmp-ping`, per-network `ping_check` (off by default). A reserved address is probed only on DISCOVER, and only if another client had it last. An address the client already has a lease of is offered without a probe, since the client itself may answer |
-| Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors a requested lease time (opt 51) within the configured `min` and `max`. If only `default` is set, both are equal to it, and every client gets that time |
+| Lease time, T1/T2 (§4.4.5) | ✅ | T1 ≈ 0.5·lease, T2 ≈ 0.875·lease; honors a requested lease time (opt 51) within the configured `min` and `max`. If only `default` is set, both are equal to it, and every client gets that time. If a running lease is given a shorter time, the client is told that time, but the address stays taken until the later of the two ends (§3.3). Exception: [ends more than 365 days away](#client-states) |
 | Server identifier (opt 54) in OFFER/ACK/NAK | ✅ | Set in `message-type`; re-added on NAK. A client may name any address of the configured interfaces or any network's `server_id`, and gets it back; a message that names another server is ignored |
 | Response addressing (§4.1) | ✅ | All giaddr/ciaddr/broadcast/yiaddr cases + ARP injection in `MsgContext::resp_addr`. A NAK without a relay is broadcast; one to a relay has the broadcast flag set (§4.3.2) |
 | Replies larger than the MTU | 🟡 | Without a relay agent, options go into `sname` and `file` if that makes the reply fit. Otherwise it is sent in fragments (`fit_reply` in `dora-core`), which not every client or relay agent can receive. See [DHCPv4 replies larger than the MTU](#dhcpv4-replies-larger-than-the-mtu) |
@@ -137,7 +137,8 @@ storage before an OFFER or ACK, so two clients never hold it at once.
 - While another client holds a lease of the address, the client it is reserved for
   is served from the pool, or not at all if the network has no range it can use. The
   other client's renewals are no longer accepted, and the reserved client gets the address
-  once that lease has ended.
+  once that lease has ended in storage, which can be later than the end the other client
+  was told last.
 - If one address is reserved for two hardware addresses, for example the wired and
   the wireless interface of a laptop, only one of them has it at a time. The other
   is served from the pool, or not at all without one.
@@ -229,8 +230,14 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
   before its previous one, if it is available. A released address is not remembered as
   the client's.
 - A client that has a lease and sends a DISCOVER without a lease time (option 51) is
-  offered the configured lease time, not what is left of its lease (§4.3.1). The lease
-  gets that time when the client requests the address.
+  offered the configured lease time, not what is left of its lease (§4.3.1). The client
+  is given that time when it requests the address.
+- A lease with more than 365 days left, such as an infinite one, is not kept when the
+  client is given a shorter one: the new end replaces the old one. If the client doesn't
+  get that reply, it goes on using the address, which can go to another client once the new
+  lease has ended (§2.2). An earlier DHCP lease is not kept either if a BOOTP entry or a
+  lease of more than 365 days was stored for the client in between. If a client must not
+  lose its address this way, reserve the address for it.
 - The config can't say that several DHCPv4 subnets are on one link. If a relay agent
   there uses an address of one subnet as `giaddr` for a client with an address of
   another, the client gets a NAK when it rebinds or reboots, and starts over. This
@@ -279,6 +286,9 @@ Delivery isn't affected: `resp_addr` goes by the flag in the request.
 - A BOOTP lease is stored for 3360 days, about 9 years, and then ends. With a
   reservation on an option other than 61 it is stored for the reservation's
   `lease_time`.
+- A DHCP lease under the same identifier replaces the end of a BOOTP entry that has more
+  than 365 days left. With less left, the address stays taken until the later of the two
+  ends.
 - A reservation on `chaddr` with a class belongs to one client identifier. If boot
   firmware gets it with BOOTP, an operating system that sends option 61 doesn't
   get it until it is released through the management API. Match BOOTP devices on
@@ -354,7 +364,7 @@ on. Replies don't have the Don't Fragment bit, so routers may fragment them.
 | --- | --- | --- | --- |
 | 4701 | DHCID RR rdata | ✅ | `libs/ddns/src/dhcid.rs`. A client identifier that contains a DUID (RFC 4361) counts as that DUID (§3.5). Without option 61, or with an empty one, the hardware address is used, and its type is always taken to be Ethernet. With `chaddr_only` the hardware address is used even if the client sends option 61, against §3.5 |
 | 4702 | Client FQDN option (opt 81), server behavior from flags | ✅ | `libs/ddns`; names a client may not have are answered with N=1 (and O=1 if the client sent S=1) and not registered. Partial names are completed with the domain name the client is told (option 15), which can come from a client class; without one they are refused. Names in the old ASCII encoding (E=0) are ignored. Clients with a reservation are included. Updates are sent after the reply, so the flags state intent (§4) |
-| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs`; if the DNS server refuses the forward update, no PTR record is sent (§5.4); see below for the exceptions. Records are removed when the lease ends (§5.5): the address first, the DHCID once no address is left |
+| 4703 | DHCID conflict resolution in DNS updates | ✅ | `libs/ddns/src/update.rs`; if the DNS server refuses the forward update, no PTR record is sent (§5.4); see below for the exceptions. Records are removed when the lease ends in storage (§5.5), which can be later than the end the client was told: the address first, the DHCID once no address is left |
 
 See [ddns.md](./ddns.md) for configuration and details.
 
@@ -388,7 +398,7 @@ See [ddns.md](./ddns.md) for configuration and details.
 | Solicit → Advertise → Request → Reply | ✅ | `plugins/leases-v6`. A Solicit with a Server Identifier is dropped (§16.2). An offer never replaces or shortens a lease the client has, also when its Request is handled at the same time. Exception with `ping_check`: if an address is leased while the probe for an offer of it runs, and the probe is answered, it goes on probation. The Request, or Rapid Commit, releases an address on the same link that a reserved one replaces, and leases that have been reserved for another client since. If storage fails, there is no reply to this or any other stateful message |
 | IA_NA address assignment | ✅ | `plugins/leases-v6`; pools in v6 `ranges`. A client with leases on several links gets the one on its current link again. A client without a lease gets an address from the first range that has one to give, chosen as in [DHCPv4](#dhcpv4-core--rfc-2131): its own expired one, a released one, the one that expired first, then one that was never used |
 | IA_PD prefix delegation | ✅ | `plugins/leases-v6`; pools in v6 `pd_pools`. A prefix that overlaps one in `except`, whichever is longer, is neither delegated nor extended, unless it is reserved for the client. A client with several delegations gets the one of its current link again. A client with neither a reservation nor a current delegation on the link gets one of the first 65,536 prefixes of a pool that are not excluded. If all of those are taken or reserved, the pool counts as full, even if it is larger; if no other pool of the link has a free prefix, the client gets NoPrefixAvail |
-| Renew / Rebind | ✅ | Extend only. A lease that doesn't belong on the client's link by the config is returned with lifetimes of 0: an address outside every subnet of the link, or a prefix outside every `pd_pool` of it (in a Rebind only if dora delegated it). An unknown lease on the link gets NoBinding in Renew. All IAs of a Reply have the same T1 and T2 |
+| Renew / Rebind | ✅ | Extend only. A lease that doesn't belong on the client's link by the config is returned with lifetimes of 0: an address outside every subnet of the link, or a prefix outside every `pd_pool` of it (in a Rebind only if dora delegated it). An unknown lease on the link gets NoBinding in Renew. All IAs of a Reply have the same T1 and T2. If a running lease is given a shorter valid lifetime, here or in the Reply to a Request or with Rapid Commit, the client is told that lifetime, but the address or prefix stays taken until the later of the two ends. Exception: [ends more than 365 days away](#messages) |
 | Confirm | ✅ | on-link check against all networks of the link → Success / NotOnLink. No answer for a link that isn't served |
 | Release / Decline (IA) | ✅ | Release frees; Decline → probation |
 | Rapid Commit (option 14) | ✅ | v6 `rapid_commit` flag (default off) |
@@ -500,6 +510,12 @@ fragments.
 - The limits of the timer options 32, 82 and 83 are not checked, and option 32 is
   sent to any client that asks for it, not only in answer to an Information-request.
 - With an infinite preferred lifetime, T1 and T2 are finite.
+- A lease with more than 365 days left, such as an infinite one, is not kept when the
+  client is given a shorter one: the new end replaces the old one. If the client doesn't
+  get that Reply, it goes on using the address or prefix, which can go to another client
+  once the new lease has ended. An earlier lease is not kept either if one of more than 365
+  days was stored for the client in between. If a client must not lose its address or prefix
+  this way, reserve it for the client.
 
 #### Options from the config
 
