@@ -2017,6 +2017,7 @@ v4:
 
                     // a renewal, also from the renew cache, promises no more than is stored
                     for server in [&short, &long] {
+                        let asked = SystemTime::now();
                         let ack = server
                             .send(client, Some(T::Request), |msg| {
                                 edit(msg);
@@ -2024,9 +2025,9 @@ v4:
                             })
                             .await;
                         assert!(acked(&ack, ip), "{what}");
-                        // in whole seconds, rounded down
-                        let stored = server.expires_at(ip).await + Duration::from_secs(1);
-                        assert!(SystemTime::now() + lease_time(&ack) <= stored, "{what}");
+                        // stored in whole seconds, rounded down; told to the nearest second
+                        let stored = server.expires_at(ip).await + Duration::from_millis(1500);
+                        assert!(asked + lease_time(&ack) <= stored, "{what}");
                     }
                     let release = short.send(client, Some(T::Release), |msg| {
                         edit(msg);
