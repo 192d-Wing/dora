@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them now reads "relay agent information does not fit; replied without it" and has the
   message ID and the source address. There are at most about 10 such lines per 10 seconds,
   the others are logged at `debug`.
+- If a client's lease is renewed for a shorter time, for example after `lease_time` was
+  lowered, the client is told the shorter time, but its address or prefix stays taken until
+  the later of the two ends. The API and the web UI show that end.
+  - After you lower `lease_time`, addresses can return to the pool up to one old lease time
+    later.
+  - Ends more than 365 days away, such as those of BOOTP and infinite leases, are replaced
+    as before.
+  - To free an address early, use `release-lease` of the management API, but **only if the
+    device is gone**. Delegated prefixes can't be released this way. See
+    [Operational risk](docs/management-api.md#operational-risk).
+  - **If several servers share a database, update all of them before you lower
+    `lease_time`.** Earlier versions still store the earlier end.
 
 ### Fixed
 

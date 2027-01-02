@@ -117,6 +117,10 @@ pub trait Storage: Send + Sync + 'static {
     /// updates if expired & ip matches or if ip & id match. An offer (`Reserve`, or
     /// `None`) leaves a live lease of the same `id` as it is, and that counts as
     /// success. In DHCPv4, one that ends before `expires_at` is extended to it.
+    ///
+    /// A lease over a running lease of the same `id` never ends earlier than that one,
+    /// unless it had more than 365 days left. This holds for every method that stores a
+    /// lease over an entry, except `upsert_pd` and `update_ip`.
     async fn update_expired(
         &self,
         ip: IpAddr,
@@ -162,7 +166,7 @@ pub trait Storage: Send + Sync + 'static {
     /// `get_pd` + `upsert_pd`, this is a single statement, so two concurrent
     /// claimers cannot both be handed the same prefix. An offer (`Reserve`, or
     /// `None`) leaves a live lease of the same `id` as it is, and that counts as
-    /// success.
+    /// success. A lease keeps the later end, see [`Storage::update_expired`].
     async fn claim_pd(
         &self,
         prefix: IpAddr,
@@ -184,7 +188,8 @@ pub trait Storage: Send + Sync + 'static {
     /// all unexpired delegated prefixes held by a DUID+IAID identity, in ascending
     /// order
     async fn held_pd(&self, id: &[u8]) -> Result<Vec<State>, Self::Error>;
-    /// extend an unexpired delegated prefix if the id matches
+    /// extend an unexpired delegated prefix if the id matches. A lease keeps the later
+    /// end, see [`Storage::update_expired`].
     async fn renew_pd(
         &self,
         prefix: IpAddr,
@@ -242,7 +247,8 @@ pub trait Storage: Send + Sync + 'static {
     /// address excluded (or reserved) after it was leased must not be handed out
     /// again. An offer (`Reserve`, or `None`) leaves a live lease of the same `id`
     /// as it is, and that counts as success. In DHCPv4, one that ends before
-    /// `expires_at` is extended to it.
+    /// `expires_at` is extended to it. A lease keeps the later end, see
+    /// [`Storage::update_expired`].
     async fn next_expired(
         &self,
         range: RangeInclusive<IpAddr>,
@@ -269,7 +275,8 @@ pub trait Storage: Send + Sync + 'static {
     ) -> Result<Option<IpAddr>, Self::Error>;
     /// updates if not expired & id & ip match. In DHCPv4 an offer (`Reserve`)
     /// does not replace a lease, which stays under `id`, not `new_id`; one that ends
-    /// before `expires_at` is extended to it.
+    /// before `expires_at` is extended to it. A lease keeps the later end, also under
+    /// `new_id`, see [`Storage::update_expired`].
     async fn update_unexpired(
         &self,
         ip: IpAddr,
@@ -1152,7 +1159,8 @@ where
     /// this never creates a binding: it returns `Ok(Some(ip))` only when a
     /// binding for `(ip, id)` exists and is unexpired, else `Ok(None)`. Used for
     /// DHCPv6 Renew/Rebind, where the client claims an address it already holds
-    /// and the server must answer NoBinding if it has no record.
+    /// and the server must answer NoBinding if it has no record. A running lease never
+    /// ends earlier than before, unless it had more than 365 days left.
     ///
     /// [`try_lease`]: IpManager::try_lease
     pub async fn renew(

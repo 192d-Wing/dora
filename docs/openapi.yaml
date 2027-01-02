@@ -1017,6 +1017,9 @@ components:
             length and the client identifier follow, and then that option. Such a
             key can't be used as the `client_id` of a manual DDNS request.
         expires_at:
+          description: >
+            The stored end, until which the address is taken. It can be later than the
+            end the client was told, if its lease was renewed for a shorter time.
           type: string
           format: date-time
         source:
@@ -1052,6 +1055,9 @@ components:
           type: integer
           minimum: 0
         expires_at:
+          description: >
+            The stored end, until which the address or prefix is taken. It can be later than the
+            end the client was told, if its lease was renewed for a shorter time.
           type: string
           format: date-time
         source:

@@ -749,6 +749,33 @@ macro_rules! storage_conformance_tests {
         Ok(())
     }
 
+    /// A lease that moves to another identifier of the client doesn't end earlier.
+    #[tokio::test]
+    async fn renewal_under_another_id_keeps_the_end() -> Result<()> {
+        let db = $new.await?;
+        let mgr = IpManager::new(db.clone())?;
+        let (old, new): (&[u8], &[u8]) = (&[11], &[1]);
+        let lease = Some(IpState::Lease);
+        for ip in [RESERVED, "2001:db8::50".parse()?] {
+            for claim in [false, true] {
+                db.delete(ip).await?;
+                db.insert(ip, ip, old, in_secs(1000), lease).await?;
+                let end = mgr.get(ip).await?.map(|state| state.as_ref().expires_at());
+                if claim {
+                    mgr.claim_ip(ip, ip, new, Some(old), in_secs(60), lease).await?;
+                } else {
+                    assert_eq!(mgr.renew_as(ip, old, in_secs(60), new).await?, Some(ip));
+                }
+                let Some(State::Leased(info)) = mgr.get(ip).await? else {
+                    panic!("{ip} {claim}: not leased");
+                };
+                assert_eq!(info.id(), Some(new), "{ip} {claim}");
+                assert_eq!(Some(info.expires_at()), end, "{ip} {claim}");
+            }
+        }
+        Ok(())
+    }
+
     /// Messages of one client that are handled at once, by several servers: each extends
     /// the entry, whichever moves it to the new identifier. Other clients that ask for
     /// the address at the same time don't get it, and there is one entry in the end.
@@ -1109,7 +1136,10 @@ v4:
         }
         // the REQUEST moves the lease to the key
         mgr.claim_ip(RESERVED, RESERVED_NET, &[1], Some(&[11]), in_secs(60), lease).await?;
-        assert_eq!(mgr.lookup_id(&[1]).await?, RESERVED);
+        let Some(State::Leased(info)) = mgr.get(RESERVED).await? else {
+            panic!("not leased");
+        };
+        assert_eq!(info.id(), Some(&[1][..]));
         Ok(())
     }
 
@@ -2515,18 +2545,20 @@ v6:
         Ok(())
     }
 
-    /// The writes that can store an offer over an entry.
+    /// The writes that can store an offer or a lease over an entry.
     #[derive(Debug, Clone, Copy)]
     enum Write {
         UpdateExpired,
         NextExpired,
         /// of a /64 prefix, the others of an address
         ClaimPd,
-        /// of an entry that has not expired, in DHCPv4 only
+        /// of an entry that has not expired, offers in DHCPv4 only
         UpdateUnexpired,
+        /// of a /64 prefix that has not expired, only as a lease
+        RenewPd,
     }
 
-    /// Each of them with an address or prefix, which contains `n`.
+    /// Each that can store an offer, with an address or prefix, which contains `n`.
     fn writes(n: u8) -> [(Write, IpAddr); 6] {
         let v4 = v4(&format!("10.16.{n}.1"));
         let v6 = v6(&format!("2001:db8:{n:x}::"));
@@ -2540,7 +2572,18 @@ v6:
         ]
     }
 
+    /// The same for a lease.
+    fn lease_writes(n: u8) -> Vec<(Write, IpAddr)> {
+        let v6 = v6(&format!("2001:db8:{n:x}::"));
+        let others = [(Write::UpdateUnexpired, v6), (Write::RenewPd, v6)];
+        writes(n).into_iter().chain(others).collect()
+    }
+
     impl Write {
+        fn is_pd(self) -> bool {
+            matches!(self, Write::ClaimPd | Write::RenewPd)
+        }
+
         /// Whether `ip` was written.
         async fn to<S: Storage>(
             self,
@@ -2564,13 +2607,18 @@ v6:
                     let state = state.unwrap_or(IpState::Reserve);
                     Ok(db.update_unexpired(ip, state, id, exp, Some(id)).await? == Some(ip))
                 }
+                Write::RenewPd => {
+                    assert_eq!(state, Some(IpState::Lease));
+                    Ok(db.renew_pd(ip, 64, id, exp).await? == Some(ip))
+                }
             }
         }
 
         async fn stored<S: Storage>(self, db: &S, ip: IpAddr) -> Result<Option<State>, S::Error> {
-            match self {
-                Write::ClaimPd => db.get_pd(ip, 64).await,
-                _ => db.get(ip).await,
+            if self.is_pd() {
+                db.get_pd(ip, 64).await
+            } else {
+                db.get(ip).await
             }
         }
 
@@ -2584,7 +2632,7 @@ v6:
             state: IpState,
         ) -> Result<Option<State>, S::Error> {
             let (exp, state) = (secs_from_now(ttl), Some(state));
-            if let Write::ClaimPd = self {
+            if self.is_pd() {
                 db.upsert_pd(ip, 64, ip, id, exp, state).await?;
             } else {
                 db.delete(ip).await?;
@@ -2666,7 +2714,8 @@ v6:
                     let lease = Some(IpState::Lease);
                     assert!(write.to(&db, ip, &[1], ttl, lease).await?, "{write:?} {stored:?}");
                     let got = lease_of(write.stored(&db, ip).await?);
-                    assert_eq!(got, (true, Some(vec![1]), ttl as u64), "{write:?} {stored:?}");
+                    let left = if stored == IpState::Lease { ttl.max(1000) } else { ttl };
+                    assert_eq!(got, (true, Some(vec![1]), left as u64), "{write:?} {stored:?}");
                 }
             }
             // a lease that an offer left alone can be extended
@@ -2680,6 +2729,189 @@ v6:
             assert_eq!(renewed, Some(ip), "{write:?}");
             let got = lease_of(write.stored(&db, ip).await?);
             assert_eq!(got, (true, Some(vec![1]), 2000), "{write:?}");
+        }
+        Ok(())
+    }
+
+    /// The client may still rely on the later end.
+    #[tokio::test]
+    async fn lease_keeps_its_later_end() -> TestResult {
+        let db = $new.await?;
+        for (write, ip) in lease_writes(10) {
+            write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
+            assert!(write.to(&db, ip, &[1], 60, Some(IpState::Lease)).await?, "{write:?} {ip}");
+            let got = lease_of(write.stored(&db, ip).await?);
+            assert_eq!(got, (true, Some(vec![1]), 1000), "{write:?} {ip}");
+        }
+        Ok(())
+    }
+
+    /// An end that is further away, like that of a BOOTP entry or an infinite lease, is
+    /// replaced.
+    #[tokio::test]
+    async fn lease_end_is_kept_up_to_a_year() -> TestResult {
+        const DAY: i64 = 24 * 60 * 60;
+        let db = $new.await?;
+        for (write, ip) in lease_writes(11) {
+            for (ttl, left) in [
+                (364 * DAY, 364 * DAY as u64),
+                (366 * DAY, 60),
+                (3360 * DAY, 60),
+                (u32::MAX.into(), 60),
+            ] {
+                let what = format!("{write:?} {ip} {ttl}");
+                write.seed(&db, ip, &[1], ttl, IpState::Lease).await?;
+                assert!(write.to(&db, ip, &[1], 60, Some(IpState::Lease)).await?, "{what}");
+                let got = lease_of(write.stored(&db, ip).await?);
+                assert_eq!(got, (true, Some(vec![1]), left), "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whichever of the two is written last, the later end stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_leases_keep_the_later_end() -> TestResult {
+        let db = std::sync::Arc::new($new.await?);
+        for round in 0..20u8 {
+            for (write, ip) in lease_writes(12) {
+                // skips the entry while the other one writes it
+                if let Write::NextExpired = write {
+                    continue;
+                }
+                write.seed(&*db, ip, &[1], 20, IpState::Lease).await?;
+                let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+                let tasks = [60, 1000].map(|ttl| {
+                    let (db, barrier) = (std::sync::Arc::clone(&db), std::sync::Arc::clone(&barrier));
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        write.to(&*db, ip, &[1], ttl, Some(IpState::Lease)).await.unwrap()
+                    })
+                });
+                for task in tasks {
+                    assert!(task.await?, "{write:?} {ip} {round}");
+                }
+                let got = lease_of(write.stored(&*db, ip).await?);
+                assert_eq!(got, (true, Some(vec![1]), 1000), "{write:?} {ip} {round}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Any other entry that the client may take gets the end of the new lease.
+    #[tokio::test]
+    async fn only_a_running_lease_of_the_client_keeps_its_end() -> TestResult {
+        let db = $new.await?;
+        let lease = Some(IpState::Lease);
+        for (write, ip) in lease_writes(13) {
+            for (owner, ttl, state) in [
+                (Some(1), 1000, IpState::Reserve),
+                (Some(1), 1000, IpState::Probate),
+                (Some(1), -10, IpState::Lease),
+                (Some(2), -10, IpState::Lease),
+                (None, -10, IpState::Lease),
+            ] {
+                let what = format!("{write:?} {ip} {owner:?} {ttl} {state:?}");
+                write.seed(&db, ip, &[owner.unwrap_or(2)], ttl, state).await?;
+                if owner.is_none() {
+                    // no delegated prefix is without one
+                    if write.is_pd() {
+                        continue;
+                    }
+                    db.update_ip(ip, state, None, secs_from_now(ttl)).await?;
+                }
+                let before = write.stored(&db, ip).await?;
+                let written = write.to(&db, ip, &[1], 60, lease).await?;
+                let after = write.stored(&db, ip).await?;
+                if let (Write::UpdateUnexpired | Write::RenewPd, ..0) = (write, ttl) {
+                    assert!(!written, "{what}");
+                    assert_eq!(after, before, "{what}");
+                    continue;
+                }
+                assert!(written, "{what}");
+                assert_eq!(lease_of(after), (true, Some(vec![1]), 60), "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing of an expired lease is kept, not even an end that is later.
+    #[tokio::test]
+    async fn expired_lease_gets_any_new_end() -> TestResult {
+        let db = $new.await?;
+        for (write, ip) in lease_writes(16) {
+            // these need an entry that has not expired
+            if let Write::UpdateUnexpired | Write::RenewPd = write {
+                continue;
+            }
+            for owner in [1, 2] {
+                write.seed(&db, ip, &[owner], -10, IpState::Lease).await?;
+                assert!(write.to(&db, ip, &[1], -1000, Some(IpState::Lease)).await?, "{write:?}");
+                let stored = write.stored(&db, ip).await?.expect("an entry");
+                assert!(stored.as_ref().expires_at() < secs_from_now(-900), "{write:?} {ip}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whatever ends a lease also ends one that was renewed for a shorter time.
+    #[tokio::test]
+    async fn a_kept_lease_can_be_ended() -> TestResult {
+        let db = $new.await?;
+        let lease = Some(IpState::Lease);
+        for (write, ip) in lease_writes(14) {
+            for end in ["release", "probation", "conflict"] {
+                let what = format!("{write:?} {ip} {end}");
+                // the others are for addresses
+                if write.is_pd() && end != "release" {
+                    continue;
+                }
+                write.seed(&db, ip, &[1], 1000, IpState::Lease).await?;
+                assert!(write.to(&db, ip, &[1], 60, lease).await?, "{what}");
+                let exp = secs_from_now(60);
+                match end {
+                    "release" if write.is_pd() => {
+                        assert!(db.release_pd(ip, 64, &[1]).await?.is_some(), "{what}");
+                    }
+                    "release" => {
+                        assert!(db.release_ip(ip, &[1]).await?.is_some(), "{what}");
+                    }
+                    "probation" => {
+                        let got = db.update_unexpired(ip, IpState::Probate, &[1], exp, None);
+                        assert_eq!(got.await?, Some(ip), "{what}");
+                    }
+                    _ => {
+                        let got = db.update_ip(ip, IpState::Probate, None, exp);
+                        assert!(got.await?.is_some(), "{what}");
+                    }
+                }
+                if end != "release" {
+                    let stored = write.stored(&db, ip).await?;
+                    assert!(matches!(stored, Some(State::Probated(_))), "{what}: {stored:?}");
+                    assert_eq!(lease_of(stored), (false, None, 60), "{what}");
+                    continue;
+                }
+                // another client gets it
+                let next = if write.is_pd() { Write::ClaimPd } else { Write::NextExpired };
+                assert!(next.to(&db, ip, &[2], 60, lease).await?, "{what}");
+                let got = lease_of(next.stored(&db, ip).await?);
+                assert_eq!(got, (true, Some(vec![2]), 60), "{what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The limit is for a new lease only: an offer leaves also these leases as they are.
+    #[tokio::test]
+    async fn offer_keeps_a_lease_that_lasts_for_years() -> TestResult {
+        let db = $new.await?;
+        for (write, ip) in writes(15) {
+            for state in [Some(IpState::Reserve), None] {
+                let ttl = 3360 * 24 * 60 * 60;
+                let before = write.seed(&db, ip, &[1], ttl, IpState::Lease).await?;
+                assert!(write.to(&db, ip, &[1], 60, state).await?, "{write:?} {state:?}");
+                assert_eq!(write.stored(&db, ip).await?, before, "{write:?} {state:?}");
+            }
         }
         Ok(())
     }
@@ -2742,6 +2974,7 @@ v6:
                     Write::ClaimPd => {}
                     // skips the entry while the other one writes it
                     Write::NextExpired => continue,
+                    Write::RenewPd => unreachable!("stores no offer"),
                 }
                 let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
                 let mut tasks = Vec::new();
@@ -2792,7 +3025,7 @@ v6:
             (lease, offer, 1000, (true, Some(vec![1]), 1000)),
             (lease, offer, 2000, (true, Some(vec![1]), 2000)),
             (offer, offer, 60, (false, Some(vec![2]), 60)),
-            (lease, lease, 60, (true, Some(vec![2]), 60)),
+            (lease, lease, 60, (true, Some(vec![2]), 1000)),
             (offer, lease, 60, (true, Some(vec![2]), 60)),
         ] {
             write.seed(&db, ip, &[1], 1000, stored).await?;

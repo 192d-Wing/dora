@@ -128,13 +128,22 @@ operations, and prefer running the API over mTLS in production.
   changes within about 5 seconds. See
   [Reservations](./rfc_compliance.md#reservations).
 - **`release-lease`**: frees a lease immediately; the address may be handed to
-  another client. `ddns_cleanup` also removes the DNS records dora
+  another client. Release a lease early only if the device is gone: the client isn't told,
+  and may go on using the address. `ddns_cleanup` also removes the DNS records dora
   registered for the lease. Use it for a reserved address that a replaced device
   still holds. Leave `client_id` out to release whatever lease the address has.
-  The client isn't told. If it goes on using a DHCPv4 address and renews through a
-  router, it gets no answer until it broadcasts at its rebinding time and a relay
-  agent forwards that. See
+  If the client goes on using a DHCPv4 address and renews through a router, it gets
+  no answer until it broadcasts at its rebinding time and a relay agent forwards
+  that. See
   [DHCPREQUEST client states](./rfc_compliance.md#dhcprequest-client-states-432).
+  Delegated prefixes can't be released this way.
+
+  In the lease list, `expires_at` is the end that is stored. It can be later than the one
+  the client was told, if its lease was renewed for a shorter time. For DHCPv4, the
+  forensic log has the end the client was told. Leases that were stored while the clock was
+  ahead also end too late, and renewals don't correct an end that is up to 365 days away.
+  With PostgreSQL this is the clock of the database host, with redb that of the server. Make
+  sure that it is right before dora starts.
 - **`trigger-ddns-update`**: performs DNS updates/deletes against the configured
   DDNS servers (v4). Its `client_id` is what the client sent as option 61, or its
   hardware address with `id_type: chaddr`. The `client_id` in the lease list can't be

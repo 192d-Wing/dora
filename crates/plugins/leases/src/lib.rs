@@ -71,7 +71,8 @@ impl Grant {
         }
     }
 
-    /// When the entry in storage expires, for a client told `lease`.
+    /// The end to store for a client told `lease`. An entry that is a lease already may
+    /// keep a later one (RFC 2131 §3.3).
     fn expires_at(self, lease: Duration) -> SystemTime {
         SystemTime::now()
             + match self {
@@ -1066,7 +1067,8 @@ fn cleanup(record: DnsRecord) -> Option<Cleanup> {
     cleanup
 }
 
-/// When the lease will expire at
+/// The end of the lease as the client is told, or of the offer or BOOTP entry. The one in
+/// storage can be later.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub struct ExpiresAt(pub SystemTime);
 

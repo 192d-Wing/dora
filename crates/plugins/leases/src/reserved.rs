@@ -104,7 +104,7 @@ impl<'a> ReservedClient<'a> {
             .is_none_or(|info| self.holds(info) || info.expires_at() < SystemTime::now())
     }
 
-    /// When the entry in storage expires, for a client told `lease`.
+    /// The end to store for a client told `lease`, see [`Grant::expires_at`].
     ///
     /// Any device can send the option a reservation matches on, so with BOOTP too
     /// the address is only kept for the lease time then. The client doesn't renew,
@@ -625,11 +625,17 @@ v4:
             self.state(ip).await.unwrap().as_ref().expires_at()
         }
 
-        /// Let the running lease of `ip` end at `expires_at`.
+        /// Let the running lease of `ip` end at `expires_at`, also if that is earlier,
+        /// which a renewal can't do.
         async fn end_lease(&self, ip: Ipv4Addr, expires_at: SystemTime) {
             let id = self.leased_to(ip).await.unwrap();
-            let renewed = self.leases.ip_mgr.renew(ip.into(), &id, expires_at).await;
-            assert!(renewed.unwrap().is_some());
+            let network = self.state(ip).await.unwrap().as_ref().network();
+            let (mgr, ip) = (&self.leases.ip_mgr, ip.into());
+            assert!(mgr.release_ip(ip, &id).await.unwrap().is_some());
+            let lease = Some(IpState::Lease);
+            mgr.claim_ip(ip, network, &id, None, expires_at, lease)
+                .await
+                .unwrap();
         }
 
         async fn renewing(&self, client: Client, ip: Ipv4Addr) -> Option<Message> {
@@ -1930,6 +1936,128 @@ v4:
         Ok(())
     }
 
+    /// The lease time that the client is told
+    fn lease_time(answer: &Option<Message>) -> Duration {
+        let opts = answer.as_ref().expect("an answer").opts();
+        match opts.get(OptionCode::AddressLeaseTime) {
+            Some(DhcpOption::AddressLeaseTime(time)) => Duration::from_secs((*time).into()),
+            opt => panic!("{opt:?}"),
+        }
+    }
+
+    /// A client that is given a shorter lease is told so. In storage the lease keeps its
+    /// end, since the client may still rely on it (RFC 2131 §3.2, §3.7).
+    #[tokio::test]
+    #[traced_test]
+    async fn shorter_renewal_keeps_the_stored_end() -> Result<()> {
+        type Form = fn(&mut Message, Ipv4Addr);
+        const SHORT: Duration = Duration::from_secs(600);
+        let messages: [(&str, T, Form); 4] = [
+            ("renewal", T::Request, |msg, ip| {
+                msg.set_ciaddr(ip);
+            }),
+            ("reboot", T::Request, |msg, ip| {
+                msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+            }),
+            ("selecting", T::Request, |msg, ip| {
+                msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                msg.opts_mut().insert(server_id());
+            }),
+            ("rapid commit", T::Discover, |msg, _| {
+                msg.opts_mut().insert(DhcpOption::RapidCommit);
+            }),
+        ];
+        for asks in [false, true] {
+            let (one, two) = if asks {
+                ("default: 3600, min: 600", "default: 7200, min: 600")
+            } else {
+                ("default: 600", "default: 600")
+            };
+            let yaml = YAML
+                .replace("default: 3600", one)
+                .replace("default: 7200", two);
+            let (store, reservations) = (new_test_store().await?, RuntimeReservations::new());
+            let long = Server::new(YAML, store.clone(), &reservations)?;
+            let short = Server::new(&yaml, store, &reservations)?;
+            for (n, Routed { client, ip, edit }) in routed_clients().into_iter().enumerate() {
+                for (message, msg_type, form) in messages {
+                    // without option 82 only a renewal is for the reserved address
+                    if n == 4 && message != "renewal" {
+                        continue;
+                    }
+                    let what = format!("{message} {n} {asks}");
+                    let ack = long
+                        .send(client, Some(T::Request), |msg| {
+                            if ip == BY_PORT {
+                                relayed(msg, PORT_7);
+                            }
+                            msg.opts_mut().insert(DhcpOption::RequestedIpAddress(ip));
+                            msg.opts_mut().insert(server_id());
+                        })
+                        .await;
+                    assert!(acked(&ack, ip), "{what}");
+                    let (owner, end) = (long.leased_to(ip).await, long.expires_at(ip).await);
+                    assert!(end > SystemTime::now() + HOUR / 2, "{what}");
+
+                    let ack = short
+                        .send(client, Some(msg_type), |msg| {
+                            edit(msg);
+                            form(msg, ip);
+                            if asks {
+                                msg.opts_mut().insert(DhcpOption::AddressLeaseTime(600));
+                            }
+                        })
+                        .await;
+                    assert!(acked(&ack, ip), "{what}");
+                    assert_eq!(lease_time(&ack), SHORT, "{what}");
+                    assert_eq!(short.expires_at(ip).await, end, "{what}");
+                    assert_eq!(short.leased_to(ip).await, owner, "{what}");
+                    let other = short.selecting(Client(8, None), ip).await;
+                    assert!(naked(&other), "{what}");
+
+                    // a renewal, also from the renew cache, promises no more than is stored
+                    for server in [&short, &long] {
+                        let ack = server
+                            .send(client, Some(T::Request), |msg| {
+                                edit(msg);
+                                msg.set_ciaddr(ip);
+                            })
+                            .await;
+                        assert!(acked(&ack, ip), "{what}");
+                        // in whole seconds, rounded down
+                        let stored = server.expires_at(ip).await + Duration::from_secs(1);
+                        assert!(SystemTime::now() + lease_time(&ack) <= stored, "{what}");
+                    }
+                    let release = short.send(client, Some(T::Release), |msg| {
+                        edit(msg);
+                        msg.set_ciaddr(ip);
+                    });
+                    assert!(release.await.is_none(), "{what}");
+                    assert_eq!(short.leased_to(ip).await, None, "{what}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A BOOTP entry lasts for years, but not once the client has a DHCP lease.
+    #[tokio::test]
+    #[traced_test]
+    async fn dhcp_lease_replaces_a_bootp_entry() -> Result<()> {
+        let server = Server::start().await?;
+        // from the pool and with a reservation
+        for client in [Client(9, None), Client(1, None)] {
+            let reply = server.send(client, None, |_| {}).await;
+            let ip = reply.expect("a reply").yiaddr();
+            assert!(server.expires_at(ip).await > SystemTime::now() + BOOTP_TIME / 2);
+            let ack = server.selecting(client, ip).await;
+            assert!(acked(&ack, ip), "{ip}");
+            let end = server.expires_at(ip).await;
+            assert!(end <= SystemTime::now() + lease_time(&ack), "{ip}: {end:?}");
+        }
+        Ok(())
+    }
+
     /// A DECLINE that names no address, or none that the client holds, gets no answer
     /// and is no error. Nothing changes in storage.
     #[tokio::test]
@@ -2266,13 +2394,7 @@ v4:
             first
         ));
         // ends without a release
-        let ended = SystemTime::now() - HOUR;
-        server
-            .leases
-            .ip_mgr
-            .renew(ip.into(), OTHER, ended)
-            .await?
-            .unwrap();
+        server.end_lease(ip, SystemTime::now() - HOUR).await;
         assert_eq!(server.dns_name(ip).await.unwrap(), "old.example.com.");
 
         reservations.load(vec![reservation("02:00:00:00:00:05", ip)]);
